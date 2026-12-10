@@ -23,15 +23,62 @@ label {
     margin-bottom: 4px;
 }
 
-input[type="number"] {
+input[type="number"],
+input[type="text"] {
     font: inherit;
-    width: 120px;
     padding: 4px 8px;
     border-radius: 6px;
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--text);
+}
+
+input[type="number"] {
+    width: 120px;
     margin-bottom: 6px;
+}
+
+input[type="text"] {
+    flex: 1;
+    min-width: 0;
+}
+
+.sites {
+    list-style: none;
+    margin: 0 0 12px;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    max-height: 240px;
+    overflow-y: auto;
+}
+
+.sites li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 10px;
+}
+
+.sites li + li {
+    border-top: 1px solid var(--border);
+}
+
+.sites span {
+    overflow-wrap: anywhere;
+}
+
+.add-site {
+    margin-bottom: 6px;
+}
+
+.add-site + .error {
+    margin-bottom: 6px;
+}
+
+#ready-reset {
+    margin-top: 6px;
 }
 
 #code {

@@ -43,6 +43,8 @@ public sealed class AlbumArtService
     /// </summary>
     private static readonly int MaxConcurrentLoads = Math.Clamp(Environment.ProcessorCount / 4, 2, 6);
 
+    private static readonly DispatcherPriority ApplyPriority = DispatcherPriority.Background;
+
     private readonly LifoThrottle throttle;
     private readonly IClientMediaResolver mediaResolver;
 
@@ -113,9 +115,6 @@ public sealed class AlbumArtService
             1,
             cancellationToken);
 
-    public Task<FastImageSource?> GetLowQualityTrackArtAsync(string? filePath, CancellationToken cancellationToken = default)
-        => LoadThumbnailAsync(LocalMedia(filePath), DefaultThumbnailPixelSize, 1, cancellationToken);
-
     public Task<FastImageSource?> GetLowQualityTrackArtAsync(
         MediaReference media,
         CancellationToken cancellationToken = default) =>
@@ -134,13 +133,6 @@ public sealed class AlbumArtService
     /// Extracts a track's encoded artwork for OS media controls, falling back to a
     /// conventional cover image beside the media file.
     /// </summary>
-    public Task<byte[]?> GetTrackArtContentAsync(string? filePath)
-    {
-        return string.IsNullOrEmpty(filePath)
-            ? Task.FromResult<byte[]?>(null)
-            : LoadArtworkContentAsync(MediaReference.Local(filePath));
-    }
-
     public Task<byte[]?> GetTrackArtContentAsync(MediaReference media) => LoadArtworkContentAsync(media);
 
     /// <summary>
@@ -155,6 +147,12 @@ public sealed class AlbumArtService
     /// <inheritdoc cref="ApplyOnUiThread{T}(T, Action{T}, CancellationToken)"/>
     public static void ApplyOnUiThread(IReadOnlyList<IImage> images, Action<IReadOnlyList<IImage>> apply, CancellationToken cancellationToken)
         => PostOrRelease(images, apply, ReleaseImages, cancellationToken);
+
+    /// <summary>
+    /// Runs <paramref name="action"/> on the UI thread once every image already handed to
+    /// <see cref="ApplyOnUiThread{T}"/> has been applied or released.
+    /// </summary>
+    internal static void AfterPendingApplies(Action action) => Dispatcher.UIThread.Post(action, ApplyPriority);
 
     /// <summary>
     /// Releases artwork the app no longer references. Frames already in flight are unaffected: the
@@ -187,7 +185,7 @@ public sealed class AlbumArtService
 
                 apply(loaded);
             },
-            DispatcherPriority.Background);
+            ApplyPriority);
     }
 
     private Task<FastImageSource?> LoadThumbnailAsync(
@@ -297,9 +295,6 @@ public sealed class AlbumArtService
             return null;
         }
     }
-
-    private static MediaReference? LocalMedia(string? path) =>
-        string.IsNullOrEmpty(path) ? null : MediaReference.Local(path);
 
     /// <summary>
     /// Concurrency gate that prioritizes the newest window of queued requests, then serves that

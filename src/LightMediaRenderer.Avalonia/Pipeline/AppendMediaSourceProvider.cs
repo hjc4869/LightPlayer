@@ -232,8 +232,6 @@ public sealed class AppendMediaSourceProvider : IMediaSourceProvider, IStreaming
 
     internal EndOfStreamError Failure => failure;
 
-    internal bool Bound => bound;
-
     /// <summary>
     /// Starts the source again for a repeated <c>open</c>: every buffer and everything buffered is
     /// dropped. A packet source in use waits for the new buffers and then reports a reconfiguration.

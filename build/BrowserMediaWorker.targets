@@ -50,7 +50,7 @@ public sealed class BrowserMediaWorkerPublish : Task, ICancelableTask
         "DesignTimeBuild", "IntermediateOutputPath", "MSBuildRestoreSessionId", "NoBuild", "OutDir", "OutputPath",
         "PublishDir", "RunAOTCompilation", "RuntimeIdentifier", "SelfContained", "TargetFramework", "TargetFrameworks",
         "WasmBuildingForNestedPublish", "WasmMainJSPath", "NativeBindingsRuntime", "NativeBindingsProfile",
-        "NativeBindingsStatic", "NativeBindingsEmitImports",
+        "NativeBindingsStatic", "NativeBindingsEmitImports", "NativeBindingsWasmThreads",
     };
 
     private volatile Running running;

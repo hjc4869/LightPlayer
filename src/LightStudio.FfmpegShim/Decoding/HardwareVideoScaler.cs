@@ -85,9 +85,6 @@ internal sealed unsafe partial class HardwareVideoScaler : IHardwareVideoScaler
     private int sourceHeight;
     private AVPixelFormat sourceFormat = AVPixelFormat.AV_PIX_FMT_NONE;
     private IntPtr sourcePool;
-    private int targetWidth;
-    private int targetHeight;
-    private bool targetPackedRgb;
     private VideoOutputRequest configured;
     private (int Width, int Height) activeSize;
     private double lastConfigured = double.NegativeInfinity;
@@ -232,9 +229,6 @@ internal sealed unsafe partial class HardwareVideoScaler : IHardwareVideoScaler
         sourceHeight = input->height;
         sourceFormat = (AVPixelFormat)input->format;
         sourcePool = (IntPtr)input->hw_frames_ctx->data;
-        targetWidth = request.PictureWidth;
-        targetHeight = request.PictureHeight;
-        targetPackedRgb = request.PackedRgb;
         configured = request;
         lastConfigured = MediaTime.Now;
         Status = string.Empty;
@@ -383,13 +377,10 @@ internal sealed unsafe partial class HardwareVideoScaler : IHardwareVideoScaler
         source = null;
         sink = null;
         activeSize = default;
-        targetPackedRgb = false;
         sourceFormat = AVPixelFormat.AV_PIX_FMT_NONE;
         sourcePool = IntPtr.Zero;
         sourceWidth = 0;
         sourceHeight = 0;
-        targetWidth = 0;
-        targetHeight = 0;
     }
 
     public void Dispose() => Release();

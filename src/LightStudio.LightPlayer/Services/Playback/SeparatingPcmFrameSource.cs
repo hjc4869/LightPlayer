@@ -16,6 +16,7 @@ internal sealed class SeparatingPcmFrameSource : IPcmFrameSource
     private readonly CancellationToken cancellationToken;
     private readonly TimeSpan? endPosition;
     private readonly float[] scratch = new float[32768];
+    private float[] unpacked = [];
     private readonly int bufferCapacity;
     private readonly long prebufferFrames;
     private Channel<PcmFrame> frames = null!;
@@ -228,9 +229,11 @@ internal sealed class SeparatingPcmFrameSource : IPcmFrameSource
         return frame;
     }
 
-    private static float[] Unpack(ReadOnlySpan<byte> data)
+    private ReadOnlySpan<float> Unpack(ReadOnlySpan<byte> data)
     {
-        var samples = new float[data.Length / 3];
+        if (unpacked.Length < data.Length / 3)
+            unpacked = new float[data.Length / 3];
+        var samples = unpacked.AsSpan(0, data.Length / 3);
         for (var index = 0; index < samples.Length; index++)
         {
             var offset = index * 3;

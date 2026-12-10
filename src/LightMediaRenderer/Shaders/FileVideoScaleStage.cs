@@ -32,6 +32,8 @@ public sealed class FileVideoScaleStage : IVideoScaleStage, IDisposable
     private readonly double minimumScale;
     private readonly double maximumScale;
     private int disposed;
+    // The owner's reference plus one per render in flight; the passes are freed when it reaches zero.
+    private int references = 1;
     private int loggedFailure;
     private int loggedSuccess;
 
@@ -91,7 +93,7 @@ public sealed class FileVideoScaleStage : IVideoScaleStage, IDisposable
         out string declined)
     {
         ArgumentNullException.ThrowIfNull(source);
-        if (Volatile.Read(ref disposed) != 0)
+        if (Volatile.Read(ref disposed) != 0 || !TryAddReference())
         {
             declined = $"the {Name} pre-scale stage has been disposed";
             return null;
@@ -116,11 +118,34 @@ public sealed class FileVideoScaleStage : IVideoScaleStage, IDisposable
                 RendererLog.Error("Video.Shader", declined, exception);
             return null;
         }
+        finally
+        {
+            ReleaseReference();
+        }
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0)
+        if (Interlocked.Exchange(ref disposed, 1) == 0)
+            ReleaseReference();
+    }
+
+    private bool TryAddReference()
+    {
+        int current = Volatile.Read(ref references);
+        while (current > 0)
+        {
+            int observed = Interlocked.CompareExchange(ref references, current + 1, current);
+            if (observed == current)
+                return true;
+            current = observed;
+        }
+        return false;
+    }
+
+    private void ReleaseReference()
+    {
+        if (Interlocked.Decrement(ref references) != 0)
             return;
 
         foreach (CompiledPass pass in passes)
@@ -499,7 +524,12 @@ public sealed class FileVideoScaleStage : IVideoScaleStage, IDisposable
         string legacyScaleProperty)
     {
         if (!pass.TryGetProperty(propertyName, out JsonElement property))
-            return new PassDimension(DimensionReference.Source, OptionalInt(pass, legacyScaleProperty, 1), 1);
+        {
+            int scale = OptionalInt(pass, legacyScaleProperty, 1);
+            if (scale <= 0)
+                throw new InvalidDataException($"The {legacyScaleProperty} property must be positive.");
+            return new PassDimension(DimensionReference.Source, scale, 1);
+        }
         if (property.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException($"The {propertyName} property must be an object.");
         EnsureProperties(property, propertyName, "reference", "numerator", "denominator");

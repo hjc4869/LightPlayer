@@ -40,11 +40,4 @@ public sealed partial class UnifiedVideoLibraryQueryService
             LibraryItemKind.Video, settings, services => services.VideoLibraryQuery as IMediaLibraryQueryService,
             services => LibraryBrowseIndexes.Media(services.VideoLibraryQuery),
             items => new Sourced<IndexedMediaFile>(items[0].SourceId, items[0].Value), false, cancellationToken);
-
-    public Task<GroupedLibraryQuery<Sourced<DbVideoFile>>> GetGroupedVideosAsync(
-        LibraryViewSettings settings, CancellationToken cancellationToken = default) =>
-        GroupedLibraryQueries.CreateAsync<DbVideoFile, Sourced<DbVideoFile>>(registry, LibraryMediaCategory.Video,
-            LibraryItemKind.Video, settings, services => services.VideoLibraryQuery as ILibraryBrowseIndexQuery<DbVideoFile>,
-            services => LibraryBrowseIndexes.Videos(services.VideoLibraryQuery),
-            items => new Sourced<DbVideoFile>(items[0].SourceId, items[0].Value), false, cancellationToken);
 }

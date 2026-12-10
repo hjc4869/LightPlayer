@@ -30,8 +30,9 @@ internal sealed class EventSegmenter
     private readonly List<OverrideToken> tokens = [];
     private readonly StringBuilder drawing = new();
 
+    /// <param name="info">The script info the event is laid out against.</param>
     /// <param name="elapsed">Seconds since the event became visible.</param>
-    public SegmentedEvent Segment(AssDocument document, AssDialogue dialogue, double elapsed)
+    public SegmentedEvent Segment(AssDocument document, AssScriptInfo info, AssDialogue dialogue, double elapsed)
     {
         AssStyle baseStyle = document.GetStyle(dialogue.StyleName);
         var state = new StyleState(document, baseStyle);
@@ -47,8 +48,8 @@ internal sealed class EventSegmenter
             MoveEnd = duration,
         };
 
-        var context = new TagContext(document, baseStyle, state, result, elapsed, duration);
-        OverrideParser.Parse(dialogue.Text, tokens);
+        var context = new TagContext(document, info, baseStyle, state, result, elapsed, duration);
+        OverrideParser.Parse(dialogue.Text, tokens, document.IsPlainText);
         drawing.Clear();
 
         foreach (OverrideToken token in tokens)
@@ -109,7 +110,11 @@ internal sealed class EventSegmenter
 
             case "fs":
                 if (value.Length > 0 && (value[0] == '+' || value[0] == '-') && TryNumber(value, out double delta))
-                    state.FontSize = Math.Max(1, state.FontSize + delta);
+                {
+                    // A signed size steps by tenths of the current one, as in VSFilter and libass.
+                    double relative = state.FontSize * (1 + (weight * delta / 10));
+                    state.FontSize = relative > 0 ? relative : baseStyle.FontSize;
+                }
                 else
                     state.FontSize = Mix(state.FontSize, TryNumber(value, out double size) && size > 0 ? size : baseStyle.FontSize, weight);
                 break;
@@ -119,7 +124,11 @@ internal sealed class EventSegmenter
                 break;
 
             case "b":
-                state.Bold = TryNumber(value, out double bold) ? bold >= 1 : baseStyle.Bold;
+                // 0 and 1 switch bold, 100 and up is a weight, nearer bold than regular past 550,
+                // and anything else restores the style, as in libass.
+                state.Bold = TryNumber(value, out double bold) && (bold == 0 || bold == 1 || bold >= 100)
+                    ? bold == 1 || bold > 550
+                    : baseStyle.Bold;
                 break;
 
             case "i":
@@ -265,7 +274,7 @@ internal sealed class EventSegmenter
 
             case "a":
                 if (TryNumber(value, out double legacy))
-                    result.Alignment = ConvertLegacyAlignment((int)legacy);
+                    result.Alignment = AssParser.ConvertLegacyAlignment((int)legacy);
                 break;
 
             case "q":
@@ -297,7 +306,7 @@ internal sealed class EventSegmenter
 
             case "clip":
             case "iclip":
-                ApplyClip(result, value, token.Name == "iclip", weight);
+                ApplyClip(result, context.Info, value, token.Name == "iclip", weight);
                 break;
 
             case "r":
@@ -453,9 +462,10 @@ internal sealed class EventSegmenter
     /// </summary>
     /// <remarks>
     /// Only the rectangle form is animatable, which is exactly what the format allows, so the
-    /// existing rectangle is kept and interpolated into rather than replaced.
+    /// existing rectangle is kept and interpolated into rather than replaced. Without one, an
+    /// animation starts from the whole script area, as in libass.
     /// </remarks>
-    private static void ApplyClip(SegmentedEvent result, string value, bool inverse, double weight)
+    private static void ApplyClip(SegmentedEvent result, AssScriptInfo info, string value, bool inverse, double weight)
     {
         ReadOnlySpan<char> span = Unwrap(value);
         Span<double> numbers = stackalloc double[4];
@@ -463,7 +473,7 @@ internal sealed class EventSegmenter
         {
             SubtitleClip clip = result.Clip is { IsRectangle: true } previous
                 ? previous
-                : new SubtitleClip { IsRectangle = true };
+                : new SubtitleClip { IsRectangle = true, Right = info.PlayResX, Bottom = info.PlayResY };
 
             clip.Inverse = inverse;
             clip.IsRectangle = true;
@@ -573,21 +583,9 @@ internal sealed class EventSegmenter
         return count >= 2;
     }
 
-    private static int ConvertLegacyAlignment(int value)
-    {
-        int horizontal = value & 0x3;
-        if (horizontal is < 1 or > 3)
-            horizontal = 2;
-
-        if ((value & 0x8) != 0)
-            return horizontal + 3;
-        if ((value & 0x4) != 0)
-            return horizontal + 6;
-        return horizontal;
-    }
-
     private sealed record TagContext(
         AssDocument Document,
+        AssScriptInfo Info,
         AssStyle BaseStyle,
         StyleState State,
         SegmentedEvent Result,

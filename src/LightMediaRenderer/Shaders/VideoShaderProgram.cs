@@ -37,8 +37,6 @@ internal static class VideoShaderUniforms
     public const string DebandParams = "debandParams";
     public const string ScalerParams = "scalerParams";
     public const string DoviParams = "doviParams";
-    public const string DoviPivotCounts = "doviPivotCounts";
-    public const string DoviNonlinearOffset = "doviNonlinearOffset";
     public const string DoviNonlinearMatrix = "doviNonlinearMatrix";
     public const string DoviLinearMatrix = "doviLinearMatrix";
     public const string DoviNlqOffset = "doviNlqOffset";
@@ -87,8 +85,6 @@ internal static class VideoShaderUniforms
         [DebandParams] = "uniform float4 debandParams;",
         [ScalerParams] = "uniform float4 scalerParams;",
         [DoviParams] = "uniform float4 doviParams;",
-        [DoviPivotCounts] = "uniform float3 doviPivotCounts;",
-        [DoviNonlinearOffset] = "uniform float3 doviNonlinearOffset;",
         [DoviNonlinearMatrix] = "uniform float4 doviNonlinearMatrix[3];",
         [DoviLinearMatrix] = "uniform float3 doviLinearMatrix[3];",
         [DoviNlqOffset] = "uniform float3 doviNlqOffset;",
@@ -178,6 +174,12 @@ internal static class VideoShaderChildren
 /// </summary>
 internal sealed class VideoShaderProgram
 {
+    private readonly object sync = new();
+    private int lent;
+    private int active;
+    private bool retired;
+    private bool disposed;
+
     private VideoShaderProgram(SKRuntimeEffect effect, IReadOnlyList<string> uniforms, IReadOnlyList<string> children)
     {
         Effect = effect;
@@ -217,39 +219,94 @@ internal sealed class VideoShaderProgram
         IReadOnlyDictionary<string, SKShader> childShaders,
         out string failure)
     {
-        var uniforms = new SKRuntimeEffectUniforms(Effect);
-        foreach (string name in Uniforms)
+        lock (sync)
         {
-            if (!values.TryGetValue(name, out float[]? value))
+            if (disposed)
             {
-                failure = $"uniform '{name}' had no value";
+                failure = "the program was evicted before it was used";
                 return null;
             }
-            uniforms[name] = value;
+
+            active++;
+            if (lent > 0)
+                lent--;
         }
 
-        var effectChildren = new SKRuntimeEffectChildren(Effect);
-        foreach (string name in Children)
+        try
         {
-            if (!childShaders.TryGetValue(name, out SKShader? child))
+            var uniforms = new SKRuntimeEffectUniforms(Effect);
+            foreach (string name in Uniforms)
             {
-                failure = $"child shader '{name}' was missing";
-                return null;
+                if (!values.TryGetValue(name, out float[]? value))
+                {
+                    failure = $"uniform '{name}' had no value";
+                    return null;
+                }
+                uniforms[name] = value;
             }
-            effectChildren[name] = child;
-        }
 
-        SKShader? shader = Effect.ToShader(uniforms, effectChildren);
-        failure = shader is null ? "the graphics backend rejected the runtime effect" : string.Empty;
-        return shader;
+            var effectChildren = new SKRuntimeEffectChildren(Effect);
+            foreach (string name in Children)
+            {
+                if (!childShaders.TryGetValue(name, out SKShader? child))
+                {
+                    failure = $"child shader '{name}' was missing";
+                    return null;
+                }
+                effectChildren[name] = child;
+            }
+
+            // The shader holds its own reference to the effect, so it outlives a later eviction.
+            SKShader? shader = Effect.ToShader(uniforms, effectChildren);
+            failure = shader is null ? "the graphics backend rejected the runtime effect" : string.Empty;
+            return shader;
+        }
+        finally
+        {
+            lock (sync)
+            {
+                active--;
+                DisposeIfUnused();
+            }
+        }
+    }
+
+    /// <summary>Counts a caller the builder handed this program to, until its <c>ToShader</c> call.</summary>
+    internal void Lend()
+    {
+        lock (sync)
+            lent++;
+    }
+
+    /// <summary>Releases the effect once no caller the builder handed it to can still use it.</summary>
+    internal void Retire()
+    {
+        lock (sync)
+        {
+            retired = true;
+            DisposeIfUnused();
+        }
+    }
+
+    private void DisposeIfUnused()
+    {
+        if (!retired || disposed || active > 0 || lent > 0)
+            return;
+
+        disposed = true;
+        Effect.Dispose();
     }
 }
 
 /// <summary>Assembles a program out of stage fragments, in the order they call each other.</summary>
 internal sealed class VideoShaderBuilder
 {
+    /// <summary>Dolby Vision declarations follow each shot's curve shapes, so playback keeps adding programs.</summary>
+    private const int CacheCapacity = 64;
+
     private static readonly object cacheSync = new();
-    private static readonly Dictionary<ProgramKey, VideoShaderProgram?> cache = new();
+    private static readonly Dictionary<ProgramKey, LinkedListNode<CachedProgram>> cache = new();
+    private static readonly LinkedList<CachedProgram> recency = new();
 
     private readonly List<string> stages = [];
     private readonly List<string> uniforms = [];
@@ -303,17 +360,38 @@ internal sealed class VideoShaderBuilder
         return this;
     }
 
+    /// <summary>
+    /// Returns the compiled program, shared through a cache of the most recently built ones. Each
+    /// program returned must be turned into a shader once, which is what lets an evicted program
+    /// release its effect only after every caller it was handed to is done with it.
+    /// </summary>
     public VideoShaderProgram? Build(string main)
     {
         var key = new ProgramKey(uniforms, declarations, children, stages, main);
         lock (cacheSync)
         {
-            if (cache.TryGetValue(key, out VideoShaderProgram? program))
-                return program;
+            if (cache.TryGetValue(key, out LinkedListNode<CachedProgram>? node))
+            {
+                recency.Remove(node);
+                recency.AddFirst(node);
+            }
+            else
+            {
+                ProgramKey storedKey = key.Snapshot();
+                VideoShaderProgram? compiled = VideoShaderProgram.Compile(BuildSource(main), storedKey.Uniforms, storedKey.Children);
+                node = recency.AddFirst(new CachedProgram(storedKey, compiled));
+                cache.Add(storedKey, node);
+                if (cache.Count > CacheCapacity)
+                {
+                    CachedProgram oldest = recency.Last!.Value;
+                    recency.RemoveLast();
+                    cache.Remove(oldest.Key);
+                    oldest.Program?.Retire();
+                }
+            }
 
-            ProgramKey storedKey = key.Snapshot();
-            program = VideoShaderProgram.Compile(BuildSource(main), storedKey.Uniforms, storedKey.Children);
-            cache.Add(storedKey, program);
+            VideoShaderProgram? program = node.Value.Program;
+            program?.Lend();
             return program;
         }
     }
@@ -332,6 +410,8 @@ internal sealed class VideoShaderBuilder
         source.AppendLine(main);
         return source.ToString();
     }
+
+    private readonly record struct CachedProgram(ProgramKey Key, VideoShaderProgram? Program);
 
     private readonly record struct ProgramKey(
         IReadOnlyList<string> Uniforms,

@@ -207,30 +207,46 @@ public sealed class PageSearchModel : ViewModelBase
         var waitingForSource = false;
         var canContinue = true;
         var searchText = Query.Trim();
+        PageSearchEntry[] scanned = [];
+        bool[] scannedMatches = [];
         try
         {
             while (IsCurrent(requestVersion))
             {
                 var revision = sourceRevision;
                 var entries = searchSource.GetEntries().ToArray();
+                var matched = new bool[entries.Length];
                 var found = new List<PageSearchEntry>();
+                var compared = 0;
                 for (var index = 0; index < entries.Length; index++)
                 {
-                    if (entries[index].Text.Contains(searchText, StringComparison.CurrentCultureIgnoreCase))
+                    // Reuses earlier results for entries whose item and text are unchanged.
+                    if (index < scanned.Length && ReferenceEquals(scanned[index].Item, entries[index].Item) &&
+                        scanned[index].Text == entries[index].Text)
+                    {
+                        matched[index] = scannedMatches[index];
+                    }
+                    else
+                    {
+                        matched[index] = entries[index].Text.Contains(searchText, StringComparison.CurrentCultureIgnoreCase);
+                        if (++compared % 256 == 0)
+                        {
+                            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                            if (!IsCurrent(requestVersion))
+                            {
+                                return;
+                            }
+                        }
+                    }
+
+                    if (matched[index])
                     {
                         found.Add(entries[index]);
                     }
-
-                    if ((index + 1) % 256 == 0)
-                    {
-                        await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
-                        if (!IsCurrent(requestVersion))
-                        {
-                            return;
-                        }
-                    }
                 }
 
+                scanned = entries;
+                scannedMatches = matched;
                 if (revision != sourceRevision)
                 {
                     continue;

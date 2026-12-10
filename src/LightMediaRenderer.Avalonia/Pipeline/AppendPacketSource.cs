@@ -484,7 +484,7 @@ internal sealed class AppendPacketSource : IBufferedPacketSource, IReconfigurabl
                 continue;
             }
 
-            slot.Cursor = start.Dts - 1;
+            slot.Rewind(start.Dts);
             slot.GopDts = start.Dts;
             slot.GopStart = slot.Track!.Seconds(start.RangeStart);
         }
@@ -552,10 +552,14 @@ internal sealed class AppendPacketSource : IBufferedPacketSource, IReconfigurabl
         if (slot.Resync)
             Resynchronize(slot, track);
 
-        int index = track.FirstAfter(slot.Cursor);
         IReadOnlyList<AppendFrame> frames = track.Frames;
+        int index = track.FirstAfter(slot.Cursor);
+        int tied = index;
+        while (tied > 0 && frames[tied - 1].Dts == slot.Cursor)
+            tied--;
+        index = Math.Min(index, tied + slot.CursorCount);
         while (slot.NeedKey && index < frames.Count && !frames[index].IsKey)
-            slot.Cursor = frames[index++].Dts;
+            slot.Advance(frames[index++].Dts);
         if (index >= frames.Count)
             return owner.Ended ? Readiness.End : Readiness.Wait;
 
@@ -621,7 +625,7 @@ internal sealed class AppendPacketSource : IBufferedPacketSource, IReconfigurabl
 
         if (key is not null && key.Dts != slot.GopDts && key.Dts <= slot.Cursor)
         {
-            slot.Cursor = key.Dts - 1;
+            slot.Rewind(key.Dts);
             return;
         }
 
@@ -643,7 +647,7 @@ internal sealed class AppendPacketSource : IBufferedPacketSource, IReconfigurabl
                 packet.SetNewExtradata(frame.Setup.Parameters.Extradata);
         }
 
-        slot.Cursor = frame.Dts;
+        slot.Advance(frame.Dts);
         slot.Anchor = track.Seconds(frame.RangeStart);
         slot.Delivering = true;
         slot.Delivered = frame.Setup;
@@ -691,8 +695,11 @@ internal sealed class AppendPacketSource : IBufferedPacketSource, IReconfigurabl
         /// <summary>Setup of the last delivered packet; null after a seek.</summary>
         public AppendTrackSetup? Delivered { get; set; }
 
-        /// <summary>Decode time of the last delivered frame; frames after it come next.</summary>
-        public long Cursor { get; set; } = long.MinValue;
+        /// <summary>Decode time delivery has reached; frames at it past <see cref="CursorCount"/> and after it come next.</summary>
+        public long Cursor { get; private set; } = long.MinValue;
+
+        /// <summary>Frames already delivered at <see cref="Cursor"/>, which several frames may share.</summary>
+        public int CursorCount { get; private set; }
 
         /// <summary>Decode time of the keyframe the group being delivered started with.</summary>
         public long GopDts { get; set; } = long.MinValue;
@@ -710,10 +717,24 @@ internal sealed class AppendPacketSource : IBufferedPacketSource, IReconfigurabl
 
         public bool Exhausted { get; set; }
 
+        public void Advance(long dts)
+        {
+            CursorCount = dts == Cursor ? CursorCount + 1 : 1;
+            Cursor = dts;
+        }
+
+        /// <summary>Continues delivery from the first frame decoded at <paramref name="dts"/>.</summary>
+        public void Rewind(long dts)
+        {
+            Cursor = dts;
+            CursorCount = 0;
+        }
+
         public void Forget()
         {
             Delivered = null;
             Cursor = long.MinValue;
+            CursorCount = 0;
             GopDts = long.MinValue;
             GopStart = double.NaN;
             Anchor = double.NaN;

@@ -60,6 +60,7 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
     private string? lastOpenError;
     private bool lastOpenErrorReported;
     private float volume = 1.0f;
+    private int volumeAssigned;
     private AudioSessionControl? sessionControl;
     private SimpleAudioVolume? sessionVolume;
     private SessionEventsHandler? sessionEvents;
@@ -160,9 +161,11 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
         {
             var clamped = Math.Clamp(value, 0.0f, 1.0f);
             // Only forward an actual change: the play loop re-asserts Volume every iteration, and an
-            // unchanged re-push would clobber a level the user set in the Windows Volume Mixer. In
-            // exclusive mode there is no session, so Read() uses the updated field instead.
-            if (Interlocked.Exchange(ref volume, clamped) == clamped || disposed)
+            // unchanged re-push would clobber a level the user set in the Windows Volume Mixer. The
+            // owner's first value always goes out, since the session starts at the level Windows
+            // restored. In exclusive mode there is no session, so Read() uses the updated field instead.
+            var first = Interlocked.Exchange(ref volumeAssigned, 1) == 0;
+            if ((Interlocked.Exchange(ref volume, clamped) == clamped && !first) || disposed)
             {
                 return;
             }
@@ -359,6 +362,9 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
         var fill = narrow ? EnsureReadScratch(alignedCount) : buffer[..alignedCount];
 
         var written = 0;
+        var outputBytesWritten = 0;
+        AudioOutputError? error = null;
+        var underrun = 0;
         lock (dataGate)
         {
             // Usually the handoff completes in the same Read call that observed EOS below. This
@@ -406,13 +412,13 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
                 }
                 catch (Exception ex)
                 {
-                    BackendError?.Invoke(this, new AudioOutputError($"PCM source failed: {ex.Message}", ex));
+                    error = new AudioOutputError($"PCM source failed: {ex.Message}", ex);
                     result = AudioOutputReadResult.Complete;
                 }
 
                 if (result.Resource is not null && result.Buffer.IsEmpty && result.ByteLength > 0)
                 {
-                    BackendError?.Invoke(this, new AudioOutputError("Windows audio output requires locally addressable PCM."));
+                    error = new AudioOutputError("Windows audio output requires locally addressable PCM.");
                     result = AudioOutputReadResult.Complete;
                 }
 
@@ -448,13 +454,12 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
                     break;
                 }
 
-                var underrun = Interlocked.Increment(ref underrunCount);
-                Underrun?.Invoke(this, $"Windows audio output underrun #{underrun}.");
+                underrun = Interlocked.Increment(ref underrunCount);
                 break;
             }
 
             var writtenFrames = written / sourceBlockAlign;
-            var outputBytesWritten = writtenFrames * outputBlockAlign;
+            outputBytesWritten = writtenFrames * outputBlockAlign;
             var level = Volatile.Read(ref volume);
             if (narrow)
             {
@@ -478,7 +483,36 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
             }
 
             Interlocked.Add(ref submittedBytes, written);
-            return outputBytesWritten;
+        }
+
+        if (error is not null || underrun > 0)
+        {
+            PostReadEvents(error, underrun);
+        }
+
+        return outputBytesWritten;
+    }
+
+    // Subscribers run on the playback thread, never on the render thread or under dataGate.
+    private void PostReadEvents(AudioOutputError? error, int underrun)
+    {
+        try
+        {
+            playbackThread.Post(() =>
+            {
+                if (error is not null)
+                {
+                    BackendError?.Invoke(this, error);
+                }
+
+                if (underrun > 0)
+                {
+                    Underrun?.Invoke(this, $"Windows audio output underrun #{underrun}.");
+                }
+            });
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -513,13 +547,13 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
 
     private bool WaitForNextSourceCore()
     {
-        if (!SourceExhausted || !nextSourceExpected || disposed)
+        if (!SourceExhausted || !nextSourceExpected || disposed || State != AudioOutputState.Playing)
         {
             return false;
         }
 
         var deadline = Environment.TickCount64 + GaplessHandoffTimeoutMilliseconds;
-        while (SourceExhausted && nextSourceExpected && !disposed)
+        while (SourceExhausted && nextSourceExpected && !disposed && State == AudioOutputState.Playing)
         {
             var remaining = deadline - Environment.TickCount64;
             if (remaining <= 0)
@@ -781,14 +815,13 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
         }
 
         var submitted = Interlocked.Read(ref submittedBytes);
-        var playedBytes = TryGetDevicePlayedBytes(submitted, out var devicePlayedBytes)
-            ? devicePlayedBytes
-            : (long)(Math.Max(0, currentOutput.GetPosition()) * ((double)Format.ByteRate / outputByteRate));
         // Frames map one-to-one between the provider and the device (only bit depth and channel
         // count are ever adapted), so the silence written while paused is discounted in frames.
-        var inputBytesAtPosition = Math.Max(
-            0,
-            playedBytes - (Interlocked.Read(ref pausedSilenceFrames) * Format.BlockAlign));
+        var pausedSilenceBytes = Interlocked.Read(ref pausedSilenceFrames) * Format.BlockAlign;
+        var playedBytes = TryGetDevicePlayedBytes(submitted + pausedSilenceBytes, out var devicePlayedBytes)
+            ? devicePlayedBytes
+            : (long)(Math.Max(0, currentOutput.GetPosition()) * ((double)Format.ByteRate / outputByteRate));
+        var inputBytesAtPosition = Math.Max(0, playedBytes - pausedSilenceBytes);
         var candidate = Math.Min(submitted, outputPositionBaseByte + inputBytesAtPosition);
         if (candidate > Interlocked.Read(ref renderedBytes))
         {
@@ -802,7 +835,7 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
     /// Position of the sample reaching the speakers, converted from WASAPI clock units to the
     /// provider's bytes.
     /// </summary>
-    private bool TryGetDevicePlayedBytes(long submitted, out long bytes)
+    private bool TryGetDevicePlayedBytes(long written, out long bytes)
     {
         bytes = 0;
         if (deviceClock is null || deviceClockRejected)
@@ -818,7 +851,7 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
         bytes = (long)(playedSeconds * Format.ByteRate);
         // The endpoint cannot have played more than was written to it. A driver reporting anything
         // else is not reporting this stream's position, so its clock is dropped for good.
-        if (bytes > submitted + Format.ByteRate)
+        if (bytes > written + Format.ByteRate)
         {
             deviceClockRejected = true;
             bytes = 0;
@@ -831,6 +864,12 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
     private void ResetCore()
     {
         SetState(AudioOutputState.Stopped);
+        // Stop joins the render thread, so release a Read waiting for the next source first.
+        lock (dataGate)
+        {
+            Monitor.PulseAll(dataGate);
+        }
+
         output?.Stop();
         lock (dataGate)
         {
@@ -925,9 +964,12 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
             sessionControl.RegisterEventClient(sessionEvents);
             sessionVolumeActive = true;
 
-            // Push the app's current volume onto the freshly acquired session; the echo this raises
-            // is recognized as ours by OnSessionVolumeChanged.
-            ApplyVolumeToSessionCore();
+            // Push the app's volume onto the freshly acquired session once the owner has set one; the
+            // echo this raises is recognized as ours by OnSessionVolumeChanged.
+            if (Volatile.Read(ref volumeAssigned) != 0)
+            {
+                ApplyVolumeToSessionCore();
+            }
         }
         catch (Exception ex)
         {
@@ -977,8 +1019,22 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
         {
             // Record before the write so the OnVolumeChanged echo it raises is recognized as ours.
             Volatile.Write(ref lastAppliedVolume, level);
+
+            // A mute set in the Volume Mixer reads as volume 0; keep the level unmuting returns to.
+            var muted = session.Mute;
+            if (muted && level <= 0.0f)
+            {
+                return;
+            }
+
             Volatile.Write(ref lastVolumeSetTicks, Stopwatch.GetTimestamp());
             session.Volume = level;
+
+            // Raising the level above zero takes back a mute set in the Volume Mixer.
+            if (muted)
+            {
+                session.Mute = false;
+            }
         }
         catch (Exception)
         {

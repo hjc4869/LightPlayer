@@ -14,8 +14,9 @@ internal sealed class VideoCpuColorPipeline
     private readonly VideoToneCurve tone;
     private readonly float[] gamut;
     private readonly float[] matrix = new float[12];
-    private readonly float[] doviLinear = new float[9];
+    private readonly float[] doviLinear = [];
     private readonly float[] luma;
+    private readonly bool dovi;
     private readonly bool hdr;
     private readonly bool sceneLight;
     private readonly bool managed;
@@ -30,7 +31,7 @@ internal sealed class VideoCpuColorPipeline
     {
         this.frame = frame;
         this.sceneLight = sceneLight;
-        bool dovi = frame.DolbyVision.IsApplicable;
+        dovi = frame.DolbyVision.IsApplicable;
         hdr = dovi || frame.ColorTransfer is VideoColorTransfer.Pq or VideoColorTransfer.Hlg or VideoColorTransfer.AppleLog;
         VideoColorPrimaries primaries = dovi ? VideoColorPrimaries.Bt2020 : frame.ColorPrimaries;
         (gamut, luma) = VideoColorGamut.ToBt709Single(primaries);
@@ -61,51 +62,24 @@ internal sealed class VideoCpuColorPipeline
             throw new ArgumentException("Software previews require a 200-nit white and 1x headroom.", nameof(options));
         tone = sceneLight || !hdr || sourcePeak <= ReferenceWhiteNits ? new VideoToneCurve() :
             !dovi && frame.Hdr10Plus.IsPresent && options.Algorithm == VideoSdrToneMappingAlgorithm.Auto &&
-                frame.Hdr10Plus.Windows[0] is { ToneMapping: true, AnchorCount: > 0 } &&
-                frame.Hdr10Plus.TargetedSystemDisplayMaximumLuminance > 0
+                VideoToneCurve.HasAuthoredCurve(frame.Hdr10Plus)
                 ? VideoToneCurve.Hdr10Plus(frame.Hdr10Plus, sourcePeak, ReferenceWhiteNits)
                 : options.Algorithm switch
                 {
                     VideoSdrToneMappingAlgorithm.Bt2390 =>
                         VideoToneCurve.Bt2390(sourcePeak, ReferenceWhiteNits, options.Bt2390KneeOffset),
                     VideoSdrToneMappingAlgorithm.Bt2446A => VideoToneCurve.Bt2446A(sourcePeak, ReferenceWhiteNits),
-                    _ => VideoToneCurve.Spline(
-                        dovi ? VideoToneCurve.NitsToPq(VideoToneCurve.PqToNits(frame.DolbyVision.SourceMinimumPq)) : 0,
-                        dovi ? VideoToneCurve.NitsToPq(VideoToneCurve.PqToNits(frame.DolbyVision.SceneAveragePq)) :
-                            VideoToneCurve.NitsToPq(frame.Hdr10Plus.SceneAverageLuminance),
-                        VideoToneCurve.NitsToPq(sourcePeak), VideoToneCurve.NitsToPq(ReferenceWhiteNits), options),
+                    _ => VideoToneCurve.SceneAdaptive(frame, dovi, sourcePeak, ReferenceWhiteNits, options),
                 };
         if (dovi)
         {
-            DolbyVisionMetadata metadata = frame.DolbyVision;
-            for (int row = 0; row < 3; row++)
-            {
-                Array.Copy(metadata.NonlinearMatrix, row * 3, matrix, row * 4, 3);
-                matrix[row * 4 + 3] = -(metadata.NonlinearMatrix[row * 3] * metadata.NonlinearOffset[0] +
-                    metadata.NonlinearMatrix[row * 3 + 1] * metadata.NonlinearOffset[1] +
-                    metadata.NonlinearMatrix[row * 3 + 2] * metadata.NonlinearOffset[2]);
-            }
-            ReadOnlySpan<float> lmsToRgb =
-            [
-                3.06441879f, -2.16597676f, 0.10155818f,
-                -0.65612108f, 1.78554118f, -0.12943749f,
-                0.01736321f, -0.04725154f, 1.03004253f,
-            ];
-            for (int row = 0; row < 3; row++)
-                for (int column = 0; column < 3; column++)
-                    doviLinear[row * 3 + column] =
-                        lmsToRgb[row * 3] * frame.DolbyVision.LinearMatrix[column] +
-                        lmsToRgb[row * 3 + 1] * frame.DolbyVision.LinearMatrix[3 + column] +
-                        lmsToRgb[row * 3 + 2] * frame.DolbyVision.LinearMatrix[6 + column];
+            matrix = VideoColorMatrices.DolbyVisionNonlinear(frame.DolbyVision);
+            doviLinear = VideoColorMatrices.DolbyVisionLinear(frame.DolbyVision);
         }
         else if (VideoPlanarLayout.IsPlanar(frame.Format))
         {
-            (float kr, float kb) = frame.ColorSpace switch
-            {
-                VideoColorSpace.Bt601 => (0.299f, 0.114f),
-                VideoColorSpace.Bt2020 => (0.2627f, 0.0593f),
-                _ => (0.2126f, 0.0722f),
-            };
+            (double red, double blue) = VideoColorMatrices.YCbCrWeights(frame.ColorSpace);
+            float kr = (float)red, kb = (float)blue;
             float kg = 1 - kr - kb;
             float maximum = (1 << frame.Layout.BitDepth) - 1;
             float codeScale = 1 << (frame.Layout.BitDepth - 8);
@@ -129,8 +103,7 @@ internal sealed class VideoCpuColorPipeline
         bool useSimd = true)
     {
         ValidateChannels(r, g, b);
-        bool enhancement = frame.DolbyVision is { IsApplicable: true, EnhancementLayerResidual: true } &&
-            frame.EnhancementLayer is not null;
+        bool enhancement = dovi && frame.DolbyVision.EnhancementLayerResidual && frame.EnhancementLayer is not null;
         if (enhancement && (er.Length < r.Length || eg.Length < r.Length || eb.Length < r.Length))
             throw new ArgumentException("Enhancement samples must cover the base-layer row.");
         int x = 0;
@@ -195,7 +168,7 @@ internal sealed class VideoCpuColorPipeline
     public void DecodeSignal(Span<float> r, Span<float> g, Span<float> b)
     {
         ValidateChannels(r, g, b);
-        if (frame.DolbyVision.IsApplicable)
+        if (dovi)
             throw new InvalidOperationException("Dolby Vision pictures are only defined once reshaped into light.");
         bool planar = VideoPlanarLayout.IsPlanar(frame.Format);
         for (int x = 0; x < r.Length; x++)
@@ -216,10 +189,12 @@ internal sealed class VideoCpuColorPipeline
     private void DecodePixel<T>(ref T r, ref T g, ref T b, T er, T eg, T eb, bool enhancement)
         where T : struct, IColorMath<T>
     {
-        if (frame.DolbyVision.IsApplicable)
+        if (dovi)
         {
             DolbyVisionMetadata metadata = frame.DolbyVision;
-            T x = Clamp(r, 0, 1), y = Clamp(g, 0, 1), z = Clamp(b, 0, 1);
+            T x = ClampToPivots(metadata.Curves[0], Clamp(r, 0, 1));
+            T y = ClampToPivots(metadata.Curves[1], Clamp(g, 0, 1));
+            T z = ClampToPivots(metadata.Curves[2], Clamp(b, 0, 1));
             r = Reshape(metadata.Curves[0], x, x, y, z);
             g = Reshape(metadata.Curves[1], y, x, y, z);
             b = Reshape(metadata.Curves[2], z, x, y, z);
@@ -240,14 +215,19 @@ internal sealed class VideoCpuColorPipeline
         }
         else
         {
-            if (VideoPlanarLayout.IsPlanar(frame.Format))
+            bool planar = VideoPlanarLayout.IsPlanar(frame.Format);
+            if (planar)
             {
                 T x = r, y = g, z = b;
                 r = Dot(matrix, 0, x, y, z) + (T)matrix[3];
                 g = Dot(matrix, 4, x, y, z) + (T)matrix[7];
                 b = Dot(matrix, 8, x, y, z) + (T)matrix[11];
             }
-            r = Clamp(r, 0, 1); g = Clamp(g, 0, 1); b = Clamp(b, 0, 1);
+            // Packed photo samples keep the out-of-range values their profile decodes.
+            if (planar || frame.PhotoColor is null)
+            {
+                r = Clamp(r, 0, 1); g = Clamp(g, 0, 1); b = Clamp(b, 0, 1);
+            }
             if (frame.PhotoColor is { } profile)
             {
                 r = PhotoToLinear(r, profile); g = PhotoToLinear(g, profile); b = PhotoToLinear(b, profile);
@@ -297,7 +277,7 @@ internal sealed class VideoCpuColorPipeline
         {
             T luminance = T.Max((T)luma[0] * r + (T)luma[1] * g + (T)luma[2] * b, 0);
             T mapped = MapLuminance(tone, luminance);
-            T scale = T.SelectGreater(luminance, 1e-6f, mapped / T.Max(luminance, 1e-6f), 0);
+            T scale = T.SelectGreater(luminance, 1e-6f, mapped / T.Max(luminance, 1e-6f), 1);
             r = r * scale; g = g * scale; b = b * scale;
         }
         if (hdr && !sceneLight)
@@ -342,7 +322,7 @@ internal sealed class VideoCpuColorPipeline
             return PqToNits(Clamp(mapped + (T)a[1], p[2], p[3]));
         }
         T encoded = Clamp(NitsToPq(luminance) / (T)p[0], 0, 1);
-        float knee = (1 + p[3]) * p[2] - p[3];
+        float knee = MathF.Max((1 + p[3]) * p[2] - p[3], 0);
         if (knee < 1)
         {
             T t = (encoded - (T)knee) / (T)(1 - knee);
@@ -400,7 +380,7 @@ internal sealed class VideoCpuColorPipeline
         T result = Piece(count - 1);
         for (int piece = count - 2; piece >= 0; piece--)
             result = T.SelectGreater(curve.Pivots[piece + 1], s, Piece(piece), result);
-        return Clamp(result, curve.Pivots[0], curve.Pivots[count]);
+        return Clamp(result, 0, 1);
 
         T Piece(int piece)
         {
@@ -426,6 +406,9 @@ internal sealed class VideoCpuColorPipeline
             return value;
         }
     }
+
+    private static T ClampToPivots<T>(DolbyVisionReshapingCurve curve, T value) where T : struct, IColorMath<T> =>
+        Clamp(value, curve.Pivots[0], curve.Pivots[Math.Clamp(curve.PivotCount - 1, 1, 8)]);
 
     private static T Residual<T>(T value, DolbyVisionMetadata metadata, int component)
         where T : struct, IColorMath<T> =>

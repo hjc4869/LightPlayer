@@ -20,8 +20,9 @@ namespace LightStudio.RemoteServices;
 /// for responses that the HTTP cache cannot reuse.
 /// </para>
 /// <para>
-/// Concurrent requests for the same image share a single download. Every filesystem operation is
-/// best-effort: a cache that cannot be read or written degrades to plain downloads.
+/// Concurrent requests for the same image share a single download, which is canceled once every
+/// request waiting for it has been. Every filesystem operation is best-effort: a cache that cannot
+/// be read or written degrades to plain downloads.
 /// </para>
 /// </remarks>
 public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
@@ -49,7 +50,7 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
     private readonly object gate = new();
     private readonly Dictionary<string, LinkedListNode<CachedImage>> entries = new(StringComparer.Ordinal);
     private readonly LinkedList<CachedImage> recency = new();
-    private readonly Dictionary<string, Task<byte[]>> pending = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PendingImage> pending = new(StringComparer.Ordinal);
 
     private bool indexed;
     private long storedBytes;
@@ -83,15 +84,21 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
     /// Returns the artwork of <paramref name="mediaFilePath"/>, downloading it with
     /// <paramref name="fetch"/> only when it is not cached yet.
     /// </summary>
-    public Task<byte[]> GetAlbumArtAsync(string mediaFilePath, Func<CancellationToken, Task<byte[]>> fetch) =>
-        GetAsync(NameFor(mediaFilePath), fetch);
+    public Task<byte[]> GetAlbumArtAsync(
+        string mediaFilePath,
+        Func<CancellationToken, Task<byte[]>> fetch,
+        CancellationToken cancellationToken = default) =>
+        GetAsync(NameFor(mediaFilePath), fetch, cancellationToken);
 
     /// <summary>
     /// Returns the preview frame of <paramref name="mediaFilePath"/>, downloading it with
     /// <paramref name="fetch"/> only when it is not cached yet.
     /// </summary>
-    public Task<byte[]> GetVideoPreviewAsync(string mediaFilePath, Func<CancellationToken, Task<byte[]>> fetch) =>
-        GetAsync(PreviewName(mediaFilePath), fetch);
+    public Task<byte[]> GetVideoPreviewAsync(
+        string mediaFilePath,
+        Func<CancellationToken, Task<byte[]>> fetch,
+        CancellationToken cancellationToken = default) =>
+        GetAsync(PreviewName(mediaFilePath), fetch, cancellationToken);
 
     /// <summary>Returns the stored preview frame of <paramref name="mediaFilePath"/>, or null when there is none.</summary>
     public Task<byte[]?> ReadVideoPreviewAsync(string mediaFilePath)
@@ -107,24 +114,64 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
         return store is null ? Task.Run(() => Write(name, preview)) : store.WriteAsync(name, preview);
     }
 
-    private Task<byte[]> GetAsync(string name, Func<CancellationToken, Task<byte[]>> fetch)
+    private async Task<byte[]> GetAsync(
+        string name,
+        Func<CancellationToken, Task<byte[]>> fetch,
+        CancellationToken cancellationToken)
     {
-        TaskCompletionSource<byte[]> completion;
+        cancellationToken.ThrowIfCancellationRequested();
+        PendingImage? image;
+        var start = false;
         lock (pending)
         {
-            if (pending.TryGetValue(name, out var running))
+            if (!pending.TryGetValue(name, out image))
             {
-                return running;
+                image = new PendingImage();
+                pending[name] = image;
+                start = true;
             }
 
-            completion = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-            pending[name] = completion.Task;
+            image.Waiters++;
         }
 
-        _ = store is null
-            ? Task.Run(() => ReadOrDownloadAsync(name, fetch, completion))
-            : ReadOrDownloadAsync(name, fetch, completion);
-        return completion.Task;
+        if (start)
+        {
+            _ = store is null
+                ? Task.Run(() => ReadOrDownloadAsync(name, fetch, image))
+                : ReadOrDownloadAsync(name, fetch, image);
+        }
+
+        try
+        {
+            return await image.Completion.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Leave(name, image);
+        }
+    }
+
+    private void Leave(string name, PendingImage image)
+    {
+        lock (pending)
+        {
+            if (--image.Waiters > 0 || image.Completion.Task.IsCompleted)
+            {
+                return;
+            }
+
+            RemovePendingLocked(name, image);
+        }
+
+        image.Cancellation.Cancel();
+    }
+
+    private void RemovePendingLocked(string name, PendingImage image)
+    {
+        if (pending.TryGetValue(name, out var current) && current == image)
+        {
+            pending.Remove(name);
+        }
     }
 
     public Task<StorageCacheUsage> MeasureAsync() => store?.MeasureAsync() ?? Task.Run(() =>
@@ -172,8 +219,9 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
     private async Task ReadOrDownloadAsync(
         string name,
         Func<CancellationToken, Task<byte[]>> fetch,
-        TaskCompletionSource<byte[]> completion)
+        PendingImage image)
     {
+        var completion = image.Completion;
         try
         {
             var data = store is null
@@ -181,7 +229,7 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
                 : await store.ReadAsync(name).ConfigureAwait(false);
             if (data is null)
             {
-                data = await fetch(CancellationToken.None).ConfigureAwait(false);
+                data = await fetch(image.Cancellation.Token).ConfigureAwait(false);
                 if (data.Length > 0)
                 {
                     if (store is null)
@@ -209,7 +257,7 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
         {
             lock (pending)
             {
-                pending.Remove(name);
+                RemovePendingLocked(name, image);
             }
         }
     }
@@ -249,16 +297,16 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
 
     private void Write(string name, byte[] data)
     {
+        var temporary = PathFor($"{name}.{Guid.NewGuid():N}.part");
         try
         {
             Directory.CreateDirectory(directory);
-            var target = PathFor(name);
-            var temporary = target + ".part";
             File.WriteAllBytes(temporary, data);
-            File.Move(temporary, target, overwrite: true);
+            File.Move(temporary, PathFor(name), overwrite: true);
         }
         catch (Exception exception) when (IsFileSystemFailure(exception))
         {
+            Delete(temporary);
             return;
         }
 
@@ -375,4 +423,18 @@ public sealed class RemoteImageCache : IStorageCache, IStorageCacheLimit
         exception is IOException or UnauthorizedAccessException;
 
     private readonly record struct CachedImage(string Name, long Length);
+
+    private sealed class PendingImage
+    {
+        public PendingImage() => RemoteRetryPolicy.Observe(Completion.Task);
+
+        public TaskCompletionSource<byte[]> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Canceled once no request waits for the image.</summary>
+        public CancellationTokenSource Cancellation { get; } = new();
+
+        /// <summary>Requests waiting for the image. Guarded by the pending map.</summary>
+        public int Waiters { get; set; }
+    }
 }

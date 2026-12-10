@@ -44,6 +44,22 @@
         <p id="port-error" class="error" data-i18n="optionsPortInvalid" hidden></p>
     </section>
 
+    <section>
+        <h2 data-i18n="optionsReadySitesHeader"></h2>
+        <p data-i18n="optionsReadySitesHint"></p>
+        <ul id="ready-sites" class="sites"></ul>
+        <p id="ready-empty" class="hint" data-i18n="optionsReadySitesEmpty" hidden></p>
+        <form id="ready-form" class="add-site">
+            <label for="ready-site" data-i18n="optionsReadySitesLabel"></label>
+            <div class="buttons">
+                <input id="ready-site" type="text" placeholder="example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+                <button type="submit" data-i18n="optionsReadySitesAdd"></button>
+            </div>
+        </form>
+        <p id="ready-error" class="error" data-i18n="optionsReadySitesInvalid" hidden></p>
+        <button id="ready-reset" type="button" data-i18n="optionsReadySitesReset"></button>
+    </section>
+
     <section id="access" hidden>
         <h2 data-i18n="optionsSiteAccessHeader"></h2>
         <p data-i18n="siteAccessMissing"></p>

@@ -40,8 +40,7 @@ public sealed record RemoteApiCredentials(string Username, string PasswordHash)
 
     public bool Verify(string username, string password)
     {
-        if (!IsUsable || !CryptographicOperations.FixedTimeEquals(
-            Encoding.UTF8.GetBytes(username), Encoding.UTF8.GetBytes(Username)))
+        if (!IsUsable)
         {
             return false;
         }
@@ -67,8 +66,18 @@ public sealed record RemoteApiCredentials(string Username, string PasswordHash)
             return false;
         }
 
+        if (expected.Length == 0)
+        {
+            return false;
+        }
+
+        // The password is hashed for an unknown user name too, so the time taken does not tell
+        // which names exist.
+        var usernameMatches = CryptographicOperations.FixedTimeEquals(
+            SHA256.HashData(Encoding.UTF8.GetBytes(username)),
+            SHA256.HashData(Encoding.UTF8.GetBytes(Username)));
         var actual = Rfc2898DeriveBytes.Pbkdf2(password, salt, iterations, HashAlgorithmName.SHA256, expected.Length);
-        return CryptographicOperations.FixedTimeEquals(actual, expected);
+        return CryptographicOperations.FixedTimeEquals(actual, expected) & usernameMatches;
     }
 }
 

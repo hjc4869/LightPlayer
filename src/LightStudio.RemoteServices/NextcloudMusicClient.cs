@@ -146,11 +146,16 @@ internal sealed class NextcloudMusicClient : IDisposable, IRemoteMediaRangeClien
         }
 
         var parsedSongs = Elements(songs).Select(ParseSong).ToArray();
-        foreach (var song in parsedSongs)
+        RememberSongs(parsedSongs);
+        return parsedSongs;
+    }
+
+    public void RememberSongs(IEnumerable<NextcloudMusicSong> songs)
+    {
+        foreach (var song in songs)
         {
             resourceMetadata[song.Id] = new ResourceMetadata(song.Path, song.Size, song.Created);
         }
-        return parsedSongs;
     }
 
     public async Task<NextcloudMusicAlbum[]> GetAlbumsPageAsync(
@@ -206,6 +211,15 @@ internal sealed class NextcloudMusicClient : IDisposable, IRemoteMediaRangeClien
             new Dictionary<string, string?> { ["id"] = trackId },
             new RangeHeaderValue(0, 0),
             cancellationToken).ConfigureAwait(false);
+
+        // An empty file has no first byte to return.
+        if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
+            && response.Content.Headers.ContentRange?.Length == 0)
+        {
+            var emptyTag = response.Headers.ETag;
+            return new RemoteResourceInfo(0, emptyTag is { IsWeak: false } ? emptyTag.ToString() : null, false);
+        }
+
         await EnsureBinarySuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
         resourceMetadata.TryGetValue(trackId, out var metadata);
@@ -577,10 +591,16 @@ internal sealed class NextcloudMusicClient : IDisposable, IRemoteMediaRangeClien
             ? result
             : null;
 
-    private static bool TryInt64(JsonElement value, out long result) =>
-        value.ValueKind == JsonValueKind.Number
-            ? value.TryGetInt64(out result)
-            : long.TryParse(value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out result);
+    private static bool TryInt64(JsonElement value, out long result)
+    {
+        result = 0;
+        return value.ValueKind switch
+        {
+            JsonValueKind.Number => value.TryGetInt64(out result),
+            JsonValueKind.String => long.TryParse(value.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out result),
+            _ => false,
+        };
+    }
 
     private static DateTimeOffset DateTime(JsonElement value, string propertyName) =>
         value.TryGetProperty(propertyName, out var property)

@@ -1434,7 +1434,7 @@ public static unsafe partial class StillImage
 
         return deep
             ? ConvertDeep(input, parameters, width, height)
-            : ConvertPacked(input, width, height);
+            : ConvertPacked(input, parameters, width, height);
     }
 
     private static bool IsDeepIntegerRgb(AVPixFmtDescriptor* descriptor) =>
@@ -1540,7 +1540,7 @@ public static unsafe partial class StillImage
         }
     }
 
-    private static VideoFrame ConvertPacked(AVFrame* input, int width, int height)
+    private static VideoFrame ConvertPacked(AVFrame* input, AVCodecParameters* parameters, int width, int height)
     {
         VideoFrame target = VideoFrame.CreateStandalone(width, height, VideoPixelFormat.Bgra32);
         SwsContext* scaler = sws_getContext(
@@ -1562,7 +1562,12 @@ public static unsafe partial class StillImage
 
         try
         {
-            if (!Scale(scaler, input, target, height))
+            AVColorSpace colorSpace = input->colorspace == AVColorSpace.AVCOL_SPC_UNSPECIFIED
+                ? parameters->color_space : input->colorspace;
+            AVColorRange range = input->color_range == AVColorRange.AVCOL_RANGE_UNSPECIFIED
+                ? parameters->color_range : input->color_range;
+            if (VideoFrameMetadata.ConfigureScaler(scaler, (AVPixelFormat)input->format, colorSpace, range, height) < 0 ||
+                !Scale(scaler, input, target, height))
                 return Fail(target);
         }
         finally
@@ -1725,12 +1730,6 @@ public static unsafe partial class StillImage
         }
     }
 
-    private static byte[] ToBgra(AVFrame* input, int width, int height)
-    {
-        using NativeBuffer pixels = ToBgraNative(input, width, height);
-        return pixels?.GetSpan().ToArray();
-    }
-
     private static NativeBuffer ToBgraNative(AVFrame* input, int width, int height)
     {
         SwsContext* scaler = sws_getContext(
@@ -1749,19 +1748,9 @@ public static unsafe partial class StillImage
 
         try
         {
-            if (input->color_range != AVColorRange.AVCOL_RANGE_UNSPECIFIED)
-            {
-                int coefficients = VideoFrameMetadata.MapColorSpace(input->colorspace, input->height) switch
-                {
-                    VideoColorSpace.Bt601 => 5,
-                    VideoColorSpace.Bt2020 => SwsColorspaceBt2020,
-                    _ => SwsColorspaceBt709,
-                };
-                if (sws_setColorspaceDetails(scaler,
-                    sws_getCoefficients(coefficients), input->color_range == AVColorRange.AVCOL_RANGE_JPEG ? 1 : 0,
-                    sws_getCoefficients(SwsColorspaceBt709), 1, 0, 1 << 16, 1 << 16) < 0)
-                    return null;
-            }
+            if (VideoFrameMetadata.ConfigureScaler(scaler, (AVPixelFormat)input->format, input->colorspace,
+                    input->color_range, input->height) < 0)
+                return null;
 
             int stride = checked(width * 4);
             var pixels = new NativeBuffer(checked(stride * height));

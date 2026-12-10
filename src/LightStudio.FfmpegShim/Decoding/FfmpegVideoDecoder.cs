@@ -33,16 +33,20 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
 
     private const int DecodeErrorThreshold = 3;
     private const double PerformanceSmoothingFactor = 0.1;
+    private const int MaxDecodeSubmissions = 64;
 
-    // Surfaces held on top of whatever the frame budget itself admits: the frame the queue was
-    // allowed to overshoot its byte ceiling by, the one being shown, the one being drawn, the one
-    // the decoder is waiting to hand over, and a little slack so a burst does not tip the pipeline
-    // into reading frames back.
-    private const int SurfaceHeadroom = 8;
+    // Surfaces held outside the decoded-frame queue: one waiting in the decoder pump to enter a
+    // full queue, one presented on screen, one in-flight draw operation, up to eight pending GPU
+    // read fences, and a spare for transient capture or handoff.
+    private const int DownstreamSurfaceReserve = 12;
 
-    // Surfaces the renderer has yet to let go of after their frame left the screen: the draw the
-    // compositor still holds, one on its way to it, and a GPU read not yet seen to finish, plus a spare.
-    private const int RenderHeldSurfaces = 4;
+    // Surfaces held on top of the floor of the byte budget: one frame the queue may overshoot its
+    // byte ceiling by, plus every surface held downstream of the queue.
+    private const int SurfaceHeadroom = DownstreamSurfaceReserve + 1;
+
+    // Surfaces held by the renderer and its GPU read fences beyond the four slots FramePoolSize
+    // already adds on top of the frame queue capacity.
+    private const int RenderHeldSurfaces = DownstreamSurfaceReserve - 4;
 
     // Fewer than this and the renderer runs dry between decodes; more and nothing is gained, while
     // every entry is another whole frame of video memory reserved for the life of the stream.
@@ -52,10 +56,6 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     // A display cannot be larger than this, so a size beyond it is a layout that has gone wrong
     // rather than a request, and reserving surfaces for it would exhaust video memory.
     private const int MaximumDeviceScale = 16384;
-
-    // Set in the requested size to ask the device for an already converted picture. Above every
-    // size bit, so one write still carries both halves of the request.
-    private const long PackedRgbRequest = 1L << 62;
 
     // D3D11_BIND_FLAG, which no binding exposes because it belongs to Direct3D rather than FFmpeg.
     private const uint D3D11BindShaderResource = 0x8;
@@ -150,6 +150,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
 
     private readonly bool alphaMode;
     private VideoFrameDeliveryPath deliveryPath;
+    private VideoFrameDeliveryPath loggedDeliveryPath;
     private AVPixelFormat deliveredSampleFormat = AVPixelFormat.AV_PIX_FMT_NONE;
     private VideoPixelFormat? deliveredFormat;
     private VideoColorSpace deliveredColorSpace;
@@ -167,7 +168,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     private double deliveredHdr10PlusSceneAverageLuminance;
     private int deliveredHdr10PlusAnchorCount;
     private bool deliveredHdr10PlusToneMapping;
-    private readonly Queue<double> decodeSubmissions = new();
+    private readonly List<(long Timestamp, double Started)> decodeSubmissions = new();
+    private long receivedTimestamp = AV_NOPTS_VALUE;
     private double pendingDecodeWorkSeconds;
     private double decodeFrameTimeMilliseconds;
     private double estimatedDecodeLatencyMilliseconds;
@@ -177,6 +179,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     private AVPacket* rebuildPacket;
     private int sequenceWidth;
     private int sequenceHeight;
+    private int rebuildWidth;
+    private int rebuildHeight;
 
     public FfmpegVideoDecoder(IPacketSource packetSource, VideoDecoderOptions options = null)
     {
@@ -424,29 +428,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         if (deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_MEDIACODEC && !OperatingSystem.IsAndroid())
             return null;
 
-        if (FindHardwareConfig(defaultDecoder, deviceType) != null)
-            return defaultDecoder;
-
-        // avcodec_find_decoder may prefer a software wrapper such as libdav1d. Match the CLI's
-        // hardware selection by finding a decoder for the same codec ID that advertises the
-        // requested device type.
-        void* iterator = null;
-        AVCodec* candidate;
-        while ((candidate = av_codec_iterate(&iterator)) != null)
-        {
-            if (candidate == defaultDecoder ||
-                candidate->id != codecParameters->codec_id ||
-                candidate->type != AVMediaType.AVMEDIA_TYPE_VIDEO ||
-                av_codec_is_decoder(candidate) == 0)
-            {
-                continue;
-            }
-
-            if (FindHardwareConfig(candidate, deviceType) != null)
-                return candidate;
-        }
-
-        return null;
+        return FfmpegHardwareDevices.FindDecoder(codecParameters->codec_id, deviceType, defaultDecoder, out _);
     }
 
     private static IReadOnlyList<string> GetHardwareCandidates(VideoDecoderOptions options)
@@ -483,7 +465,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         if (deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
             return false;
 
-        AVCodecHWConfig* match = FindHardwareConfig(decoder, deviceType);
+        AVCodecHWConfig* match = FfmpegHardwareDevices.FindConfig(decoder, deviceType);
         if (match == null)
         {
             AppLog.Warning(
@@ -840,37 +822,28 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         return Math.Max(depth, 8);
     }
 
-    private static AVCodecHWConfig* FindHardwareConfig(AVCodec* decoder, AVHWDeviceType deviceType)
-    {
-        for (int index = 0; ; index++)
-        {
-            AVCodecHWConfig* config = avcodec_get_hw_config(decoder, index);
-            if (config == null)
-                return null;
-
-            int methods = (int)config->methods;
-            if (config->device_type == deviceType &&
-                (methods & 1 /* (int)AvCodecHwConfigMethod.AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX*/ ) != 0)
-            {
-                return config;
-            }
-        }
-    }
-
     [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static AVPixelFormat SelectHardwareFormat(AVCodecContext* context, AVPixelFormat* formats)
     {
-        if (context != null && context->opaque != null)
+        try
         {
-            var owner = GCHandle.FromIntPtr((IntPtr)context->opaque).Target as FfmpegVideoDecoder;
-            if (owner is not null)
+            if (context != null && context->opaque != null)
             {
-                for (AVPixelFormat* format = formats; *format != AVPixelFormat.AV_PIX_FMT_NONE; format++)
+                var owner = GCHandle.FromIntPtr((IntPtr)context->opaque).Target as FfmpegVideoDecoder;
+                if (owner is not null)
                 {
-                    if (*format == owner.hardwarePixelFormat)
-                        return *format;
+                    for (AVPixelFormat* format = formats; *format != AVPixelFormat.AV_PIX_FMT_NONE; format++)
+                    {
+                        if (*format == owner.hardwarePixelFormat)
+                            return *format;
+                    }
                 }
             }
+        }
+        catch (Exception exception)
+        {
+            // Nothing may unwind into libavcodec; its default also takes the device's format.
+            AppLog.Error("FFmpeg.Decode", "Hardware pixel format selection failed; using FFmpeg's default.", exception);
         }
 
         return avcodec_default_get_format(context, formats);
@@ -902,6 +875,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             hardwareOwner.Free();
         hardwarePixelFormat = AVPixelFormat.AV_PIX_FMT_NONE;
         surfaceKind = VideoSurfaceKind.None;
+        sharedSurfaceBudget = 0;
+        sharedSurfaceBudgetReported = false;
         surfaceDevice = IntPtr.Zero;
         EndSurfacePool();
         hardwareDeviceType = string.Empty;
@@ -947,6 +922,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
 
         codec = replacement;
         lastPts = MediaTime.NoTimestamp;
+        loggedDeliveryPath = VideoFrameDeliveryPath.Unknown;
         softwareFallbackOccurred = true;
         deliveryPath = VideoFrameDeliveryPath.Unknown;
         deliveredSampleFormat = AVPixelFormat.AV_PIX_FMT_NONE;
@@ -1023,6 +999,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             SamplePixelFormat = DescribePixelFormat(deliveredSampleFormat),
             OutputFormat = deliveredFormat,
             SurfaceKind = hardwareActive ? surfaceKind : VideoSurfaceKind.None,
+            SharedSurfaceQueueCapacity = hardwareActive ? SharedSurfaceQueueCapacity() : 0,
             RendererSurfaceKind = VideoFrameCapabilities.SupportedSurfaceKind,
             RendererMaxPlanarBytesPerSample = VideoFrameCapabilities.MaxPlanarBytesPerSample,
             ZeroCopyActive = deliveryPath is VideoFrameDeliveryPath.HardwareSurface
@@ -1096,12 +1073,18 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     private (int Width, int Height) DeviceScaledSize() =>
         deviceScalingRequested && deviceScaler is not null ? deviceScaler.ActiveSize : default;
 
+    private int SharedSurfaceQueueCapacity() =>
+        sharedSurfaceBudget > 0 ? Math.Max(1, sharedSurfaceBudget - DownstreamSurfaceReserve) : 0;
+
     /// <summary>Republishes the snapshot when a frame arrives configured differently from the last.</summary>
-    private void NoteDelivery(VideoFrame target, VideoFrameDeliveryPath path, AVPixelFormat sampleFormat)
+    private void NoteDelivery(
+        VideoFrame target,
+        VideoFrameDeliveryPath path,
+        AVPixelFormat sampleFormat,
+        bool transientSurfaceReadback = false)
     {
         VideoDecoderDiagnostics current = diagnostics;
-        bool configurationChanged =
-            deliveryPath != path ||
+        bool settingsChanged =
             deliveredFormat != target.Format ||
             deliveredSampleFormat != sampleFormat ||
             deliveredColorSpace != target.ColorSpace ||
@@ -1119,29 +1102,13 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             current.DeviceScaledSize != DeviceScaledSize() ||
             current.RendererSurfaceKind != VideoFrameCapabilities.SupportedSurfaceKind ||
             current.RendererMaxPlanarBytesPerSample != VideoFrameCapabilities.MaxPlanarBytesPerSample;
-        if (deliveryPath == path &&
-            deliveredFormat == target.Format &&
-            deliveredSampleFormat == sampleFormat &&
-            deliveredColorSpace == target.ColorSpace &&
-            deliveredColorPrimaries == target.ColorPrimaries &&
-            deliveredColorTransfer == target.ColorTransfer &&
+        bool configurationChanged = settingsChanged || deliveryPath != path;
+        if (!configurationChanged &&
             deliveredHdrPeakLuminance == target.HdrPeakLuminance &&
-            deliveredColorRange == target.ColorRange &&
-            deliveredChromaLocation == target.ChromaLocation &&
-            deliveredDolbyVisionActive == target.DolbyVision.IsPresent &&
-            deliveredDolbyVisionEnhancementLayerActive == (target.EnhancementLayer is not null) &&
-            deliveredHdr10PlusActive == target.Hdr10Plus.IsPresent &&
-            deliveredHdr10PlusApplicationVersion == target.Hdr10Plus.ApplicationVersion &&
-            deliveredHdr10PlusWindowCount == target.Hdr10Plus.WindowCount &&
             deliveredHdr10PlusTargetLuminance == target.Hdr10Plus.TargetedSystemDisplayMaximumLuminance &&
             deliveredHdr10PlusSceneAverageLuminance == target.Hdr10Plus.SceneAverageLuminance &&
             deliveredHdr10PlusAnchorCount == target.Hdr10Plus.Windows[0].AnchorCount &&
-            deliveredHdr10PlusToneMapping == target.Hdr10Plus.Windows[0].ToneMapping &&
-            current.Width == Width &&
-            current.Height == Height &&
-            current.DeviceScaledSize == DeviceScaledSize() &&
-            current.RendererSurfaceKind == VideoFrameCapabilities.SupportedSurfaceKind &&
-            current.RendererMaxPlanarBytesPerSample == VideoFrameCapabilities.MaxPlanarBytesPerSample)
+            deliveredHdr10PlusToneMapping == target.Hdr10Plus.Windows[0].ToneMapping)
         {
             return;
         }
@@ -1168,6 +1135,16 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         if (!configurationChanged)
             return;
 
+        // Transient surface-pool pressure is already reported by the budget warning; avoid logging
+        // a delivery reconfiguration on every temporary fallback and recovery.
+        if (!settingsChanged &&
+            ((transientSurfaceReadback && loggedDeliveryPath != VideoFrameDeliveryPath.Unknown) ||
+             loggedDeliveryPath == path))
+        {
+            return;
+        }
+
+        loggedDeliveryPath = path;
         AppLog.Information(
             "FFmpeg.Decode",
             $"#{id} delivery configured: path={path}; size={target.Width}x{target.Height}; " +
@@ -1207,7 +1184,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
 
         // A seek abandons a pending rebuild; the next keyframe is checked again.
         FreeRebuildPacket();
-        avcodec_flush_buffers(codec);
+        if (codec != null)
+            avcodec_flush_buffers(codec);
         enhancementDecoder?.Flush();
         alphaAdditionDecoder?.Flush();
         lastPts = MediaTime.NoTimestamp;
@@ -1224,7 +1202,11 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         DecoderStatus status = SendCore(packet);
         pendingDecodeWorkSeconds += MediaTime.Now - started;
         if (!packet.IsEndOfStream && status == DecoderStatus.Ok)
-            decodeSubmissions.Enqueue(started);
+        {
+            if (decodeSubmissions.Count == MaxDecodeSubmissions)
+                decodeSubmissions.RemoveAt(0);
+            decodeSubmissions.Add((packet.Handle->pts, started));
+        }
         return status;
     }
 
@@ -1263,8 +1245,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             return DecoderStatus.NeedMoreInput;
 
         AdoptNewExtradata(packet.Handle);
-        if (NeedsLargerSequence(packet))
-            return BeginRebuild(context, packet);
+        if (NeedsLargerSequence(packet, out int largerWidth, out int largerHeight))
+            return BeginRebuild(context, packet, largerWidth, largerHeight);
 
         int ret = avcodec_send_packet(context, packet.Handle);
         if (ret >= 0)
@@ -1326,38 +1308,59 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
 
     /// <summary>
     /// Whether <paramref name="packet"/> is a keyframe of a hardware-decoded AV1 stream whose sequence
-    /// is larger than the one the current context was sized for. The first sequence a context sees
-    /// sizes it, so only growth after that counts.
+    /// is larger than the one the current context was sized for, and the size a rebuilt context needs.
+    /// The first sequence a context sees sizes it, so only growth after that counts.
     /// </summary>
-    private bool NeedsLargerSequence(MediaPacket packet)
+    private bool NeedsLargerSequence(MediaPacket packet, out int width, out int height)
     {
         if (!usingHardwareDecoder || !packet.IsKeyFrame || packet.Handle->data == null ||
             codecParameters == null || codecParameters->codec_id != AVCodecID.AV_CODEC_ID_AV1 ||
             !ImageEncoding.Av1Bitstream.TryReadSequenceSize(
-                new ReadOnlySpan<byte>(packet.Handle->data, packet.Handle->size), out int width, out int height))
+                new ReadOnlySpan<byte>(packet.Handle->data, packet.Handle->size), out width, out height))
         {
+            width = height = 0;
             return false;
         }
 
-        bool first = sequenceWidth == 0;
-        bool grows = !first && (width > sequenceWidth || height > sequenceHeight);
-        sequenceWidth = Math.Max(sequenceWidth, width);
-        sequenceHeight = Math.Max(sequenceHeight, height);
-        return grows;
+        if (sequenceWidth == 0)
+        {
+            sequenceWidth = width;
+            sequenceHeight = height;
+            return false;
+        }
+
+        if (width <= sequenceWidth && height <= sequenceHeight)
+            return false;
+
+        width = Math.Max(sequenceWidth, width);
+        height = Math.Max(sequenceHeight, height);
+        return true;
     }
 
-    private DecoderStatus BeginRebuild(AVCodecContext* context, MediaPacket packet)
+    private DecoderStatus BeginRebuild(AVCodecContext* context, MediaPacket packet, int width, int height)
     {
         rebuildPacket = av_packet_clone(packet.Handle);
         if (rebuildPacket == null)
             throw new OutOfMemoryException("Could not hold the keyframe of a larger AV1 sequence.");
 
+        int drain = avcodec_send_packet(context, null);
+        if (FfmpegError.IsTryAgain(drain))
+        {
+            // Output is still pending; the keyframe comes back once it has been received.
+            FreeRebuildPacket();
+            return DecoderStatus.NeedMoreInput;
+        }
+
+        rebuildWidth = width;
+        rebuildHeight = height;
         AppLog.Information(
             "FFmpeg.Decode",
-            $"#{id} AV1 sequence grows to {sequenceWidth}x{sequenceHeight}; draining the hardware decoder to rebuild it.");
-        int drain = avcodec_send_packet(context, null);
+            $"#{id} AV1 sequence grows to {width}x{height}; draining the hardware decoder to rebuild it.");
         if (drain < 0 && !FfmpegError.IsEndOfFile(drain))
-            return CompleteRebuild() == DecoderStatus.Ok ? DecoderStatus.Ok : DecoderStatus.Recovered;
+        {
+            DecoderStatus rebuilt = CompleteRebuild();
+            return rebuilt is DecoderStatus.Ok or DecoderStatus.Fatal ? rebuilt : DecoderStatus.Recovered;
+        }
         return DecoderStatus.Ok;
     }
 
@@ -1368,6 +1371,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         rebuildPacket = null;
         try
         {
+            sequenceWidth = rebuildWidth;
+            sequenceHeight = rebuildHeight;
             codecParameters->width = sequenceWidth;
             codecParameters->height = sequenceHeight;
             Width = sequenceWidth;
@@ -1383,11 +1388,17 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             codec = OpenCodec();
             lastPts = MediaTime.NoTimestamp;
             deliveryPath = VideoFrameDeliveryPath.Unknown;
+            loggedDeliveryPath = VideoFrameDeliveryPath.Unknown;
             deliveredSampleFormat = AVPixelFormat.AV_PIX_FMT_NONE;
             deliveredFormat = null;
             PublishDiagnostics();
             int sent = avcodec_send_packet(codec, pending);
             return sent >= 0 ? DecoderStatus.Ok : ClassifyDecodeError(sent);
+        }
+        catch (FfmpegException exception)
+        {
+            AppLog.Error("FFmpeg.Decode", $"#{id} could not rebuild the decoder for the larger AV1 sequence.", exception);
+            return DecoderStatus.Fatal;
         }
         finally
         {
@@ -1463,9 +1474,11 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         try
         {
             // The stream's own geometry, which a device-scaled picture no longer carries and the
-            // layout above must not be told has changed.
-            decodedWidth = target->width;
-            decodedHeight = target->height;
+            // layout above must not be told has changed. A hardware frame still carries the left
+            // and top of its cropping, which readback applies.
+            decodedWidth = target->width - (int)target->crop_left;
+            decodedHeight = target->height - (int)target->crop_top;
+            receivedTimestamp = target->pts;
             decoded = Convert(ScaleOnDevice(target));
             consecutiveDecodeErrors = 0;
             Interlocked.Increment(ref decodedFrames);
@@ -1499,13 +1512,49 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         if (decodeSubmissions.Count == 0)
             return;
 
-        double latency = (MediaTime.Now - decodeSubmissions.Dequeue()) * 1000.0;
+        double latency = (MediaTime.Now - CompleteSubmissions(receivedTimestamp)) * 1000.0;
         if (latency > 0)
         {
             Volatile.Write(
                 ref estimatedDecodeLatencyMilliseconds,
                 Smooth(Volatile.Read(ref estimatedDecodeLatencyMilliseconds), latency));
         }
+    }
+
+    /// <summary>
+    /// Retires the packet a frame at <paramref name="timestamp"/> came from, and returns when it was
+    /// sent. Packets shown no later than the frame, and untimed ones sent before it, are retired too:
+    /// they are done even when they made no frame of their own, as the second field of a pair.
+    /// </summary>
+    private double CompleteSubmissions(long timestamp)
+    {
+        int match = 0;
+        if (timestamp != AV_NOPTS_VALUE)
+        {
+            for (int i = 0; i < decodeSubmissions.Count; i++)
+            {
+                if (decodeSubmissions[i].Timestamp == timestamp)
+                {
+                    match = i;
+                    break;
+                }
+            }
+        }
+
+        double started = decodeSubmissions[match].Started;
+        int kept = 0;
+        for (int i = 0; i < decodeSubmissions.Count; i++)
+        {
+            long submitted = decodeSubmissions[i].Timestamp;
+            bool done = i == match ||
+                        (timestamp != AV_NOPTS_VALUE &&
+                         (submitted == AV_NOPTS_VALUE ? i < match : submitted <= timestamp));
+            if (!done)
+                decodeSubmissions[kept++] = decodeSubmissions[i];
+        }
+
+        decodeSubmissions.RemoveRange(kept, decodeSubmissions.Count - kept);
+        return started;
     }
 
     private static double Smooth(double current, double sample) =>
@@ -1697,6 +1746,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         VideoFrame target;
         VideoFrameDeliveryPath path;
         AVPixelFormat sampleFormat = inputFormat;
+        bool transientSurfaceReadback = false;
         hardwareFrameFormatNegotiated = transferredFrame != null && inputFormat == hardwarePixelFormat;
 
         if (outputWindow is not null && inputFormat == AVPixelFormat.AV_PIX_FMT_MEDIACODEC)
@@ -1715,7 +1765,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             // rest is applied on readback, which a shared surface cannot have.
             bool cropped = input->crop_left > 0 || input->crop_top > 0;
             VideoFrame shared = !cropped && surfaceFormat is { } directSurface
-                ? TryShareSurface(input, directSurface, width, height)
+                ? TryShareSurface(input, directSurface, width, height, out transientSurfaceReadback)
                 : null;
             if (shared is not null)
             {
@@ -1822,6 +1872,20 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         target.SourceWidth = decodedWidth;
         target.SourceHeight = decodedHeight;
 
+        try
+        {
+            enhancementDecoder?.Prepare(timestamp, target.DolbyVision.EnhancementLayerResidual);
+        }
+        catch (FfmpegException exception)
+        {
+            AppLog.Warning(
+                "FFmpeg.Decode",
+                $"#{id} Dolby Vision enhancement-layer decode failed; using the base layer only.",
+                exception);
+            enhancementDecoder?.Dispose();
+            enhancementDecoder = null;
+        }
+
         VideoFrame enhancementLayer = enhancementDecoder?.Take(timestamp);
         if (target.DolbyVision.EnhancementLayerResidual)
             target.AttachEnhancementLayer(enhancementLayer);
@@ -1831,7 +1895,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         Width = decodedWidth > 0 ? decodedWidth : width;
         Height = decodedHeight > 0 ? decodedHeight : height;
         lastPts = pts;
-        NoteDelivery(target, path, sampleFormat);
+        NoteDelivery(target, path, sampleFormat, transientSurfaceReadback);
         return target;
     }
 
@@ -1981,8 +2045,14 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     /// been found able to import surfaces of this kind, which is the case until it has drawn once
     /// and permanently again if importing ever fails.
     /// </summary>
-    private VideoFrame TryShareSurface(AVFrame* input, VideoPixelFormat format, int width, int height)
+    private VideoFrame TryShareSurface(
+        AVFrame* input,
+        VideoPixelFormat format,
+        int width,
+        int height,
+        out bool budgetExhausted)
     {
+        budgetExhausted = false;
         if (!VideoFrameCapabilities.SupportsSurfaces(surfaceKind) ||
             Volatile.Read(ref surfaceDeliveryRejected) != 0)
             return null;
@@ -1994,6 +2064,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         if (Interlocked.Increment(ref sharedSurfaces) > sharedSurfaceBudget)
         {
             ReleaseSharedSurface();
+            budgetExhausted = true;
             if (!sharedSurfaceBudgetReported)
             {
                 sharedSurfaceBudgetReported = true;
@@ -2200,11 +2271,10 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             target.AttachEnhancementLayer(enhancement.AddRef());
     }
 
-    /// <summary>Retains decoder planes on browsers, or copies them into a pooled buffer.</summary>
+    /// <summary>Retains the decoder's planes, or copies bottom-up rows into a pooled buffer.</summary>
     private VideoFrame CopyPlanes(AVFrame* input, VideoPixelFormat format, int width, int height)
     {
-        if (OperatingSystem.IsBrowser() &&
-            input->linesize[0] > 0 && input->linesize[1] > 0 && input->linesize[2] >= 0)
+        if (input->linesize[0] > 0 && input->linesize[1] > 0 && input->linesize[2] >= 0)
         {
             AVFrame* retained = av_frame_clone(input);
             if (retained != null)
@@ -2321,7 +2391,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
 
         try
         {
-            if (alpha->width != width || alpha->height != height || alpha->buf[0] == null || input->buf[0] == null)
+            if (alpha->width != width || alpha->height != height || alpha->buf[0] == null || input->buf[0] == null ||
+                !HasMatchingAlphaPlane(alpha, alphaFormat))
                 return null;
 
             if (alphaComposite == null)
@@ -2344,14 +2415,14 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             }
             alphaComposite->data[3] = alpha->data[0];
             alphaComposite->linesize[3] = alpha->linesize[0];
-            for (uint buffer = 0; buffer < 7; buffer++)
-            {
-                if (input->buf[buffer] != null)
-                    alphaComposite->buf[slot++] = av_buffer_ref(input->buf[buffer]);
-            }
-            alphaComposite->buf[slot] = av_buffer_ref(alpha->buf[0]);
             try
             {
+                for (uint buffer = 0; buffer < 7; buffer++)
+                {
+                    if (input->buf[buffer] != null)
+                        alphaComposite->buf[slot++] = ReferenceBuffer(input->buf[buffer]);
+                }
+                alphaComposite->buf[slot] = ReferenceBuffer(alpha->buf[0]);
                 return ConvertToBgra(alphaComposite, width, height, alphaFormat);
             }
             finally
@@ -2363,6 +2434,30 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
         {
             av_frame_free(&alpha);
         }
+    }
+
+    /// <summary>Whether the alpha picture's luma has the sample layout of <paramref name="format"/>'s alpha plane.</summary>
+    private static bool HasMatchingAlphaPlane(AVFrame* alpha, AVPixelFormat format)
+    {
+        AVPixFmtDescriptor* source = av_pix_fmt_desc_get((AVPixelFormat)alpha->format);
+        AVPixFmtDescriptor* target = av_pix_fmt_desc_get(format);
+        if (source == null || target == null || source->nb_components == 0 || target->nb_components < 4 ||
+            (source->flags & (AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_PAL |
+                              AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_FLOAT | AV_PIX_FMT_FLAG_BE)) != 0)
+            return false;
+
+        AVComponentDescriptor luma = source->comp[0];
+        AVComponentDescriptor plane = target->comp[3];
+        return luma.plane == 0 && luma.step == plane.step && luma.offset == plane.offset &&
+               luma.shift == plane.shift && luma.depth == plane.depth;
+    }
+
+    private static AVBufferRef* ReferenceBuffer(AVBufferRef* buffer)
+    {
+        AVBufferRef* reference = av_buffer_ref(buffer);
+        if (reference == null)
+            throw new FfmpegException("av_buffer_ref returned null", 0);
+        return reference;
     }
 
     private VideoFrame ConvertToBgra(AVFrame* input, int width, int height, AVPixelFormat inputFormat)
@@ -2496,24 +2591,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     {
         // Without this, BT.709 content (anything HD) is converted with BT.601 coefficients and
         // comes out visibly over-saturated.
-        int space = colorSpace == AVColorSpace.AVCOL_SPC_UNSPECIFIED
-            ? (scalerHeight >= 720 ? (int)AVColorSpace.AVCOL_SPC_BT709 : (int)AVColorSpace.AVCOL_SPC_BT470BG)
-            : (int)colorSpace;
-
-        int* coefficients = sws_getCoefficients(space);
-        if (coefficients == null)
-            return;
-
-        int sourceFullRange = colorRange == AVColorRange.AVCOL_RANGE_JPEG ? 1 : 0;
-        sws_setColorspaceDetails(
-            scaler,
-            coefficients,
-            sourceFullRange,
-            coefficients,
-            1,
-            0,
-            1 << 16,
-            1 << 16);
+        VideoFrameMetadata.ConfigureScaler(scaler, scalerInputFormat, colorSpace, colorRange, scalerHeight);
     }
 
     public void Dispose()

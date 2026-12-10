@@ -6,6 +6,7 @@ using Android.Graphics;
 using Android.Graphics.Drawables;
 using Android.Media;
 using Android.Media.Session;
+using Android.OS;
 using LightStudio.LightPlayer.Services.Playback;
 
 namespace LightStudio.LightPlayer.Android.Services;
@@ -16,6 +17,8 @@ namespace LightStudio.LightPlayer.Android.Services;
 /// the OS (lock screen, media notification, hardware/Bluetooth media keys) and raises the transport
 /// events the shared playback controller listens to. While an item is loaded it runs
 /// <see cref="MediaPlaybackService"/> as a foreground service so playback continues in the background.
+/// Playback holds audio focus while it runs and pauses when focus is lost or the output falls back to
+/// the speaker.
 /// </summary>
 internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDisposable
 {
@@ -37,6 +40,10 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
 
     private readonly Context context;
     private readonly MediaSession session;
+    private readonly AudioManager audioManager;
+    private readonly AudioFocusRequestClass focusRequest;
+    private readonly NoisyReceiver noisyReceiver;
+    private readonly Handler mainHandler = new(Looper.MainLooper);
     private readonly object gate = new();
 
     private string title = string.Empty;
@@ -49,6 +56,7 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
     private bool hasItem;
     private bool serviceRunning;
     private bool foregroundStartPending;
+    private bool resumeOnFocusGain;
     private bool disposed;
 
     /// <summary>
@@ -65,7 +73,19 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
         this.context = context.ApplicationContext ?? context;
         session = new MediaSession(this.context, "LightPlayer");
         session.SetCallback(new TransportCallback(this));
-        session.Active = true;
+        audioManager = (AudioManager)this.context.GetSystemService(Context.AudioService);
+        focusRequest = new AudioFocusRequestClass.Builder(AudioFocus.Gain)
+            .SetAudioAttributes(new AudioAttributes.Builder()
+                .SetUsage(AudioUsageKind.Media)
+                .SetContentType(AudioContentType.Music)
+                .Build())
+            .SetOnAudioFocusChangeListener(new FocusListener(this))
+            .Build();
+        noisyReceiver = new NoisyReceiver(this);
+        this.context.RegisterReceiver(
+            noisyReceiver,
+            new IntentFilter(AudioManager.ActionAudioBecomingNoisy),
+            ReceiverFlags.NotExported);
         Instance = this;
         UpdateSession();
     }
@@ -96,10 +116,21 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
 
     public void SetPlaybackState(bool isPlaying, bool hasItem)
     {
+        bool started;
         lock (gate)
         {
+            started = isPlaying && !this.isPlaying;
             this.isPlaying = isPlaying;
             this.hasItem = hasItem;
+        }
+
+        if (started)
+        {
+            RequestAudioFocus();
+        }
+        else if (!hasItem)
+        {
+            AbandonAudioFocus();
         }
 
         // Playback started again (necessarily from inside the app, since a dismissed transport
@@ -107,7 +138,13 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
         if (isPlaying && transportDismissed)
         {
             transportDismissed = false;
-            session.Active = true;
+        }
+
+        // Media buttons are only routed here while there is something to play.
+        var active = hasItem && !transportDismissed;
+        if (session.Active != active)
+        {
+            session.Active = active;
         }
 
         UpdateSession();
@@ -247,7 +284,56 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
 
         transportDismissed = true;
         session.Active = false;
+        AbandonAudioFocus();
         StopForeground();
+    }
+
+    private void RequestAudioFocus()
+    {
+        resumeOnFocusGain = false;
+        if (audioManager.RequestAudioFocus(focusRequest) != AudioFocusRequest.Granted)
+        {
+            // Another app holds focus that cannot be shared, such as a call. Posted so the pause does
+            // not re-enter the playback controller while it is still publishing this state.
+            mainHandler.Post(RaisePause);
+        }
+    }
+
+    private void AbandonAudioFocus()
+    {
+        resumeOnFocusGain = false;
+        audioManager.AbandonAudioFocusRequest(focusRequest);
+    }
+
+    private void OnAudioFocusChange(AudioFocus change)
+    {
+        switch (change)
+        {
+            case AudioFocus.Gain:
+                if (resumeOnFocusGain)
+                {
+                    resumeOnFocusGain = false;
+                    RaisePlay();
+                }
+                break;
+            case AudioFocus.LossTransient:
+                if (IsPlaying)
+                {
+                    resumeOnFocusGain = true;
+                    RaisePause();
+                }
+                break;
+            case AudioFocus.Loss:
+                AbandonAudioFocus();
+                RaisePause();
+                break;
+        }
+    }
+
+    private void OnBecomingNoisy()
+    {
+        resumeOnFocusGain = false;
+        RaisePause();
     }
 
     private void UpdateSession()
@@ -529,6 +615,8 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
 
         disposed = true;
         StopForeground();
+        context.UnregisterReceiver(noisyReceiver);
+        AbandonAudioFocus();
         session.Active = false;
         session.Release();
         lock (gate)
@@ -556,5 +644,22 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
         public override void OnSeekTo(long pos) => owner.RaiseSeek(TimeSpan.FromMilliseconds(Math.Max(0, pos)));
 
         public override void OnStop() => owner.RaiseStop();
+    }
+
+    private sealed class FocusListener(AndroidSystemMediaControls owner)
+        : Java.Lang.Object, AudioManager.IOnAudioFocusChangeListener
+    {
+        public void OnAudioFocusChange(AudioFocus focusChange) => owner.OnAudioFocusChange(focusChange);
+    }
+
+    private sealed class NoisyReceiver(AndroidSystemMediaControls owner) : BroadcastReceiver
+    {
+        public override void OnReceive(Context context, Intent intent)
+        {
+            if (intent?.Action == AudioManager.ActionAudioBecomingNoisy)
+            {
+                owner.OnBecomingNoisy();
+            }
+        }
     }
 }

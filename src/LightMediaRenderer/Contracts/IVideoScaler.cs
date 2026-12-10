@@ -81,7 +81,8 @@ public interface IVideoScaler
 
     /// <summary>
     /// SkSL defining <c>float3 scaleScene(float2 coord)</c> over the <c>source</c> child, or null
-    /// to read one sample and leave the filtering to <see cref="Sampling"/>.
+    /// to read one sample and leave the filtering to <see cref="Sampling"/>. Pictures with alpha also
+    /// call <c>float4 scaleSceneRgba(float2 coord)</c>, which filters premultiplied alpha with the color.
     /// </summary>
     string? Function { get; }
 

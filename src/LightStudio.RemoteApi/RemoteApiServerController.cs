@@ -3,6 +3,7 @@ using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Threading.Tasks;
 using LightStudio.FfmpegShim.Decoding;
 using LightStudio.FfmpegShim.Transcoding;
 using LightStudio.LightPlayer.Services;
@@ -24,6 +25,7 @@ public sealed class RemoteApiServerController : IRemoteApiServerController, IRem
     private readonly Func<HardwareDecoderSettings>? hardwareSettings;
     private readonly byte[]? tokenSecret;
     private RemoteApiServer? server;
+    private Task stopping = Task.CompletedTask;
     private RemoteApiSettings appliedSettings = RemoteApiSettings.Disabled;
     private RemoteApiServerState state = RemoteApiServerState.Stopped;
 
@@ -189,9 +191,10 @@ public sealed class RemoteApiServerController : IRemoteApiServerController, IRem
         }
 
         Stop();
+        RemoteApiServer? next = null;
         try
         {
-            var next = new RemoteApiServer(services, multimediaPlatform, new RemoteApiHostOptions
+            next = new RemoteApiServer(services, multimediaPlatform, new RemoteApiHostOptions
             {
                 ListenerPrefix = listenerPrefix,
                 StaticFilesPath = staticFilesPath,
@@ -209,21 +212,39 @@ public sealed class RemoteApiServerController : IRemoteApiServerController, IRem
         catch (Exception ex)
         {
             AppLog.Error("RemoteApi.Controller", $"Remote API failed to start at {displayAddress}.", ex);
+            next?.Dispose();
             state = new RemoteApiServerState(false, displayAddress, ex.GetBaseException().Message);
         }
 
         return state;
     }
 
+    /// <summary>
+    /// Releases the listening address at once and lets requests in flight wind down in the
+    /// background, since settings are applied on the UI thread.
+    /// </summary>
     private void Stop()
     {
-        if (server is not null)
+        if (server is null)
         {
-            AppLog.Information("RemoteApi.Controller", "Stopping the active remote API server.");
+            return;
         }
 
-        server?.Dispose();
+        AppLog.Information("RemoteApi.Controller", "Stopping the active remote API server.");
+        stopping = Task.WhenAll(stopping, ObserveStopAsync(server));
         server = null;
+    }
+
+    private static async Task ObserveStopAsync(RemoteApiServer stopped)
+    {
+        try
+        {
+            await stopped.StopAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("RemoteApi.Controller", "The remote API server did not stop cleanly.", exception);
+        }
     }
 
     /// <summary>
@@ -332,9 +353,14 @@ public sealed class RemoteApiServerController : IRemoteApiServerController, IRem
 
     public void Dispose()
     {
+        Task pending;
         lock (gate)
         {
             Stop();
+            pending = stopping;
         }
+
+        // Requests still in flight use the library services, which the head disposes next.
+        pending.GetAwaiter().GetResult();
     }
 }

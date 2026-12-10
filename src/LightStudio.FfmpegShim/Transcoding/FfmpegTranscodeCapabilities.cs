@@ -601,28 +601,10 @@ public static unsafe partial class FfmpegTranscodeCapabilities
         }
     }
 
-    private static AVCodecHWConfig* FindHardwareFramesConfig(AVCodec* codec, AVHWDeviceType deviceType)
-    {
-        if (deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
-        {
-            return null;
-        }
-
-        for (int index = 0; ; index++)
-        {
-            AVCodecHWConfig* config = avcodec_get_hw_config(codec, index);
-            if (config == null)
-            {
-                return null;
-            }
-
-            // AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX.
-            if (config->device_type == deviceType && ((int)config->methods & 2) != 0)
-            {
-                return config;
-            }
-        }
-    }
+    private static AVCodecHWConfig* FindHardwareFramesConfig(AVCodec* codec, AVHWDeviceType deviceType) =>
+        deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE
+            ? null
+            : FfmpegHardwareDevices.FindConfig(codec, deviceType, FfmpegHardwareDevices.FramesContextMethod);
 
     /// <summary>
     /// Finds a processor-side encoder, preferring one FFmpeg does not consider experimental: a build

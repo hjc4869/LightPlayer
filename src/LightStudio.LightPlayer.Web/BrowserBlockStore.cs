@@ -54,11 +54,6 @@ internal sealed class BrowserBlockStore : IMediaBlockStore, IRemoteImageStore
     private long storedBytes;
     private volatile bool disabled;
 
-    public BrowserBlockStore(long defaultMaxBytes)
-        : this("legacy", new BrowserKeyValueStore(), defaultMaxBytes)
-    {
-    }
-
     public BrowserBlockStore(string storeId, IKeyValueStore settings, long defaultMaxBytes)
         : this(storeId, settings, defaultMaxBytes, MaxBytesSettingKey, MinBytes, MaxAllowedBytes)
     {
@@ -159,8 +154,9 @@ internal sealed class BrowserBlockStore : IMediaBlockStore, IRemoteImageStore
         {
             // Source-generated interop cannot marshal an array out of a Task, so the block is read
             // asynchronously into a JavaScript slot and then copied across synchronously.
+            var token = BlockStoreInterop.NextReadToken();
             var size = await BrowserMainThread.InvokeAsync(
-                () => BlockStoreInterop.ReadBeginAsync(storeId, name, expectedLength)).ConfigureAwait(false);
+                () => BlockStoreInterop.ReadBeginAsync(storeId, name, expectedLength, token)).ConfigureAwait(false);
             if (size < 0)
             {
                 return null;
@@ -170,14 +166,18 @@ internal sealed class BrowserBlockStore : IMediaBlockStore, IRemoteImageStore
             {
                 // A truncated leftover from an interrupted write, or a block of another revision.
                 await BrowserMainThread.InvokeAsync(
-                    () => BlockStoreInterop.ReadDiscardAsync(storeId, name)).ConfigureAwait(false);
+                    () => BlockStoreInterop.ReadDiscardAsync(token)).ConfigureAwait(false);
                 await ForgetAsync(name).ConfigureAwait(false);
                 return null;
             }
 
             var data = new byte[size];
-            await BrowserMainThread.InvokeAsync(
-                () => BlockStoreInterop.ReadEndAsync(storeId, name, data)).ConfigureAwait(false);
+            if (!await BrowserMainThread.InvokeAsync(
+                () => BlockStoreInterop.ReadEndAsync(token, data)).ConfigureAwait(false))
+            {
+                return null;
+            }
+
             Touch(name);
             return data;
         }
@@ -416,26 +416,30 @@ internal sealed class BrowserBlockStore : IMediaBlockStore, IRemoteImageStore
 [SupportedOSPlatform("browser")]
 internal static partial class BlockStoreInterop
 {
+    private static int readTokens;
+
+    /// <summary>Identifies one staged read across every store of the page.</summary>
+    internal static int NextReadToken() => Interlocked.Increment(ref readTokens);
+
     [JSImport("open", "BlockStore")]
     internal static partial Task<bool> OpenAsync(string storeId);
 
     [JSImport("list", "BlockStore")]
     internal static partial Task<string> ListAsync(string storeId);
 
-    /// <summary>Returns the file size or -1; mismatched entries are not staged.</summary>
+    /// <summary>Stages the file under <paramref name="token"/> and returns its size or -1; mismatched entries are not staged.</summary>
     [JSImport("readBegin", "BlockStore")]
-    internal static partial Task<int> ReadBeginAsync(string storeId, string name, int expectedLength = -1);
+    internal static partial Task<int> ReadBeginAsync(string storeId, string name, int expectedLength, int token);
 
-    /// <summary>Copies the slot prepared by <see cref="ReadBeginAsync"/> into managed memory.</summary>
+    /// <summary>Copies the slot prepared by <see cref="ReadBeginAsync"/> into managed memory; false when nothing was staged.</summary>
     [JSImport("readEnd", "BlockStore")]
-    internal static partial Task ReadEndAsync(
-        string storeId,
-        string name,
+    internal static partial Task<bool> ReadEndAsync(
+        int token,
         [JSMarshalAs<JSType.MemoryView>] ArraySegment<byte> buffer);
 
     /// <summary>Releases a slot prepared by <see cref="ReadBeginAsync"/> without reading it.</summary>
     [JSImport("readDiscard", "BlockStore")]
-    internal static partial Task ReadDiscardAsync(string storeId, string name);
+    internal static partial Task ReadDiscardAsync(int token);
 
     [JSImport("write", "BlockStore")]
     internal static partial Task<bool> WriteAsync(string storeId, string name, byte[] data);

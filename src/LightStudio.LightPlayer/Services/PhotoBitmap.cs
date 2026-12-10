@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using Avalonia;
 using Avalonia.Media.Imaging;
@@ -177,24 +178,26 @@ internal static class PhotoBitmap
         int destinationWidth = quarterTurn ? height : width;
         int destinationHeight = quarterTurn ? width : height;
         var destination = new byte[destinationWidth * destinationHeight * BytesPerPixel];
+        ReadOnlySpan<uint> from = MemoryMarshal.Cast<byte, uint>(source);
+        Span<uint> to = MemoryMarshal.Cast<byte, uint>(destination.AsSpan());
 
         for (int y = 0; y < destinationHeight; y++)
         {
-            for (int x = 0; x < destinationWidth; x++)
+            Span<uint> row = to.Slice(y * destinationWidth, destinationWidth);
+            switch (rotation)
             {
-                (int sourceX, int sourceY) = rotation switch
-                {
-                    90 => (y, height - 1 - x),
-                    180 => (width - 1 - x, height - 1 - y),
-                    _ => (width - 1 - y, x),
-                };
-
-                Buffer.BlockCopy(
-                    source,
-                    ((sourceY * width) + sourceX) * BytesPerPixel,
-                    destination,
-                    (((y * destinationWidth) + x) * BytesPerPixel),
-                    BytesPerPixel);
+                case 180:
+                    from.Slice((height - 1 - y) * width, width).CopyTo(row);
+                    row.Reverse();
+                    break;
+                case 90:
+                    for (int x = 0, index = (height - 1) * width + y; x < row.Length; x++, index -= width)
+                        row[x] = from[index];
+                    break;
+                default:
+                    for (int x = 0, index = width - 1 - y; x < row.Length; x++, index += width)
+                        row[x] = from[index];
+                    break;
             }
         }
 

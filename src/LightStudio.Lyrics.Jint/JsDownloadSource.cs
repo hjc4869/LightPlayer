@@ -1,4 +1,6 @@
 using Jint;
+using Jint.Constraints;
+using Jint.Native;
 using LightStudio.MediaLibraryCore.Lyrics.RuntimeApi;
 using System;
 using System.Collections.Generic;
@@ -23,8 +25,12 @@ public class JsDownloadSource : IJsDownloadSource
         }
         """;
 
+    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(120);
+
     private readonly Engine host;
     private readonly SemaphoreSlim engineLock = new(1, 1);
+    // Bounds each call, including synchronous script work, and stops it when the call is canceled.
+    private readonly OperationDeadlineConstraint deadline = new();
 
     public string Name { get; set; }
 
@@ -32,18 +38,28 @@ public class JsDownloadSource : IJsDownloadSource
     {
         host = new(options =>
         {
-            options.UseWebApis().UseFetch(fetch => fetch.Timeout = TimeSpan.FromSeconds(120));
-            options.Constraints.PromiseTimeout = TimeSpan.FromSeconds(120);
+            options.UseWebApis().UseFetch(fetch => fetch.Timeout = Timeout);
+            options.Constraints.PromiseTimeout = Timeout;
+            options.AddConstraint(deadline);
         });
 
-        host.Execute(jsContent).Execute(ContractAdapter);
+        deadline.Begin(Timeout, CancellationToken.None);
+        try
+        {
+            host.Execute(jsContent).Execute(ContractAdapter);
+        }
+        finally
+        {
+            deadline.End();
+        }
+
         Name = name;
     }
 
     public IReadOnlyList<LyricSourceInfoItem> GetSourceInfo()
     {
         var value = host.Invoke("__getSourceInfoJson");
-        return JsDownloadSourceJson.DeserializeSourceInfo(value.AsString());
+        return JsDownloadSourceJson.DeserializeSourceInfo(JsonText(value));
     }
 
     public async Task<ExternalLrcInfo[]> LookupLrcAsync(
@@ -54,13 +70,15 @@ public class JsDownloadSource : IJsDownloadSource
         await engineLock.WaitAsync(cancellationToken);
         try
         {
+            deadline.Begin(Timeout, cancellationToken);
             var signal = host.WebApi.CreateAbortSignal(cancellationToken);
             var promise = host.Invoke("__lookupLrcJsonAsync", title, artist, signal);
             var value = await promise.UnwrapIfPromiseAsync(cancellationToken);
-            return JsDownloadSourceJson.DeserializeLookup(value.AsString(), Name);
+            return JsDownloadSourceJson.DeserializeLookup(JsonText(value), Name);
         }
         finally
         {
+            deadline.End();
             engineLock.Release();
         }
     }
@@ -72,17 +90,22 @@ public class JsDownloadSource : IJsDownloadSource
         await engineLock.WaitAsync(cancellationToken);
         try
         {
+            deadline.Begin(Timeout, cancellationToken);
             var resultJson = JsDownloadSourceJson.SerializeCandidate(result);
             var signal = host.WebApi.CreateAbortSignal(cancellationToken);
             var promise = host.Invoke("__downloadLrcJsonAsync", resultJson, signal);
             var value = await promise.UnwrapIfPromiseAsync(cancellationToken);
-            return JsDownloadSourceJson.DeserializeDownload(value.AsString());
+            return JsDownloadSourceJson.DeserializeDownload(JsonText(value));
         }
         finally
         {
+            deadline.End();
             engineLock.Release();
         }
     }
+
+    // JSON.stringify returns undefined for an undefined result.
+    private static string JsonText(JsValue value) => value.IsString() ? value.AsString() : null;
 
     public void Dispose()
     {

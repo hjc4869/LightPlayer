@@ -117,8 +117,6 @@ public sealed class VideoScheduler
     /// Stops (<c>true</c>) and restarts (<c>false</c>) the master clock and the audio device on
     /// behalf of buffering or a resync.
     /// </summary>
-    public Action<bool>? HoldClock { get; set; }
-
     public Func<bool, Task>? HoldClockAsync { get; set; }
 
     public bool IsBuffering =>
@@ -142,8 +140,6 @@ public sealed class VideoScheduler
         cancellation = new CancellationTokenSource();
         running = RunGuardedAsync(cancellation.Token);
     }
-
-    public void Stop() => Observe(StopAsync());
 
     public async Task StopAsync()
     {
@@ -169,14 +165,17 @@ public sealed class VideoScheduler
         wake.Pulse();
     }
 
-    public void Resume() => Observe(ResumeAsync());
-
     public async Task ResumeAsync()
     {
         int generation = Interlocked.Increment(ref controlGeneration);
         RequestHighResolutionTimerPeriod();
         await SetHoldAsync(IsBuffering);
-        if (cancellation?.IsCancellationRequested == true || generation != Volatile.Read(ref controlGeneration))
+        if (cancellation is not { IsCancellationRequested: false })
+        {
+            ReleaseHighResolutionTimerPeriod();
+            return;
+        }
+        if (generation != Volatile.Read(ref controlGeneration))
             return;
         paused = false;
         wake.Pulse();
@@ -191,12 +190,14 @@ public sealed class VideoScheduler
     /// <summary>Presents exactly one more frame while paused.</summary>
     /// <param name="onPresented">
     /// Invoked on the owner context once the frame has reached the sink, so a seek can be
-    /// completed only after its picture is actually on screen. Replaces any continuation still
-    /// outstanding from an earlier step.
+    /// completed only after its picture is actually on screen. Continuations still outstanding
+    /// from an earlier step run with it.
     /// </param>
     public void StepFrame(Action? onPresented = null)
     {
-        Interlocked.Exchange(ref stepContinuation, onPresented);
+        Action? current;
+        do current = Volatile.Read(ref stepContinuation);
+        while (!ReferenceEquals(Interlocked.CompareExchange(ref stepContinuation, current + onPresented, current), current));
         Interlocked.Exchange(ref stepRequests, 1);
         wake.Pulse();
     }
@@ -242,6 +243,9 @@ public sealed class VideoScheduler
             }
             int frameVersion = frames.Version;
             int wakeVersion = wake.Version;
+            // StopAsync cancels before it pulses, so a stop already counted in wakeVersion is seen here.
+            if (token.IsCancellationRequested)
+                break;
             bool stepping = false;
             if (paused)
             {
@@ -525,7 +529,7 @@ public sealed class VideoScheduler
     /// </remarks>
     private async Task UpdateResyncAsync(double lead)
     {
-        if (HoldClock is null && HoldClockAsync is null)
+        if (HoldClockAsync is null)
             return;
 
         double now = MediaTime.Now;
@@ -580,37 +584,32 @@ public sealed class VideoScheduler
         await SetHoldAsync(IsBuffering);
     }
 
-    private Task SetHoldAsync(bool hold)
-    {
-        if (HoldClockAsync is { } callback)
-            return callback(hold);
-        HoldClock?.Invoke(hold);
-        return Task.CompletedTask;
-    }
+    private Task SetHoldAsync(bool hold) => HoldClockAsync?.Invoke(hold) ?? Task.CompletedTask;
 
+    /// <remarks>
+    /// The change waits are shared tasks that stay pending until the next change, so only the delay is
+    /// canceled once another wait wins. <see cref="StopAsync"/> pulses <see cref="wake"/> after
+    /// canceling, which ends a wait without a delay.
+    /// </remarks>
     private async Task WaitAsync(int frameVersion, int wakeVersion, double? delay, CancellationToken token)
     {
-        using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
-        Task available = frames.WaitForChangeAsync(frameVersion, wait.Token);
-        Task control = wake.WaitAsync(wakeVersion, wait.Token);
-        Task completed = delay is { } seconds
-            ? await Task.WhenAny(available, control, Task.Delay(
-                TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(seconds * 1000))), wait.Token))
-            : await Task.WhenAny(available, control);
-        wait.Cancel();
+        Task available = frames.WaitForChangeAsync(frameVersion, CancellationToken.None);
+        Task control = wake.WaitAsync(wakeVersion, CancellationToken.None);
+        Task completed;
+        if (delay is { } seconds)
+        {
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
+            completed = await Task.WhenAny(available, control, Task.Delay(
+                TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(seconds * 1000))), wait.Token));
+            wait.Cancel();
+        }
+        else
+        {
+            completed = await Task.WhenAny(available, control);
+        }
         token.ThrowIfCancellationRequested();
         if (!completed.IsCanceled)
             await completed;
-    }
-
-    private static async void Observe(Task operation)
-    {
-        try { await operation; }
-        catch (OperationCanceledException) { }
-        catch (Exception exception)
-        {
-            AppLog.Error("Video.Scheduling", "A video scheduling operation failed.", exception);
-        }
     }
 
     private void ReleaseLastPresented()

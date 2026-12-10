@@ -139,6 +139,8 @@
 
     // `takeover` for a video the page-world shim took over. In an armed frame, a Media Source video
     // the shim did not take over (one built in a worker or another realm) stays with the browser.
+    // In a frame of a site kept ready, `ready` for a Media Source video the shim can switch without
+    // a reload.
     async function classify(video, fresh = false) {
         if (takeover.statusOf(video)) {
             return 'takeover';
@@ -148,7 +150,10 @@
             return cached.value;
         }
         let value = await videos.classify(video);
-        if (value === 'mediaSource' && takeover.armed) {
+        if (value === 'mediaSource' && takeover.ready) {
+            const reason = await takeover.query(video);
+            value = reason === null ? 'ready' : reason === 'protected' ? 'protected' : 'mediaSource';
+        } else if (value === 'mediaSource' && takeover.armed) {
             value = 'unsupported';
         }
         classifications.set(video, { value, time: performance.now(), source: video.currentSrc });
@@ -185,12 +190,47 @@
         return true;
     }
 
+    // Switches a video of a frame of a site kept ready to the application. When the page's source
+    // cannot switch as it is, the tab is armed, which reloads it.
+    async function activate(video) {
+        control.showBusy(video);
+        let reason;
+        try {
+            reason = await takeover.activate(video);
+        } catch (error) {
+            console.error('Light Media Center: switching the video to the application failed', error);
+            reason = 'error';
+        }
+        if (!reason) {
+            if (control.video === video) {
+                control.hide();
+            }
+            return true;
+        }
+        if (reason === 'active') {
+            control.hide();
+            return takeover.play(video);
+        }
+        if (reason === 'unreachable') {
+            offerStart(video);
+            return false;
+        }
+        if (Object.hasOwn(endMessages, reason) || reason === 'error') {
+            control.showMessage(video, messageFor(reason) ?? text('messageError'), actionFor(reason));
+            return false;
+        }
+        return arm(video);
+    }
+
     async function redirect(video) {
         if (activeSession()?.video === video) {
             return true;
         }
         videos.invalidateRecords();
         const classification = await classify(video, true);
+        if (classification === 'ready') {
+            return activate(video);
+        }
         if (classification === 'mediaSource') {
             return arm(video);
         }
@@ -251,6 +291,7 @@
     let pointer = null;
     let pointerFrame = 0;
     let lastTarget = null;
+    let hoveredVideo = null;
 
     function onPointerFrame() {
         pointerFrame = 0;
@@ -260,6 +301,11 @@
             return;
         }
         const video = videoAt(x, y);
+        hoveredVideo = video;
+        // The hover control goes away as soon as the pointer leaves its video.
+        if (control.mode === 'offer' && control.video !== video) {
+            control.hide();
+        }
         if (!video) {
             return;
         }
@@ -267,21 +313,45 @@
             control.touch(video);
             return;
         }
-        classify(video).then((classification) => control.offer(video, classification), (error) => {
+        classify(video).then((classification) => {
+            if (hoveredVideo === video) {
+                control.offer(video, classification);
+            }
+        }, (error) => {
             console.error('Light Media Center: classifying a video failed', error);
         });
     }
 
-    document.addEventListener('pointermove', (event) => {
-        if (event.pointerType === 'touch') {
+    // `pointerover` also catches the pointer moving onto a child frame, where this frame gets no moves.
+    for (const type of ['pointermove', 'pointerover']) {
+        document.addEventListener(type, (event) => {
+            if (event.pointerType === 'touch') {
+                return;
+            }
+            if (event.target !== lastTarget) {
+                lastTarget = event.target;
+                videos.collectFromPath(event.composedPath());
+            }
+            pointer = { x: event.clientX, y: event.clientY, overControl: event.target === control.host };
+            // Without a video, a frame would only clear a hover state that is already clear.
+            if (!pointer.overControl && !hoveredVideo && control.mode !== 'offer' && !videos.any()) {
+                return;
+            }
+            pointerFrame ||= requestAnimationFrame(onPointerFrame);
+        }, { capture: true, passive: true });
+    }
+
+    document.addEventListener('pointerout', (event) => {
+        if (event.pointerType === 'touch' || event.relatedTarget) {
             return;
         }
-        if (event.target !== lastTarget) {
-            lastTarget = event.target;
-            videos.collectFromPath(event.composedPath());
+        // The pointer left this frame.
+        cancelAnimationFrame(pointerFrame);
+        pointerFrame = 0;
+        hoveredVideo = null;
+        if (control.mode === 'offer') {
+            control.hide();
         }
-        pointer = { x: event.clientX, y: event.clientY, overControl: event.target === control.host };
-        pointerFrame ||= requestAnimationFrame(onPointerFrame);
     }, { capture: true, passive: true });
 
     function describeSource(url) {

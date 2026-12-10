@@ -34,6 +34,8 @@ public sealed class BackdropBorder : Decorator
     private TransformGroup? pressTransform;
     private TopLevel? pressRoot;
     private IPointer? pressedPointer;
+    private Pen? borderPen;
+    private IBrush? foreground;
 
     public static readonly AttachedProperty<BackdropBorder?> ForegroundSourceProperty =
         AvaloniaProperty.RegisterAttached<BackdropBorder, Control, BackdropBorder?>("ForegroundSource", inherits: true);
@@ -41,12 +43,11 @@ public sealed class BackdropBorder : Decorator
     public static BackdropBorder? GetForegroundSource(Control control) => control.GetValue(ForegroundSourceProperty);
     public static void SetForegroundSource(Control control, BackdropBorder? value) => control.SetValue(ForegroundSourceProperty, value);
 
-    public IBrush Foreground { get; }
+    public IBrush Foreground => foreground ??= CreateForeground(Brushes.White, this);
 
     public BackdropBorder()
     {
         SetForegroundSource(this, this);
-        Foreground = CreateForeground(Brushes.White, this);
         AddHandler(PointerPressedEvent, OnGlassPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
         DetachedFromVisualTree += (_, _) => ResetPress();
     }
@@ -443,7 +444,9 @@ public sealed class BackdropBorder : Decorator
             if (BorderBrush is { } borderBrush)
             {
                 var outline = shape.Deflate(0.5, 0.5);
-                context.DrawRectangle(null, new Pen(borderBrush), outline);
+                if (!ReferenceEquals(borderPen?.Brush, borderBrush))
+                    borderPen = new Pen(borderBrush);
+                context.DrawRectangle(null, borderPen, outline);
             }
         }
 
@@ -931,7 +934,9 @@ public sealed class BackdropBorder : Decorator
                 foregroundState.Backdrop = this;
             }
 
-            using SKImageFilter blur = SKImageFilter.CreateBlur(sigma * scaleX, sigma * scaleY, SKShaderTileMode.Clamp);
+            using SKImageFilter? blur = resolved == BackdropStyle.LiquidGlass && isLens
+                ? null
+                : SKImageFilter.CreateBlur(sigma * scaleX, sigma * scaleY, SKShaderTileMode.Clamp);
             SKRuntimeEffect? opacityEffect = lease.CurrentOpacity < 1 ? OpacityEffect.Value : null;
             if (lease.CurrentOpacity < 1 && opacityEffect is null)
                 return false;
@@ -954,7 +959,7 @@ public sealed class BackdropBorder : Decorator
                 {
                     return isLens
                         ? DrawLens(lease, backdrop, capture, transform, rounded, paint)
-                        : DrawGlass(lease, backdrop, blur, capture, transform, rounded, paint);
+                        : DrawGlass(lease, backdrop, blur!, capture, transform, rounded, paint);
                 }
 
                 canvas.ClipRoundRect(rounded, SKClipOperation.Intersect, true);
@@ -1146,20 +1151,20 @@ public sealed class BackdropBorder : Decorator
             float frostLevel = lightAppearance ? 1 : 0.125f;
             var uniforms = new SKRuntimeEffectUniforms(effect)
             {
-                ["size"] = new[] { rectangle.Width, rectangle.Height },
-                ["corners"] = new[]
+                ["size"] = stackalloc float[] { rectangle.Width, rectangle.Height },
+                ["corners"] = stackalloc float[]
                 {
                     (float)cornerRadius.TopLeft, (float)cornerRadius.TopRight,
                     (float)cornerRadius.BottomRight, (float)cornerRadius.BottomLeft,
                 },
-                ["transformX"] = new[] { transform.ScaleX, transform.SkewX, transform.TransX - capture.Left },
-                ["transformY"] = new[] { transform.SkewY, transform.ScaleY, transform.TransY - capture.Top },
-                ["tint"] = new[] { tintColor.R / 255f, tintColor.G / 255f, tintColor.B / 255f, tintColor.A / 255f },
+                ["transformX"] = stackalloc float[] { transform.ScaleX, transform.SkewX, transform.TransX - capture.Left },
+                ["transformY"] = stackalloc float[] { transform.SkewY, transform.ScaleY, transform.TransY - capture.Top },
+                ["tint"] = stackalloc float[] { tintColor.R / 255f, tintColor.G / 255f, tintColor.B / 255f, tintColor.A / 255f },
                 ["tintStrength"] = (float)glassTintStrength,
                 ["lightAppearance"] = lightAppearance ? 1f : 0f,
                 ["bodySoftness"] = Math.Clamp((Math.Min(rectangle.Width, rectangle.Height) - 80) / 120, 0, 1),
                 ["frostBlur"] = frost * (2 - frost),
-                ["frostFill"] = new[] { frostLevel, frostLevel, frostLevel, frostFill },
+                ["frostFill"] = stackalloc float[] { frostLevel, frostLevel, frostLevel, frostFill },
                 ["linearWorkingSpace"] = backdrop.ColorSpace is { GammaIsLinear: true } ? 1f : 0f,
             };
             var children = new SKRuntimeEffectChildren(effect)
@@ -1191,14 +1196,14 @@ public sealed class BackdropBorder : Decorator
                     new SKSamplingOptions(SKFilterMode.Linear));
             var uniforms = new SKRuntimeEffectUniforms(effect)
             {
-                ["size"] = new[] { rectangle.Width, rectangle.Height },
-                ["corners"] = new[]
+                ["size"] = stackalloc float[] { rectangle.Width, rectangle.Height },
+                ["corners"] = stackalloc float[]
                 {
                     (float)cornerRadius.TopLeft, (float)cornerRadius.TopRight,
                     (float)cornerRadius.BottomRight, (float)cornerRadius.BottomLeft,
                 },
-                ["transformX"] = new[] { transform.ScaleX, transform.SkewX, transform.TransX - capture.Left },
-                ["transformY"] = new[] { transform.SkewY, transform.ScaleY, transform.TransY - capture.Top },
+                ["transformX"] = stackalloc float[] { transform.ScaleX, transform.SkewX, transform.TransX - capture.Left },
+                ["transformY"] = stackalloc float[] { transform.SkewY, transform.ScaleY, transform.TransY - capture.Top },
                 ["lightAppearance"] =
                     fallbackColor.R * 0.2126f + fallbackColor.G * 0.7152f + fallbackColor.B * 0.0722f > 127.5f ? 1f : 0f,
             };
@@ -1251,10 +1256,10 @@ public sealed class BackdropBorder : Decorator
             SKMatrix transform = canvas.TotalMatrix;
             var uniforms = new SKRuntimeEffectUniforms(effect)
             {
-                ["transformX"] = new[] { transform.ScaleX, transform.SkewX, transform.TransX - cleanCapture.Left },
-                ["transformY"] = new[] { transform.SkewY, transform.ScaleY, transform.TransY - cleanCapture.Top },
+                ["transformX"] = stackalloc float[] { transform.ScaleX, transform.SkewX, transform.TransX - cleanCapture.Left },
+                ["transformY"] = stackalloc float[] { transform.SkewY, transform.ScaleY, transform.TransY - cleanCapture.Top },
                 ["peak"] = foregroundPeak,
-                ["foreground"] = new[] { color.R / 255f, color.G / 255f, color.B / 255f, color.A / 255f },
+                ["foreground"] = stackalloc float[] { color.R / 255f, color.G / 255f, color.B / 255f, color.A / 255f },
             };
             using SKShader? shader = effect.ToShader(uniforms, new SKRuntimeEffectChildren(effect) { ["backdrop"] = backdrop });
             if (shader is null)

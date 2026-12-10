@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using LightMediaRenderer.Contracts;
 using SkiaSharp;
 
@@ -15,8 +16,8 @@ public sealed unsafe class BitmapSubtitleRenderer : IDisposable
     private readonly SKPaint paint = new() { IsAntialias = false };
     private BitmapSubtitleDocument? cachedDocument;
     private BitmapSubtitleCue? cachedCue;
-    private SKBitmap[] bitmaps = [];
-    private SKImage[] images = [];
+    private SKBitmap?[] bitmaps = [];
+    private SKImage?[] images = [];
     private float cachedColorScale;
     private bool disposed;
 
@@ -79,13 +80,16 @@ public sealed unsafe class BitmapSubtitleRenderer : IDisposable
             canvas.Scale(target.Width / canvasWidth, target.Height / canvasHeight);
             for (int index = 0; index < images.Length; index++)
             {
+                if (images[index] is not { } image)
+                    continue;
+
                 BitmapSubtitleRectangle rectangle = cue.Rectangles[index];
                 var destination = new SKRect(
                     rectangle.X,
                     rectangle.Y,
                     rectangle.X + rectangle.Width,
                     rectangle.Y + rectangle.Height);
-                canvas.DrawImage(images[index], destination, Sampling, paint);
+                canvas.DrawImage(image, destination, Sampling, paint);
             }
             canvas.RestoreToCount(restore);
         }
@@ -95,13 +99,17 @@ public sealed unsafe class BitmapSubtitleRenderer : IDisposable
     {
         DropImages();
 
-        var nextBitmaps = new SKBitmap[cue.Rectangles.Length];
-        var nextImages = new SKImage[cue.Rectangles.Length];
+        var nextBitmaps = new SKBitmap?[cue.Rectangles.Length];
+        var nextImages = new SKImage?[cue.Rectangles.Length];
         try
         {
             for (int index = 0; index < cue.Rectangles.Length; index++)
             {
-                SKBitmap bitmap = CreateBitmap(cue.Rectangles[index], colorScale);
+                BitmapSubtitleRectangle rectangle = cue.Rectangles[index];
+                if (rectangle.Width <= 0 || rectangle.Height <= 0)
+                    continue;
+
+                SKBitmap bitmap = CreateBitmap(rectangle, colorScale);
                 nextBitmaps[index] = bitmap;
                 nextImages[index] = SKImage.FromBitmap(bitmap)
                     ?? throw new InvalidOperationException("Skia could not create a subtitle image.");
@@ -142,14 +150,17 @@ public sealed unsafe class BitmapSubtitleRenderer : IDisposable
 
     private static void FillBgra(SKBitmap bitmap, BitmapSubtitleRectangle rectangle)
     {
-        Span<uint> target = new((void*)bitmap.GetPixels(), rectangle.Pixels.Length);
-        for (int index = 0; index < rectangle.Pixels.Length; index++)
+        Span<uint> target = new((void*)bitmap.GetPixels(), checked(rectangle.Width * rectangle.Height));
+        int count = Math.Min(target.Length, rectangle.Pixels.Length);
+        for (int index = 0; index < count; index++)
         {
             int paletteIndex = rectangle.Pixels[index];
             target[index] = paletteIndex < rectangle.Palette.Length
                 ? rectangle.Palette[paletteIndex]
                 : 0;
         }
+
+        target[count..].Clear();
     }
 
     private static void FillExtended(
@@ -157,19 +168,27 @@ public sealed unsafe class BitmapSubtitleRenderer : IDisposable
         BitmapSubtitleRectangle rectangle,
         float colorScale)
     {
-        Span<Half> target = new((void*)bitmap.GetPixels(), checked(rectangle.Pixels.Length * 4));
-        for (int index = 0; index < rectangle.Pixels.Length; index++)
+        Span<ulong> colors = stackalloc ulong[256];
+        Span<Half> components = MemoryMarshal.Cast<ulong, Half>(colors);
+        for (int paletteIndex = 0; paletteIndex < colors.Length; paletteIndex++)
         {
-            int paletteIndex = rectangle.Pixels[index];
             uint color = paletteIndex < rectangle.Palette.Length
                 ? rectangle.Palette[paletteIndex]
                 : 0;
-            int offset = index * 4;
-            target[offset] = (Half)AssSubtitleRenderer.ScaleSrgb((byte)(color >> 16), colorScale);
-            target[offset + 1] = (Half)AssSubtitleRenderer.ScaleSrgb((byte)(color >> 8), colorScale);
-            target[offset + 2] = (Half)AssSubtitleRenderer.ScaleSrgb((byte)color, colorScale);
-            target[offset + 3] = (Half)((color >> 24) / 255f);
+            int offset = paletteIndex * 4;
+            components[offset] = (Half)AssSubtitleRenderer.ScaleSrgb((byte)(color >> 16), colorScale);
+            components[offset + 1] = (Half)AssSubtitleRenderer.ScaleSrgb((byte)(color >> 8), colorScale);
+            components[offset + 2] = (Half)AssSubtitleRenderer.ScaleSrgb((byte)color, colorScale);
+            components[offset + 3] = (Half)((color >> 24) / 255f);
         }
+
+        Span<Half> target = new((void*)bitmap.GetPixels(), checked(rectangle.Width * rectangle.Height * 4));
+        Span<ulong> pixels = MemoryMarshal.Cast<Half, ulong>(target);
+        int count = Math.Min(pixels.Length, rectangle.Pixels.Length);
+        for (int index = 0; index < count; index++)
+            pixels[index] = colors[rectangle.Pixels[index]];
+
+        pixels[count..].Clear();
     }
 
     private void DropImages()
@@ -179,7 +198,7 @@ public sealed unsafe class BitmapSubtitleRenderer : IDisposable
         bitmaps = [];
     }
 
-    private static void DisposeImages(SKImage[] imagesToDispose, SKBitmap[] bitmapsToDispose)
+    private static void DisposeImages(SKImage?[] imagesToDispose, SKBitmap?[] bitmapsToDispose)
     {
         foreach (SKImage? image in imagesToDispose)
             image?.Dispose();

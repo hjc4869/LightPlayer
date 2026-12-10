@@ -37,6 +37,7 @@ public static class VideoOutputDiagnostics
     private static VideoOutputStatus current = VideoOutputStatus.Unknown;
     private static string lastLogged = string.Empty;
     private static double lastLogTime = double.NegativeInfinity;
+    private static bool publishPending;
     private static bool frameSurfaceObserved;
     private static double renderCpuFrameTimeMilliseconds;
     private static double lastRenderSampleTime;
@@ -124,11 +125,7 @@ public static class VideoOutputDiagnostics
             HdrPassthroughEnabled = hdrPassthrough,
         };
 
-        if (status == previous)
-            return;
-
-        Volatile.Write(ref current, status);
-        Publish(status);
+        Commit(previous, status);
     }
 
     /// <summary>
@@ -149,11 +146,7 @@ public static class VideoOutputDiagnostics
             ScalingDeclined = declined,
         };
 
-        if (status == previous)
-            return;
-
-        Volatile.Write(ref current, status);
-        Publish(status);
+        Commit(previous, status);
     }
 
     /// <summary>Records whether the last frame needed a color program at all.</summary>
@@ -166,11 +159,7 @@ public static class VideoOutputDiagnostics
             ToneMappingAlgorithm = drawnWithoutShader ? "none" : previous.ToneMappingAlgorithm,
         };
 
-        if (status == previous)
-            return;
-
-        Volatile.Write(ref current, status);
-        Publish(status);
+        Commit(previous, status);
     }
 
     public static void RecordToneMapping(string algorithm)
@@ -178,11 +167,7 @@ public static class VideoOutputDiagnostics
         VideoOutputStatus previous = Volatile.Read(ref current);
         VideoOutputStatus status = previous with { ToneMappingAlgorithm = algorithm };
 
-        if (status == previous)
-            return;
-
-        Volatile.Write(ref current, status);
-        Publish(status);
+        Commit(previous, status);
     }
 
     /// <summary>Records the pre-scale graph that contributed to the last frame actually drawn.</summary>
@@ -191,11 +176,7 @@ public static class VideoOutputDiagnostics
         VideoOutputStatus previous = Volatile.Read(ref current);
         VideoOutputStatus status = previous with { ActivePreScale = active };
 
-        if (status == previous)
-            return;
-
-        Volatile.Write(ref current, status);
-        Publish(status);
+        Commit(previous, status);
     }
 
     /// <summary>Records the dynamic HDR path selected for the last frame successfully drawn.</summary>
@@ -210,11 +191,7 @@ public static class VideoOutputDiagnostics
             ActiveHdr10Plus = dolbyVisionApplied ? null : hdr10Plus,
         };
 
-        if (status == previous)
-            return;
-
-        Volatile.Write(ref current, status);
-        Publish(status);
+        Commit(previous, status);
     }
 
     /// <summary>
@@ -237,10 +214,16 @@ public static class VideoOutputDiagnostics
             PanelBitDepthPinned = panelPinned,
         };
 
-        if (status == previous)
+        Commit(previous, status);
+    }
+
+    private static void Commit(VideoOutputStatus previous, VideoOutputStatus status)
+    {
+        if (status != previous)
+            Volatile.Write(ref current, status);
+        else if (!Volatile.Read(ref publishPending))
             return;
 
-        Volatile.Write(ref current, status);
         Publish(status);
     }
 
@@ -251,8 +234,13 @@ public static class VideoOutputDiagnostics
         double now = MediaTime.Now;
         double previousLogTime = Volatile.Read(ref lastLogTime);
         if (now - previousLogTime < LogIntervalSeconds)
+        {
+            // A later draw logs the state once the interval has passed, even if it no longer changes.
+            Volatile.Write(ref publishPending, true);
             return;
+        }
 
+        Volatile.Write(ref publishPending, false);
         string line = status.ToDisplayString();
         if (Volatile.Read(ref lastLogged) == line ||
             Interlocked.CompareExchange(ref lastLogTime, now, previousLogTime) != previousLogTime)
@@ -423,15 +411,6 @@ public sealed record VideoOutputStatus
 
     /// <summary>Recent wall time spent on the CPU side of one video draw.</summary>
     public double RenderCpuFrameTimeMilliseconds { get; init; }
-
-    /// <summary>Whether the picture is being shown as it was mastered rather than mapped to fit.</summary>
-    public bool IsHdrPassthrough =>
-        HdrPassthroughEnabled &&
-        !HdrAdaptedToDisplay &&
-        !RelativeLuminance &&
-        !PlatformToneMapping &&
-        Target.IsExtendedRange() &&
-        SourceTransfer is VideoColorTransfer.Pq or VideoColorTransfer.Hlg or VideoColorTransfer.AppleLog;
 
     public string ToDisplayString()
     {

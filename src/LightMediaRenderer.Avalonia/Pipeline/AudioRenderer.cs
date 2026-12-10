@@ -5,7 +5,6 @@ using LightMediaRenderer.Contracts;
 using LightStudio.FfmpegShim.Core;
 using LightStudio.FfmpegShim.Media;
 using LightMediaRenderer.Avalonia.Audio;
-using LightMediaRenderer.Avalonia.Diagnostics;
 using LightMediaRenderer.Avalonia.Threading;
 using LightStudio.Logging;
 
@@ -32,7 +31,6 @@ public sealed class AudioRenderer
 
     private readonly IMediaFrameSource<AudioFrame> frames;
     private readonly MasterClock clock;
-    private readonly StatisticsCollector statistics;
     private readonly Func<int> currentSerial;
     private readonly TimeSpan bufferTarget;
     private readonly object deviceSync = new();
@@ -56,17 +54,16 @@ public sealed class AudioRenderer
         IMediaFrameSource<AudioFrame> frames,
         IAudioOutputDevice device,
         MasterClock clock,
-        StatisticsCollector statistics,
         Func<int> currentSerial,
         TimeSpan bufferTarget)
     {
         this.frames = frames;
         this.device = device;
         this.clock = clock;
-        this.statistics = statistics;
         this.currentSerial = currentSerial;
         this.bufferTarget = bufferTarget;
         device.BackendError += OnBackendError;
+        device.VolumeChanged += OnDeviceVolumeChanged;
     }
 
     public IAudioOutputDevice Device
@@ -99,6 +96,9 @@ public sealed class AudioRenderer
 
     public event EventHandler? ClockChanged;
 
+    /// <summary>Raised, off the playback context, when the device adopts a volume set outside the app (e.g. the system mixer).</summary>
+    public event EventHandler<float>? VolumeChanged;
+
     public void Start()
     {
         if (monitoring is not null)
@@ -107,8 +107,6 @@ public sealed class AudioRenderer
         cancellation = new CancellationTokenSource();
         monitoring = MonitorLoopAsync(cancellation.Token);
     }
-
-    public void Stop() => Observe(StopAsync());
 
     public async Task StopAsync()
     {
@@ -133,30 +131,18 @@ public sealed class AudioRenderer
         finally { deviceControl.Release(); }
     }
 
-    public void Pause() => Hold();
-
-    public void Resume()
-    {
-        sourceComplete = false;
-        endOfStreamRaised = false;
-        Release();
-    }
-
     /// <summary>
     /// Stops the device and the clock updates without touching end-of-stream state, so playback can
     /// be held back briefly (a video resync) and picked up exactly where it left off.
     /// </summary>
-    public void Hold() => Observe(HoldAsync());
-
     public async Task HoldAsync()
     {
         paused = true;
         await deviceControl.WaitAsync();
         try { await Device.PauseAsync(); }
+        catch (Exception exception) { FaultDevice(exception); }
         finally { deviceControl.Release(); }
     }
-
-    public void Release() => Observe(ReleaseAsync());
 
     public async Task ReleaseAsync()
     {
@@ -171,14 +157,13 @@ public sealed class AudioRenderer
     }
 
     /// <summary>Drops audio already handed to the device, so a seek is not preceded by stale sound.</summary>
-    public void FlushDevice() => Observe(FlushDeviceAsync());
-
     public async Task FlushDeviceAsync()
     {
         await deviceControl.WaitAsync();
         try
         {
-            await Device.ResetAfterSeekAsync();
+            try { await Device.ResetAfterSeekAsync(); }
+            catch (Exception exception) { FaultDevice(exception); }
             ReleaseInFlight();
             sourceComplete = false;
             endOfStreamRaised = false;
@@ -200,7 +185,7 @@ public sealed class AudioRenderer
         }
         catch (Exception exception)
         {
-            ReportDeviceFailure(exception.Message, exception);
+            FaultDevice(exception);
         }
     }
 
@@ -286,9 +271,8 @@ public sealed class AudioRenderer
                 ReportDeviceFailure(exception.Message, exception);
             }
 
-            using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
-            await Task.WhenAny(wake.WaitAsync(version, wait.Token), Task.Delay(MonitorInterval, wait.Token));
-            wait.Cancel();
+            // A pulse rarely ends the wait early, so its interval timer is left to expire on its own.
+            await Task.WhenAny(wake.WaitAsync(version, CancellationToken.None), Task.Delay(MonitorInterval, token));
         }
     }
 
@@ -296,6 +280,20 @@ public sealed class AudioRenderer
     {
         deviceFaulted = true;
         Interlocked.Exchange(ref pendingError, error);
+        wake.Pulse();
+    }
+
+    // The device already plays at this level, so it is recorded here and not sent back.
+    private void OnDeviceVolumeChanged(object? sender, float level)
+    {
+        volume = level;
+        VolumeChanged?.Invoke(this, level);
+    }
+
+    private void FaultDevice(Exception exception)
+    {
+        ReportDeviceFailure(exception.Message, exception);
+        deviceFaulted = true;
         wake.Pulse();
     }
 
@@ -319,25 +317,23 @@ public sealed class AudioRenderer
             if (failed is NullAudioOutputDevice)
                 return;
             failed.BackendError -= OnBackendError;
-            try { await failed.StopAsync(); }
-            finally { await failed.DisposeAsync(); }
-            ReleaseInFlight();
+            failed.VolumeChanged -= OnDeviceVolumeChanged;
             var replacement = new NullAudioOutputDevice(failed.Format, bufferTarget) { Volume = volume };
             lock (deviceSync)
                 device = replacement;
+            try
+            {
+                try { await failed.StopAsync(); }
+                finally { await failed.DisposeAsync(); }
+            }
+            catch (Exception exception)
+            {
+                AppLog.Warning("Audio.Output", "The failed audio device could not be released.", exception);
+            }
+            ReleaseInFlight();
             if (!paused)
                 await StartOrResumeDeviceAsync();
         }
         finally { deviceControl.Release(); }
-    }
-
-    private static async void Observe(Task operation)
-    {
-        try { await operation; }
-        catch (OperationCanceledException) { }
-        catch (Exception exception)
-        {
-            AppLog.Error("Audio.Output", "An audio control operation failed.", exception);
-        }
     }
 }

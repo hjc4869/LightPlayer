@@ -113,6 +113,12 @@ public sealed record VideoDecoderDiagnostics
     /// <summary>Kind of surface this decoder can produce, <see cref="VideoSurfaceKind.None"/> when it cannot.</summary>
     public VideoSurfaceKind SurfaceKind { get; init; }
 
+    /// <summary>
+    /// Maximum decoded frames that may be queued ahead of presentation without exhausting this
+    /// decoder's reserved hardware surface pool, or 0 when the decoder has no fixed surface budget.
+    /// </summary>
+    public int SharedSurfaceQueueCapacity { get; init; }
+
     /// <summary>Kind of surface the renderer has been found able to import.</summary>
     public VideoSurfaceKind RendererSurfaceKind { get; init; }
 

@@ -289,7 +289,8 @@
                                        Foreground="{DynamicResource AppSecondaryTextBrush}" />
                         </StackPanel>
                     </Border>
-                    <Panel x:Name="SpotlightViewport" Background="Transparent" ClipToBounds="True">
+                    <Panel x:Name="SpotlightViewport" Background="Transparent" ClipToBounds="True"
+                           controls:ShellChrome.OwnsSidewaysDrag="True">
                         <ContentControl x:Name="SpotlightPreviousCard"
                                         HorizontalContentAlignment="Stretch"
                                         VerticalContentAlignment="Stretch"

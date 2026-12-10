@@ -202,7 +202,7 @@ internal sealed class VideoKeyboardShortcutHandler : IDisposable
             return true;
         }
 
-        if (model.IsSubtitleBrowserOpen)
+        if (model.SubtitleBrowser.IsSubtitleBrowserOpen)
         {
             return false;
         }
@@ -378,9 +378,9 @@ internal sealed class VideoKeyboardShortcutHandler : IDisposable
         {
             model.AreShortcutsVisible = false;
         }
-        else if (model.IsSubtitleBrowserOpen)
+        else if (model.SubtitleBrowser.IsSubtitleBrowserOpen)
         {
-            model.CloseSubtitleBrowserCommand.Execute(null);
+            model.SubtitleBrowser.CloseSubtitleBrowserCommand.Execute(null);
         }
         else if (model.IsPlaylistOpen)
         {

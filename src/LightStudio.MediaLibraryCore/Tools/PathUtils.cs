@@ -46,5 +46,29 @@ namespace LightStudio.MediaLibraryCore.Tools
                 return false;
             }
         }
+
+        /// <summary>Resolves a playlist entry against the playlist's folder; <c>file:</c> URIs become local paths, and rooted or unresolvable entries are returned unchanged.</summary>
+        public static string ResolveRelativeTo(string baseDirectory, string entry)
+        {
+            if (entry.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
+                Uri.TryCreate(entry, UriKind.Absolute, out var uri) && uri.IsFile)
+            {
+                return uri.LocalPath;
+            }
+
+            if (Path.IsPathRooted(entry) || string.IsNullOrEmpty(baseDirectory))
+            {
+                return entry;
+            }
+
+            try
+            {
+                return Path.GetFullPath(Path.Combine(baseDirectory, entry));
+            }
+            catch (ArgumentException)
+            {
+                return entry;
+            }
+        }
     }
 }

@@ -84,6 +84,9 @@ public sealed class LibraryQueryService : ILibraryQueryService,
     public async Task<IReadOnlyList<DbMediaFile>> GetMediaFilesAsync() =>
         await QueryAsync(database => database.GetAllMediaFilesAsync()).ConfigureAwait(false);
 
+    public async Task<DbMediaFile?> GetLastMediaFileByPathAsync(string path) =>
+        await QueryAsync(database => database.GetLastMediaFileByPathAsync(path)).ConfigureAwait(false);
+
     public async Task<IReadOnlyList<string>> GetMediaFolderPathsAsync(CancellationToken cancellationToken = default) =>
         await QueryAsync(database => database.GetMediaFolderPathsAsync(cancellationToken)).ConfigureAwait(false);
 
@@ -153,13 +156,15 @@ public sealed class LibraryQueryService : ILibraryQueryService,
     public async Task<LibrarySearchResults> SearchAsync(string keyword)
     {
         var results = new LibrarySearchResults();
-        var normalizedKeyword = keyword?.ToLower().Trim();
-        if (string.IsNullOrEmpty(normalizedKeyword))
+        var trimmedKeyword = keyword?.Trim();
+        if (string.IsNullOrEmpty(trimmedKeyword))
         {
             return results;
         }
 
-        var likePattern = $"%{normalizedKeyword}%";
+        // SQLite LIKE folds ASCII case only, so the keyword keeps its case for other letters.
+        var likePattern = MediaLibraryDatabase.ContainsPattern(trimmedKeyword);
+        var normalizedKeyword = trimmedKeyword.ToLower();
         var (albums, artists, files) = await QueryAsync(async database => (
             await database.SearchAlbumsAsync(likePattern).ConfigureAwait(false),
             await database.SearchArtistsAsync(likePattern).ConfigureAwait(false),

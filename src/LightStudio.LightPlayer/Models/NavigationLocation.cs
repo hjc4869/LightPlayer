@@ -303,12 +303,14 @@ public sealed record NavigationLocation(
         UnifiedArtistReference? unifiedArtist = null;
         if (values.TryGetValue("am", out var contributors))
         {
-            var names = contributors.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            var names = new Dictionary<LibrarySourceId, string>();
+            foreach (var parts in contributors.Split(',', StringSplitOptions.RemoveEmptyEntries)
                 .Select(value => value.Split(':', 2))
-                .Where(parts => parts.Length == 2)
-                .ToDictionary(
-                    parts => LibrarySourceId.FromPersisted(parts[0]),
-                    parts => DecodeText(parts[1]));
+                .Where(parts => parts.Length == 2))
+            {
+                names.TryAdd(LibrarySourceId.FromPersisted(parts[0]), DecodeText(parts[1]));
+            }
+
             if (names.Count > 0)
             {
                 var displayName = values.GetValueOrDefault("ar") ?? names.Values.First();

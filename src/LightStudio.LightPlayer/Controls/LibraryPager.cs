@@ -53,6 +53,7 @@ public class LibraryPager : Decorator
     private LibraryPagerViewModel? subscribed;
     private int pageIndex;
     private double offset;
+    private int? pointerId;
     private bool pressed;
     private bool dragging;
     private double pressX;
@@ -281,8 +282,13 @@ public class LibraryPager : Decorator
 
     private void OnPointerPressedTunnel(object? sender, PointerPressedEventArgs e)
     {
+        // Another finger neither takes over nor drops a swipe in progress.
+        if (dragging)
+        {
+            return;
+        }
+
         pressed = false;
-        dragging = false;
 
         // Swiping is suppressed while the visible page has drilled into its own detail on a
         // single-pane master-detail layout: that surface owns the width, and the sections it would
@@ -293,6 +299,7 @@ public class LibraryPager : Decorator
         }
 
         var point = e.GetPosition(viewport);
+        pointerId = e.Pointer.Id;
         pressed = true;
         pressX = point.X;
         pressY = point.Y;
@@ -300,7 +307,7 @@ public class LibraryPager : Decorator
 
     private void OnPointerMovedBubble(object? sender, PointerEventArgs e)
     {
-        if (!pressed)
+        if (!pressed || pointerId != e.Pointer.Id)
         {
             return;
         }
@@ -335,6 +342,11 @@ public class LibraryPager : Decorator
 
     private void OnPointerReleasedBubble(object? sender, PointerReleasedEventArgs e)
     {
+        if (pointerId != e.Pointer.Id)
+        {
+            return;
+        }
+
         if (!dragging)
         {
             pressed = false;
@@ -366,7 +378,13 @@ public class LibraryPager : Decorator
         e.Handled = true;
     }
 
-    private void OnPointerCaptureLostBubble(object? sender, PointerCaptureLostEventArgs e) => CancelDrag();
+    private void OnPointerCaptureLostBubble(object? sender, PointerCaptureLostEventArgs e)
+    {
+        if (pointerId == e.Pointer.Id)
+        {
+            CancelDrag();
+        }
+    }
 
     private void CancelDrag()
     {

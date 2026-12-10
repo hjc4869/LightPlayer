@@ -139,7 +139,6 @@ internal static class Payloads
 {
     private static readonly ConcurrentDictionary<int, NativeBuffer> buffers = [];
     private static int nextHandle;
-    internal static int Count => buffers.Count;
 
     /// <summary>Wraps a result that carries no bytes.</summary>
     public static string Envelope(string value) => $"{{\"value\":{value}}}";

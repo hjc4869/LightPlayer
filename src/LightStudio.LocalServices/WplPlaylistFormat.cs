@@ -5,6 +5,7 @@ using System.Text;
 using System.Xml;
 using System.Xml.Linq;
 using LightStudio.LightPlayer.Models;
+using LightStudio.MediaLibraryCore.Tools;
 
 namespace LightStudio.LocalServices;
 
@@ -37,7 +38,7 @@ public static class WplPlaylistFormat
 
             var mediaItem = MediaReferenceUri.TryParse(src, out var parsed)
                 ? parsed
-                : new MediaItemKey(MediaReference.Local(ResolvePath(baseDirectory, src)), null);
+                : new MediaItemKey(MediaReference.Local(PathUtils.ResolveRelativeTo(baseDirectory, src)), null);
             var resolvedPath = mediaItem.Media.Path;
             items.Add(new PlaylistItemModel(
                 Path.GetFileNameWithoutExtension(resolvedPath),
@@ -58,7 +59,7 @@ public static class WplPlaylistFormat
         var seq = new XElement("seq");
         foreach (var item in items)
         {
-            var source = item.SourceId == LibrarySourceId.Local
+            var source = item.SourceId == LibrarySourceId.Local && item.StartTimeMs is null
                 ? item.FilePath
                 : MediaReferenceUri.Format(item.Media, item.StartTimeMs);
             seq.Add(new XElement("media", new XAttribute("src", source)));
@@ -86,22 +87,5 @@ public static class WplPlaylistFormat
         smil.WriteTo(writer);
         writer.Flush();
         return builder.ToString();
-    }
-
-    private static string ResolvePath(string? baseDirectory, string entry)
-    {
-        if (Path.IsPathRooted(entry) || string.IsNullOrEmpty(baseDirectory))
-        {
-            return entry;
-        }
-
-        try
-        {
-            return Path.GetFullPath(Path.Combine(baseDirectory, entry));
-        }
-        catch (ArgumentException)
-        {
-            return entry;
-        }
     }
 }

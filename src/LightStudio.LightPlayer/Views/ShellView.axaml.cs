@@ -149,6 +149,11 @@ public partial class ShellView : UserControl
         {
             LayoutUpdated += OnStatusBandLayoutUpdated;
         }
+        if (PlatformServices.SupportsBackSwipe)
+        {
+            backSwipe = new BackSwipe(this, PageSurface);
+            sheetBackSwipe = new BackSwipe(this, SettingsSheetView);
+        }
     }
 
     // The status band is placed from the toolbar's position in the window, which a safe area change
@@ -221,6 +226,23 @@ public partial class ShellView : UserControl
         UpdateNarrowBarPlacement();
         UpdateContentInsets();
         UpdateSystemBarVisibility();
+        UpdateSettingsSheet(animate: false);
+    }
+
+    // The sheet rises and sinks as the shell opens and closes it; a layout switch that swaps it with
+    // the Settings page does so at once.
+    private void UpdateSettingsSheet(bool animate)
+    {
+        var shell = observedShell;
+        animate &= shell is { IsSwappingSettingsPresentation: false };
+        if (shell?.SettingsSheet is { } page)
+        {
+            SettingsSheetView.Present(page, animate);
+        }
+        else
+        {
+            SettingsSheetView.Dismiss(animate);
+        }
     }
 
     private void OnShellPropertyChanged(object? sender, PropertyChangedEventArgs args)
@@ -248,6 +270,9 @@ public partial class ShellView : UserControl
                 break;
             case nameof(ShellViewModel.IsSystemBarHidden):
                 UpdateSystemBarVisibility();
+                break;
+            case nameof(ShellViewModel.SettingsSheet):
+                UpdateSettingsSheet(animate: true);
                 break;
         }
     }
@@ -774,6 +799,7 @@ public partial class ShellView : UserControl
     }
 
     private TopLevel? backSubscribedTopLevel;
+    private IDisposable? backButtonReleaseSubscription;
     private IInsetsManager? insetsManager;
     private IDisposable? deviceRegionsObserver;
     private IInputPane? inputPane;
@@ -823,6 +849,9 @@ public partial class ShellView : UserControl
         {
             AlbumArtService.DisplayScaling = backSubscribedTopLevel.RenderScaling;
             backSubscribedTopLevel.BackRequested += OnBackRequested;
+            // A release over a popup builds a route that never reaches the top level, so observe every route.
+            backButtonReleaseSubscription = InputElement.PointerReleasedEvent.AddClassHandler<Interactive>(
+                OnBackButtonReleased, RoutingStrategies.Tunnel);
             backSubscribedTopLevel.ScalingChanged += OnTopLevelScalingChanged;
             backSubscribedTopLevel.AddHandler(InputElement.PointerPressedEvent, OnQueueOverlayInteraction, RoutingStrategies.Tunnel, handledEventsToo: true);
             backSubscribedTopLevel.AddHandler(InputElement.PointerWheelChangedEvent, OnQueueOverlayInteraction, RoutingStrategies.Tunnel, handledEventsToo: true);
@@ -858,6 +887,8 @@ public partial class ShellView : UserControl
 
     protected override void OnDetachedFromVisualTree(global::Avalonia.VisualTreeAttachmentEventArgs e)
     {
+        backSwipe?.Reset();
+        sheetBackSwipe?.Reset();
         CancelPredictiveBack();
         AttachConnectedTransitions(null);
         ObserveShell(null);
@@ -880,6 +911,8 @@ public partial class ShellView : UserControl
         if (backSubscribedTopLevel is not null)
         {
             backSubscribedTopLevel.BackRequested -= OnBackRequested;
+            backButtonReleaseSubscription?.Dispose();
+            backButtonReleaseSubscription = null;
             backSubscribedTopLevel.ScalingChanged -= OnTopLevelScalingChanged;
             backSubscribedTopLevel.RemoveHandler(InputElement.PointerPressedEvent, OnQueueOverlayInteraction);
             backSubscribedTopLevel.RemoveHandler(InputElement.PointerWheelChangedEvent, OnQueueOverlayInteraction);
@@ -1002,6 +1035,16 @@ public partial class ShellView : UserControl
         }
     }
 
+    // The mouse back button acts on its press, which raises BackRequested. Its release is consumed too,
+    // or the browser would take the unhandled release as a second back navigation.
+    private static void OnBackButtonReleased(Interactive target, PointerReleasedEventArgs e)
+    {
+        if (e.Properties.PointerUpdateKind == PointerUpdateKind.XButton1Released)
+        {
+            e.Handled = true;
+        }
+    }
+
     private void OnQueueOverlayInteraction(object? sender, RoutedEventArgs args)
     {
         if (Shell?.Queue is not { IsOverlayMode: true, IsOpen: true } queue)
@@ -1071,6 +1114,11 @@ public partial class ShellView : UserControl
 
     private void OnShellPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (backSwipe?.OnShellPressed(e) == true || sheetBackSwipe?.OnShellPressed(e) == true)
+        {
+            return;
+        }
+
         CancelPredictiveBack();
         var properties = e.GetCurrentPoint(this).Properties;
 
@@ -1146,15 +1194,18 @@ public partial class ShellView : UserControl
 
         // Reached without an intervening await, so the click still counts as the user gesture the
         // browser's own picker refuses to open without.
-        var paths = PlatformServices.MediaFilePicker is { } picker
-            ? await picker()
-            : await PickLocalMediaFilesAsync();
-
-        if (paths.Count > 0)
+        await AppErrorReporter.GuardAsync(async () =>
         {
-            // Same routing as a file-manager "Open with": videos take the player, the rest the queue.
-            shell.OpenActivationFiles(paths);
-        }
+            var paths = PlatformServices.MediaFilePicker is { } picker
+                ? await picker()
+                : await PickLocalMediaFilesAsync();
+
+            if (paths.Count > 0)
+            {
+                // Same routing as a file-manager "Open with": videos take the player, the rest the queue.
+                shell.OpenActivationFiles(paths);
+            }
+        });
     }
 
     private async Task<IReadOnlyList<string>> PickLocalMediaFilesAsync()
@@ -1267,13 +1318,13 @@ public partial class ShellView : UserControl
         // crashed on Android, where windows are unsupported.
         if (Shell is { } shell)
         {
-            await shell.ShowWarningDetailsAsync();
+            await AppErrorReporter.GuardAsync(shell.ShowWarningDetailsAsync);
         }
     }
 
     private async void OnDownloadDesktopAppClick(object? sender, RoutedEventArgs e)
     {
-        await OpenExternalUrlAsync("https://github.com/hjc4869/LightPlayer/releases");
+        await AppErrorReporter.GuardAsync(() => OpenExternalUrlAsync("https://github.com/hjc4869/LightPlayer/releases"));
     }
 
     private async Task OpenExternalUrlAsync(string url)

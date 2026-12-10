@@ -1,6 +1,7 @@
 using LightMediaRenderer.Avalonia.Audio;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -15,6 +16,8 @@ namespace LightStudio.LightPlayer.Desktop.Linux;
 /// sinks, resolve the mixer sample rate, and observe device hot-plug / default-sink changes. Device
 /// identifiers are the raw PulseAudio sink names prefixed with <c>pulse:</c>; the virtual
 /// <see cref="IAudioOutputSettings.DefaultDeviceId"/> follows the server's current default sink.
+/// A connection lost to a server restart is replaced on the next query, and an unreachable server
+/// is retried after <see cref="ReconnectInterval"/>.
 /// </summary>
 internal sealed unsafe class PulseAudioSettings : IAudioOutputSettings, ISystemSampleRateProvider
 {
@@ -23,6 +26,7 @@ internal sealed unsafe class PulseAudioSettings : IAudioOutputSettings, ISystemS
     [
         new(IAudioOutputSettings.DefaultDeviceId, "Default device"),
     ];
+    private static readonly TimeSpan ReconnectInterval = TimeSpan.FromSeconds(2);
 
     private readonly object gate = new();
     private readonly object connectGate = new();
@@ -31,7 +35,8 @@ internal sealed unsafe class PulseAudioSettings : IAudioOutputSettings, ISystemS
     private IntPtr api;
     private IntPtr context;
     private GCHandle selfHandle;
-    private int connectionState; // 0 = unknown, 1 = connected, -1 = unavailable.
+    private bool connected;
+    private long nextConnectTimestamp;
 
     public string DeviceId
     {
@@ -48,23 +53,26 @@ internal sealed unsafe class PulseAudioSettings : IAudioOutputSettings, ISystemS
 
     public IReadOnlyList<AudioOutputDeviceInfo> GetDevices()
     {
-        if (!EnsureConnected())
+        lock (connectGate)
         {
-            return DefaultDevices;
-        }
+            if (!EnsureConnectedCore())
+            {
+                return DefaultDevices;
+            }
 
-        try
-        {
-            return QuerySinks()
-                .Where(static sink => !string.IsNullOrEmpty(sink.Name))
-                .OrderBy(static sink => sink.Description, StringComparer.CurrentCultureIgnoreCase)
-                .Select(static sink => new AudioOutputDeviceInfo(DeviceIdPrefix + sink.Name, sink.Description))
-                .Prepend(DefaultDevices[0])
-                .ToArray();
-        }
-        catch
-        {
-            return DefaultDevices;
+            try
+            {
+                return QuerySinks()
+                    .Where(static sink => !string.IsNullOrEmpty(sink.Name))
+                    .OrderBy(static sink => sink.Description, StringComparer.CurrentCultureIgnoreCase)
+                    .Select(static sink => new AudioOutputDeviceInfo(DeviceIdPrefix + sink.Name, sink.Description))
+                    .Prepend(DefaultDevices[0])
+                    .ToArray();
+            }
+            catch
+            {
+                return DefaultDevices;
+            }
         }
     }
 
@@ -77,7 +85,7 @@ internal sealed unsafe class PulseAudioSettings : IAudioOutputSettings, ISystemS
             ? IAudioOutputSettings.DefaultDeviceId
             : selectedDeviceId;
         if (!string.Equals(normalized, IAudioOutputSettings.DefaultDeviceId, StringComparison.Ordinal) &&
-            !EnsureConnected())
+            !IsConnected())
         {
             normalized = IAudioOutputSettings.DefaultDeviceId;
         }
@@ -103,31 +111,34 @@ internal sealed unsafe class PulseAudioSettings : IAudioOutputSettings, ISystemS
 
     public int GetSystemSampleRate()
     {
-        if (!EnsureConnected())
+        lock (connectGate)
         {
-            return 0;
-        }
-
-        try
-        {
-            var server = QueryServer();
-            var targetSink = SelectedSinkName ?? server.DefaultSinkName;
-            if (!string.IsNullOrEmpty(targetSink))
+            if (!EnsureConnectedCore())
             {
-                foreach (var sink in QuerySinks())
-                {
-                    if (string.Equals(sink.Name, targetSink, StringComparison.Ordinal) && sink.Rate > 0)
-                    {
-                        return (int)sink.Rate;
-                    }
-                }
+                return 0;
             }
 
-            return (int)server.Rate;
-        }
-        catch
-        {
-            return 0;
+            try
+            {
+                var server = QueryServer();
+                var targetSink = SelectedSinkName ?? server.DefaultSinkName;
+                if (!string.IsNullOrEmpty(targetSink))
+                {
+                    foreach (var sink in QuerySinks())
+                    {
+                        if (string.Equals(sink.Name, targetSink, StringComparison.Ordinal) && sink.Rate > 0)
+                        {
+                            return (int)sink.Rate;
+                        }
+                    }
+                }
+
+                return (int)server.Rate;
+            }
+            catch
+            {
+                return 0;
+            }
         }
     }
 
@@ -148,38 +159,67 @@ internal sealed unsafe class PulseAudioSettings : IAudioOutputSettings, ISystemS
         }
     }
 
-    private bool EnsureConnected()
+    private bool IsConnected()
     {
-        var cached = Volatile.Read(ref connectionState);
-        if (cached != 0)
-        {
-            return cached == 1;
-        }
-
         lock (connectGate)
         {
-            if (connectionState != 0)
+            return EnsureConnectedCore();
+        }
+    }
+
+    /// <summary>
+    /// Returns whether a ready context is available, replacing one the server dropped. Callers hold
+    /// <see cref="connectGate"/> for as long as they use the context.
+    /// </summary>
+    private bool EnsureConnectedCore()
+    {
+        if (connected)
+        {
+            if (IsContextReadyCore())
             {
-                return connectionState == 1;
+                return true;
             }
 
-            var connected = false;
-            try
-            {
-                connected = ConnectCore();
-            }
-            catch
-            {
-                connected = false;
-            }
+            // A context never reconnects after the server goes away (e.g. pipewire-pulse restarting).
+            TeardownCore();
+            connected = false;
+            nextConnectTimestamp = 0;
+        }
 
-            if (!connected)
-            {
-                TeardownCore();
-            }
+        var now = Stopwatch.GetTimestamp();
+        if (now < nextConnectTimestamp)
+        {
+            return false;
+        }
 
-            Volatile.Write(ref connectionState, connected ? 1 : -1);
-            return connected;
+        try
+        {
+            connected = ConnectCore();
+        }
+        catch
+        {
+            connected = false;
+        }
+
+        if (!connected)
+        {
+            TeardownCore();
+            nextConnectTimestamp = now + (long)(ReconnectInterval.TotalSeconds * Stopwatch.Frequency);
+        }
+
+        return connected;
+    }
+
+    private bool IsContextReadyCore()
+    {
+        PulseNative.pa_threaded_mainloop_lock(mainloop);
+        try
+        {
+            return PulseNative.pa_context_get_state(context) == PulseNative.PA_CONTEXT_READY;
+        }
+        finally
+        {
+            PulseNative.pa_threaded_mainloop_unlock(mainloop);
         }
     }
 

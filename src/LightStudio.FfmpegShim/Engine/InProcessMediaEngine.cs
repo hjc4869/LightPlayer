@@ -332,6 +332,7 @@ internal sealed class PumpThread : IDisposable
     private CancellationTokenSource interrupt = new();
     private volatile bool running;
     private volatile bool failed;
+    private bool disposed;
 
     public PumpThread(
         string name,
@@ -386,18 +387,30 @@ internal sealed class PumpThread : IDisposable
     public void Resume()
     {
         running = true;
-        signal.Set();
+        Wake();
     }
 
-    public void Wake() => signal.Set();
+    public void Wake()
+    {
+        lock (gate)
+        {
+            if (!disposed)
+                signal.Set();
+        }
+    }
 
-    /// <summary>Breaks the pump out of a blocked hand-off.</summary>
+    /// <summary>Breaks the pump out of a blocked hand-off. Does nothing once disposed.</summary>
     public void Interrupt()
     {
         lock (gate)
+        {
+            if (disposed)
+                return;
             interrupt.Cancel();
+        }
+
         interruptWaits();
-        signal.Set();
+        Wake();
     }
 
     public void Dispose()
@@ -408,9 +421,15 @@ internal sealed class PumpThread : IDisposable
             thread.Join();
         while (commands.TryDequeue(out Action? command))
             command();
-        signal.Dispose();
-        stop.Dispose();
-        interrupt.Dispose();
+
+        // Under the gate, so a cancellation racing the close does not touch disposed handles.
+        lock (gate)
+        {
+            disposed = true;
+            signal.Dispose();
+            stop.Dispose();
+            interrupt.Dispose();
+        }
     }
 
     private void Run()

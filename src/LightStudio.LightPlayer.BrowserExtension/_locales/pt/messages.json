@@ -116,6 +116,30 @@
     "optionsPortInvalid": {
         "message": "Digite uma porta entre 1 e 65535."
     },
+    "optionsReadySitesHeader": {
+        "message": "Alternar sem recarregar"
+    },
+    "optionsReadySitesHint": {
+        "message": "Nestes sites, um vídeo que só a própria página consegue reproduzir passa para o Light Media Center e volta sem recarregar a página. Para isso, a mídia que a página carregou fica na memória. As alterações valem para as páginas carregadas depois."
+    },
+    "optionsReadySitesLabel": {
+        "message": "Adicionar um site"
+    },
+    "optionsReadySitesAdd": {
+        "message": "Adicionar"
+    },
+    "optionsReadySitesRemove": {
+        "message": "Remover"
+    },
+    "optionsReadySitesInvalid": {
+        "message": "Digite um nome de site, como example.com."
+    },
+    "optionsReadySitesEmpty": {
+        "message": "Nenhum site na lista."
+    },
+    "optionsReadySitesReset": {
+        "message": "Restaurar padrões"
+    },
     "optionsSiteAccessHeader": {
         "message": "Acesso a sites"
     },

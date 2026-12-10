@@ -4,25 +4,19 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Media;
-using Avalonia.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LightMediaRenderer.Contracts;
-using LightMediaRenderer.Shaders;
-using LightMediaRenderer.Subtitles;
 using LightStudio.FfmpegShim.Core;
 using LightStudio.FfmpegShim.Decoding;
 using LightStudio.FfmpegShim.Demuxing;
-using LightStudio.FfmpegShim.Media;
 using LightStudio.LightPlayer.Services;
 using LightStudio.LightPlayer.Services.Playback;
 using LightMediaRenderer.Avalonia.Pipeline;
-using LightMediaRenderer.Avalonia.Shaders;
 using LightStudio.Logging;
 using LightStudio.MediaLibraryCore.Database.Entities;
 
@@ -30,7 +24,6 @@ using LibrarySourceId = LightStudio.LightPlayer.Models.LibrarySourceId;
 using MediaReference = LightStudio.LightPlayer.Models.MediaReference;
 using SourcedVideo = LightStudio.LightPlayer.Models.Sourced<LightStudio.MediaLibraryCore.Database.Entities.DbVideoFile>;
 using Strings = LightStudio.LightPlayer.Strings;
-using SubtitleBrightness = LightMediaRenderer.Contracts.SubtitleBrightnessMode;
 using VideoPlaybackRequest = LightStudio.LightPlayer.Models.VideoPlaybackRequest;
 
 namespace LightStudio.LightPlayer.ViewModels.Pages;
@@ -62,25 +55,6 @@ public sealed class SubtitleOption(SubtitleTrack? track)
     public string DisplayName { get; } = track?.DisplayName ?? Strings.Resources.VideoPlayer_SubtitlesOff;
 }
 
-/// <summary>One entry of the plain text subtitle font picker; the entry with no family keeps the generated font.</summary>
-public sealed class SubtitleFontOption(string? family)
-{
-    public string? Family { get; } = family;
-
-    public string DisplayName { get; } = family ?? Strings.Resources.VideoPlayer_SubtitleFontDefault;
-}
-
-/// <summary>One way to place subtitle luminance onto an extended-linear output.</summary>
-public sealed class SubtitleBrightnessOption(
-    SubtitleBrightness mode,
-    string resourceKey,
-    string fallbackTitle) : ViewModelBase
-{
-    public SubtitleBrightness Mode { get; } = mode;
-
-    public string DisplayName => Localized(resourceKey, fallbackTitle);
-}
-
 /// <summary>One entry of the picture size picker.</summary>
 public sealed class StretchOption(Stretch mode, string resourceKey) : ViewModelBase
 {
@@ -89,47 +63,12 @@ public sealed class StretchOption(Stretch mode, string resourceKey) : ViewModelB
     public string DisplayName => Localized(resourceKey);
 }
 
-/// <summary>One row of the server subtitle browser: a folder to open, or a script to load.</summary>
-public sealed class SubtitleBrowserItemViewModel(
-    SubtitleFileEntry entry,
-    IRelayCommand<SubtitleFileEntry> command)
-{
-    public SubtitleFileEntry Entry { get; } = entry;
-
-    public string Name { get; } = entry.Name;
-
-    public bool IsFolder { get; } = entry.IsFolder;
-
-    public IRelayCommand<SubtitleFileEntry> Command { get; } = command;
-}
-
-/// <summary>One step of the server subtitle browser's path; the first has no folder of its own.</summary>
-public sealed class SubtitleBrowserCrumbViewModel(
-    string name,
-    string? path,
-    IRelayCommand<string?> command)
-{
-    public string Name { get; } = name;
-
-    public string? Path { get; } = path;
-
-    public IRelayCommand<string?> Command { get; } = command;
-}
-
 /// <summary>One entry of the playback speed picker.</summary>
 public sealed class SpeedOption(double value)
 {
     public double Value { get; } = value;
 
     public string DisplayName { get; } = value.ToString("0.##", CultureInfo.CurrentCulture) + "×";
-}
-
-/// <summary>Automatic, off, or one installed package in the video settings flyout.</summary>
-public sealed class VideoShaderPackageOption(string? value, string title)
-{
-    public string? Value { get; } = value;
-
-    public string Title { get; } = title;
 }
 
 /// <summary>One resolution and bandwidth represented by one or more camera renditions.</summary>
@@ -162,62 +101,34 @@ public sealed class VideoAngleOption(string name)
 /// </summary>
 public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavigationParameterSource, IDisposable, IAsyncDisposable
 {
-    /// <summary>Values of the re-encoding menu, which is a three-way choice rather than a switch.</summary>
-    private const string TranscodeOn = "on";
-    private const string TranscodeOff = "off";
-
     /// <summary>Multiple of the chosen rate the picture runs at while a finger is held on it.</summary>
     private const double HoldSpeedMultiplier = 2.0;
-
-    internal const SubtitleBrightness DefaultSubtitleBrightnessMode = SubtitleBrightness.FollowVideo;
-
-    /// <summary>
-    /// Label of the subtitle last chosen in this session. Held for the lifetime of the process (no
-    /// setting is written) so a run of episodes keeps the same track without asking each time.
-    /// </summary>
-    private static string? preferredSubtitleName;
 
     private readonly IAppSettingsStore settingsStore;
     private readonly PlaybackController playbackController;
     private readonly IVideoPlaybackStateStore playbackStates;
-    private readonly bool persistSubtitleImports;
     private readonly IDialogService? dialogService;
     private readonly IClientMediaResolver mediaResolver;
     private readonly MediaPlayerOptions playerOptions;
-    private readonly VideoShaderPackageCatalog? shaderPackages;
     private readonly SemaphoreSlim openSync = new(1, 1);
-    private ISubtitleFileBrowser? subtitleFiles;
+    private readonly VideoExternalTrackLoader externalTracks;
     private readonly Action<bool> setFullScreen;
     private readonly Action<double> setPreferredOrientation;
     private readonly Action<bool> setKeepScreenOn;
 
-    /// <summary>
-    /// How each hand-picked subtitle of the video on screen is fetched again, keyed by the file it
-    /// came from. Sidecars found by the indexer are absent, which is what makes them
-    /// <see cref="SubtitleSourceKind.Indexed"/>.
-    /// </summary>
-    private readonly Dictionary<string, SubtitleSourceKind> subtitleSourceKinds = new(StringComparer.Ordinal);
-
-    private SubtitleTrack? hiddenSubtitleTrack;
-
     /// <summary>Where the volume goes back to when the mute is lifted.</summary>
     private double volumeBeforeMute = 0.8;
+
+    // Set while taking in a volume the player reported, which it already plays.
+    private bool adoptingPlayerVolume;
 
     private DbVideoFile? currentVideo;
     private LibrarySourceId currentSourceId = LibrarySourceId.Local;
     private bool persistPlaybackState = true;
-    private SystemMediaSession? mediaSession;
-    private bool suppressTrackSync;
-    private bool restoringTracks;
-    private bool restoringSubtitleBrightness;
-    private bool isTranscodeLoaded;
-    private RemoteTranscodeOverride transcodeOverride = RemoteTranscodeOverride.None;
-    private bool isShaderPackageLoaded;
-    private bool isVideoRenditionLoaded;
-    private bool subtitleFontsRequested;
-    private IStreamingMediaSourceProvider? currentStreamProvider;
-    private Uri? currentStreamUri;
-    private int streamOpenInProgress;
+
+    /// <summary>Set by Stop and cleared when anything starts opening, so Play reopens only what the user stopped.</summary>
+    private bool stoppedByUser;
+    private readonly VideoSystemMediaControls systemMedia;
     private bool disposed;
 
     [ObservableProperty]
@@ -240,34 +151,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     [NotifyPropertyChangedFor(nameof(SeekMaximumSeconds))]
     private double durationSeconds;
 
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSeek))]
-    [NotifyPropertyChangedFor(nameof(SeekMinimumSeconds))]
-    [NotifyPropertyChangedFor(nameof(SeekMaximumSeconds))]
-    [NotifyPropertyChangedFor(nameof(IsAtLiveEdge))]
-    [NotifyPropertyChangedFor(nameof(TimeText))]
-    [NotifyPropertyChangedFor(nameof(IsPlaylistAvailable))]
-    private bool isLiveStream;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(SeekMinimumSeconds))]
-    [NotifyPropertyChangedFor(nameof(IsAtLiveEdge))]
-    private double liveWindowStartSeconds;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(SeekMaximumSeconds))]
-    [NotifyPropertyChangedFor(nameof(IsAtLiveEdge))]
-    [NotifyPropertyChangedFor(nameof(TimeText))]
-    private double liveWindowEndSeconds;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsAtLiveEdge))]
-    private double liveTargetDurationSeconds;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSeek))]
-    private bool canSeekBackWithinLiveWindow;
-
     /// <summary>How far a network source has fetched ahead; 0 for one that reads on demand.</summary>
     [ObservableProperty]
     private double bufferedSeconds;
@@ -279,13 +162,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsPlaybackBusy))]
     private bool isBuffering;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsPlaybackBusy))]
-    private bool isStreamLoading;
-
-    [ObservableProperty]
-    private string streamLoadingText = string.Empty;
 
     [ObservableProperty]
     private string? errorMessage;
@@ -321,14 +197,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     [ObservableProperty]
     private bool isSpeedBoosted;
 
-    [ObservableProperty]
-    private bool isFullScreen;
-
-    /// <summary>Whether the picture is being shown outside the app's own window.</summary>
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsPictureDetached))]
-    private bool isPictureInPicture;
-
     /// <summary>Whether reaching the end of a video opens the next entry of the list by itself.</summary>
     [ObservableProperty]
     private bool isAutoPlayNextEnabled;
@@ -350,20 +218,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     [ObservableProperty]
     private bool isPlaylistOpen;
 
-    /// <summary>Whether the server's subtitle browser is covering the picture.</summary>
-    [ObservableProperty]
-    private bool isSubtitleBrowserOpen;
-
-    [ObservableProperty]
-    private bool isSubtitleBrowserLoading;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(IsSubtitleBrowserEmpty))]
-    private IReadOnlyList<SubtitleBrowserItemViewModel> subtitleBrowserItems = [];
-
-    [ObservableProperty]
-    private IReadOnlyList<SubtitleBrowserCrumbViewModel> subtitleBrowserPath = [];
-
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsStatisticsPanelVisible))]
 #if DEBUG
@@ -381,71 +235,11 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     private string statisticsText = string.Empty;
 
     [ObservableProperty]
-    private IReadOnlyList<AudioTrack> audioTracks = [];
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasVideoQualityChoices))]
-    private IReadOnlyList<VideoQualityOption> videoQualityOptions = [];
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(HasCameraAngleChoices))]
-    private IReadOnlyList<VideoAngleOption> cameraAngleOptions = [];
-
-    [ObservableProperty]
-    private VideoQualityOption? selectedVideoQualityOption;
-
-    [ObservableProperty]
-    private VideoAngleOption? selectedCameraAngleOption;
-
-    [ObservableProperty]
-    private IReadOnlyList<SubtitleTrack> subtitleTracks = [];
-
-    /// <summary>The subtitle picker's entries: every track, behind an entry that turns them off.</summary>
-    [ObservableProperty]
-    private IReadOnlyList<SubtitleOption> subtitleOptions = [];
-
-    [ObservableProperty]
-    private IReadOnlyList<MediaChapter> chapters = [];
-
-    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsPlaylistAvailable))]
     private IReadOnlyList<VideoListItemViewModel> playlist = [];
 
     [ObservableProperty]
-    private AudioTrack? selectedAudioTrack;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(CanSetSubtitleFont))]
-    private SubtitleTrack? selectedSubtitleTrack;
-
-    [ObservableProperty]
-    private SubtitleOption? selectedSubtitleOption;
-
-    /// <summary>Font size of plain text subtitles, in script pixels of a 288-line frame.</summary>
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(PlainTextSubtitleFontSize))]
-    private decimal subtitleFontSize;
-
-    /// <summary>Installed families behind an entry that keeps the generated font; filled on first use.</summary>
-    [ObservableProperty]
-    private IReadOnlyList<SubtitleFontOption> subtitleFontOptions;
-
-    [ObservableProperty]
-    private SubtitleFontOption? selectedSubtitleFontOption;
-
-    /// <summary>Font family of plain text subtitles, or null for the generated font.</summary>
-    [ObservableProperty]
-    private string? plainTextSubtitleFontFamily;
-
-    [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(SubtitleBrightnessMode))]
-    private SubtitleBrightnessOption selectedSubtitleBrightnessOption = null!;
-
-    [ObservableProperty]
     private bool isExtendedRangeOutput;
-
-    [ObservableProperty]
-    private MediaChapter? selectedChapter;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(Stretch))]
@@ -464,12 +258,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     private bool preferHardwareProcessing;
 
     [ObservableProperty]
-    private string? shaderPackageOverride;
-
-    [ObservableProperty]
-    private VideoShaderPackageOption selectedShaderPackage = null!;
-
-    [ObservableProperty]
     private bool enableHdrPassthrough;
 
     [ObservableProperty]
@@ -481,35 +269,8 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     public PhotoToneMappingViewModel ToneProfiles { get; }
 
-    /// <summary>Width over height of the picture, or 0 before anything is known about it.</summary>
-    [ObservableProperty]
-    private double pictureAspectRatio;
-
     [ObservableProperty]
     private SpeedOption? selectedSpeedOption;
-
-    [ObservableProperty]
-    private VideoSettingsOption selectedVideoTranscode = null!;
-
-    [ObservableProperty]
-    private VideoSettingsOption selectedAudioTranscode = null!;
-
-    [ObservableProperty]
-    private decimal transcodeVideoBitrate;
-
-    [ObservableProperty]
-    private decimal? transcodeVideoHeight;
-
-    [ObservableProperty]
-    private decimal transcodeAudioBitrate;
-
-    /// <summary>Whether the menu holds terms the server has not been asked on yet.</summary>
-    [ObservableProperty]
-    private bool hasPendingTranscodeChanges;
-
-    /// <summary>Whether the source the video on screen came from offers to re-encode.</summary>
-    [ObservableProperty]
-    private bool isTranscodeOffered;
 
     /// <param name="setFullScreen">Asks the host window to enter or leave platform full screen.</param>
     /// <param name="setPreferredOrientation">
@@ -545,11 +306,8 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         this.settingsStore = settingsStore;
         this.playbackController = playbackController;
         this.playbackStates = playbackStates;
-        this.persistSubtitleImports = persistSubtitleImports;
         this.dialogService = dialogService;
-        this.subtitleFiles = subtitleFiles;
         this.mediaResolver = mediaResolver;
-        shaderPackages = PlatformServices.VideoShaderPackages;
         this.setFullScreen = setFullScreen;
         this.setPreferredOrientation = setPreferredOrientation;
         this.setKeepScreenOn = setKeepScreenOn;
@@ -571,13 +329,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
                 ToneMapping = ToneProfiles.Options;
         };
         isAutoPlayNextEnabled = settingsStore.AutoPlayNextVideo;
-        subtitleFontSize = settingsStore.SubtitleFontSize;
-        string savedFontFamily = settingsStore.SubtitleFontFamily;
-        plainTextSubtitleFontFamily = savedFontFamily.Length > 0 ? savedFontFamily : null;
-        subtitleFontOptions = plainTextSubtitleFontFamily is null
-            ? [new SubtitleFontOption(null)]
-            : [new SubtitleFontOption(null), new SubtitleFontOption(plainTextSubtitleFontFamily)];
-        selectedSubtitleFontOption = subtitleFontOptions[^1];
         Player = new MediaPlayer(playerOptions = new MediaPlayerOptions
         {
             SourceProviderFactory = MediaSourceProviders.Create,
@@ -595,6 +346,21 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
                 : AudioOutputDeviceFactory.SystemSampleRateProvider.GetSystemSampleRate(),
             DefaultTrackNameProvider = () => Strings.Resources.VideoPlayer_TrackDefault,
         }) { Volume = (float)Volume };
+        systemMedia = new VideoSystemMediaControls(
+            TogglePlayback,
+            StepPlaylist,
+            position => Seek(SeekMinimumSeconds + position.TotalSeconds),
+            () => MediaTitle,
+            () => IsPlaying,
+            () => TimeSpan.FromSeconds(Math.Max(0, PositionSeconds - SeekMinimumSeconds)),
+            () => TimeSpan.FromSeconds(Math.Max(0, SeekMaximumSeconds - SeekMinimumSeconds)));
+        externalTracks = new VideoExternalTrackLoader(Player, subtitleFiles, persistSubtitleImports, RefreshTracks);
+        SubtitleBrowser = new VideoSubtitleBrowserViewModel(
+            externalTracks,
+            () => currentVideo,
+            () => IsPlaylistOpen = false,
+            track => SelectedSubtitleTrack = track,
+            message => ErrorMessage = message);
         playbackController.PropertyChanged += OnPlaybackControllerPropertyChanged;
         Player.StateChanged += OnStateChanged;
         Player.StallChanged += OnStallChanged;
@@ -607,8 +373,9 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         Player.SubtitleTracksChanged += OnSubtitleTracksChanged;
         Player.SubtitleTrackChanged += OnSubtitleTrackChanged;
         Player.ChaptersChanged += OnChaptersChanged;
+        Player.VolumeChanged += OnPlayerVolumeChanged;
 
-        PlayPauseCommand = new RelayCommand(() => Player.TogglePause());
+        PlayPauseCommand = new RelayCommand(TogglePlayback);
         StopCommand = new RelayCommand(Stop);
         SkipBackCommand = new RelayCommand(() => SeekRelative(-10));
         SkipForwardCommand = new RelayCommand(() => SeekRelative(10));
@@ -635,7 +402,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             () => CanShowProperties);
         TogglePlaylistCommand = new RelayCommand(() =>
         {
-            IsSubtitleBrowserOpen = false;
+            SubtitleBrowser.IsSubtitleBrowserOpen = false;
             IsPlaylistOpen = !IsPlaylistOpen;
         });
         ToggleShortcutsCommand = new RelayCommand(() => AreShortcutsVisible = !AreShortcutsVisible);
@@ -651,12 +418,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             }
         });
         DismissErrorCommand = new RelayCommand(() => ErrorMessage = null);
-        ApplyTranscodeCommand = new RelayCommand(ApplyTranscodeOverride, () => HasPendingTranscodeChanges);
         AddLocalSubtitleCommand = new AsyncRelayCommand(AddLocalSubtitleAsync);
-        OpenSubtitleBrowserCommand = new AsyncRelayCommand(OpenSubtitleBrowserAsync);
-        CloseSubtitleBrowserCommand = new RelayCommand(() => IsSubtitleBrowserOpen = false);
-        BrowseSubtitleFolderCommand = new AsyncRelayCommand<string?>(LoadSubtitleFolderAsync);
-        ChooseSubtitleEntryCommand = new AsyncRelayCommand<SubtitleFileEntry>(ChooseSubtitleEntryAsync);
         MinimizeCommand = new RelayCommand(() =>
         {
             IsFullScreen = false;
@@ -678,35 +440,14 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         SpeedOptions = [new(0.5), new(0.75), new(1.0), new(1.25), new(1.5), new(2.0)];
         selectedSpeedOption = SpeedOptions.First(option => Math.Abs(option.Value - Speed) < 0.01);
 
-        SubtitleBrightnessOptions =
-        [
-            new(SubtitleBrightness.Sdr, "VideoPlayer_SubtitleBrightnessSdr", "SDR brightness"),
-            new(SubtitleBrightness.FollowVideo, "VideoPlayer_SubtitleBrightnessFollowVideo", "Follow video"),
-        ];
-        selectedSubtitleBrightnessOption = SubtitleBrightnessOptions.First(
-            option => option.Mode == DefaultSubtitleBrightnessMode);
+        SubtitleStyle = new VideoSubtitleStyleViewModel(settingsStore, SaveSubtitleBrightnessPreference);
 
-        RebuildShaderPackageOptions(video: null, selectedOverride: null);
-        if (shaderPackages is not null)
-            shaderPackages.Changed += OnShaderPackagesChanged;
+        ShaderPackages = new VideoShaderPackageMenuViewModel(
+            PlatformServices.VideoShaderPackages,
+            () => currentVideo,
+            SaveShaderPackagePreference);
 
-        VideoTranscodeOptions =
-        [
-            new(string.Empty, string.Empty, nameof(Strings.Resources.VideoPlayer_TranscodeFollow)),
-            new(TranscodeOn, string.Empty, nameof(Strings.Resources.VideoPlayer_TranscodeVideoOn)),
-            new(TranscodeOff, string.Empty, nameof(Strings.Resources.VideoPlayer_TranscodeVideoOff)),
-        ];
-        AudioTranscodeOptions =
-        [
-            new(string.Empty, string.Empty, nameof(Strings.Resources.VideoPlayer_TranscodeFollow)),
-            new(TranscodeOn, string.Empty, nameof(Strings.Resources.VideoPlayer_TranscodeAudioOn)),
-            new(TranscodeOff, string.Empty, nameof(Strings.Resources.VideoPlayer_TranscodeAudioOff)),
-        ];
-
-        // The menu starts on "follow the settings": an override belongs to a video, and none is open.
-        selectedVideoTranscode = FindTranscodeOption(VideoTranscodeOptions, null);
-        selectedAudioTranscode = FindTranscodeOption(AudioTranscodeOptions, null);
-        isTranscodeLoaded = true;
+        Transcode = new VideoTranscodeMenuViewModel(OnTranscodeOverrideApplied);
         settingsStore.RemoteTranscodeSettingsChanged += OnTranscodeChanged;
 
         // The window can also be closed from its own frame, which the page has to hear about.
@@ -723,26 +464,14 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     public IReadOnlyList<SpeedOption> SpeedOptions { get; }
 
-    public IReadOnlyList<SubtitleBrightnessOption> SubtitleBrightnessOptions { get; }
+    /// <summary>The font and brightness the picture's subtitles are drawn with.</summary>
+    public VideoSubtitleStyleViewModel SubtitleStyle { get; }
 
-    public IReadOnlyList<VideoSettingsOption> VideoTranscodeOptions { get; }
+    /// <summary>The re-encoding menu, offered for media whose source re-encodes.</summary>
+    public VideoTranscodeMenuViewModel Transcode { get; }
 
-    public IReadOnlyList<VideoSettingsOption> AudioTranscodeOptions { get; }
-
-    public IReadOnlyList<VideoShaderPackageOption> ShaderPackageOptions { get; private set; } = [];
-
-    public bool HasShaderPackageChoices => ShaderPackageOptions.Count > 2;
-
-    public string ShaderPackageHeader =>
-        Localized("VideoPlayer_ScalingFilter", "Custom scaling filter");
-
-    public string SubtitleBrightnessHeader =>
-        Localized("VideoPlayer_SubtitleBrightness", "Subtitle brightness");
-
-    public SubtitleBrightness SubtitleBrightnessMode =>
-        SelectedSubtitleBrightnessOption?.Mode ?? DefaultSubtitleBrightnessMode;
-
-    public double PlainTextSubtitleFontSize => (double)SubtitleFontSize;
+    /// <summary>The custom scaling filter the picture is drawn with.</summary>
+    public VideoShaderPackageMenuViewModel ShaderPackages { get; }
 
     /// <summary>Whether the subtitle on screen has no authored styles, so its font is the player's.</summary>
     public bool CanSetSubtitleFont => SelectedSubtitleTrack?.IsPlainText == true;
@@ -773,16 +502,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     /// <summary>Detaches the picture into the host's own window, or brings it back.</summary>
     public IRelayCommand TogglePictureInPictureCommand { get; }
-
-    /// <summary>Whether this platform can show the picture outside the app at all.</summary>
-    public bool CanUsePictureInPicture => PlatformServices.PictureInPicture is { IsAvailable: true };
-
-    /// <summary>
-    /// Whether the picture left this page for a window of its own, which is when the page has
-    /// nothing to draw. A host that shrinks the app instead is still showing this very page.
-    /// </summary>
-    public bool IsPictureDetached =>
-        IsPictureInPicture && PlatformServices.PictureInPicture?.Kind == PictureInPictureKind.DetachedView;
 
     public IRelayCommand ToggleSubtitlesCommand { get; }
 
@@ -850,25 +569,14 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     public IRelayCommand DismissErrorCommand { get; }
 
-    /// <summary>Sends the menu's terms to the server, which reopens the stream.</summary>
-    public IRelayCommand ApplyTranscodeCommand { get; }
-
     /// <summary>Picks a subtitle file off this device and shows it.</summary>
     public IAsyncRelayCommand AddLocalSubtitleCommand { get; }
 
-    /// <summary>Opens the server's subtitle browser at the folder the video is in.</summary>
-    public IAsyncRelayCommand OpenSubtitleBrowserCommand { get; }
-
-    public IRelayCommand CloseSubtitleBrowserCommand { get; }
-
-    public IAsyncRelayCommand<string?> BrowseSubtitleFolderCommand { get; }
-
-    public IAsyncRelayCommand<SubtitleFileEntry> ChooseSubtitleEntryCommand { get; }
+    /// <summary>The server's subtitle browser, drawn over the picture while it is open.</summary>
+    public VideoSubtitleBrowserViewModel SubtitleBrowser { get; }
 
     /// <summary>Whether the media lives on a server, which is the only place there is to browse.</summary>
-    public bool CanBrowseServerSubtitles => subtitleFiles is not null;
-
-    public bool IsSubtitleBrowserEmpty => SubtitleBrowserItems.Count == 0;
+    public bool CanBrowseServerSubtitles => externalTracks.SubtitleFiles is not null;
 
     public bool CanMinimize { get; }
 
@@ -894,16 +602,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     /// <summary>Diagnostics are unreadable on the corner card, so they wait for the full picture.</summary>
     public bool IsStatisticsPanelVisible => AreStatisticsVisible && !IsMinimized;
-
-    public bool HasSubtitles => SubtitleTracks.Count > 0;
-
-    public bool HasChapters => Chapters.Count > 1;
-
-    public bool HasMultipleAudioTracks => AudioTracks.Count > 1;
-
-    public bool HasVideoQualityChoices => VideoQualityOptions.Count > 1;
-
-    public bool HasCameraAngleChoices => CameraAngleOptions.Count > 1;
 
     public bool IsPlaylistAvailable => Playlist.Count > 1 && !IsLiveStream;
 
@@ -933,6 +631,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         bool resume,
         bool persistPlaybackState = true)
     {
+        stoppedByUser = false;
         ReleaseBrowserSession();
         await openSync.WaitAsync().ConfigureAwait(true);
         try
@@ -943,222 +642,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         {
             openSync.Release();
         }
-    }
-
-    /// <summary>Opens one HTTP media URL without attaching it to library history or saved playback state.</summary>
-    public Task OpenStreamAsync(Uri streamUri)
-    {
-        ArgumentNullException.ThrowIfNull(streamUri);
-        return OpenStreamAsync(new StreamLink([streamUri]));
-    }
-
-    /// <summary>
-    /// Opens adaptive media or ordinary HTTP video and audio URLs without adding library history.
-    /// </summary>
-    public async Task OpenStreamAsync(StreamLink streamLink)
-    {
-        ArgumentNullException.ThrowIfNull(streamLink);
-        ReleaseBrowserSession();
-        await OpenStreamCoreAsync(streamLink, browser: null).ConfigureAwait(true);
-    }
-
-    /// <param name="browser">The redirect that asked for the stream, which then decides when playback starts.</param>
-    private async Task OpenStreamCoreAsync(StreamLink streamLink, IBrowserVideoSession? browser)
-    {
-        if (streamLink.Sources.Count == 0)
-            throw new ArgumentException("At least one HTTP media URL is required.", nameof(streamLink));
-
-        Uri streamUri = streamLink.Sources[0];
-        await openSync.WaitAsync().ConfigureAwait(true);
-        try
-        {
-            PrepareStreamOpen(string.IsNullOrWhiteSpace(streamLink.Title) ? streamUri.Host : streamLink.Title);
-
-            // A redirected file was classified by the browser, so its address is not second-guessed.
-            bool isDash = browser is null && streamLink.Sources.Count == 1 &&
-                streamUri.AbsolutePath.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase);
-            bool isHls = browser is null && streamLink.Sources.Count == 1 &&
-                (streamUri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) ||
-                 streamUri.AbsolutePath.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase));
-            string streamKind = isDash ? "DASH" : isHls ? "HLS" : "HTTP media";
-            IStreamingMediaSourceProvider? streamingProvider = null;
-            HttpMediaSourceProvider? httpProvider = null;
-            var playerOpened = false;
-            Volatile.Write(ref streamOpenInProgress, 1);
-            IsStreamLoading = true;
-            UpdateStreamingLoadStage(StreamingLoadStage.Connecting);
-            try
-            {
-                await playbackController.MusicOutputReleased.ConfigureAwait(true);
-                if (disposed)
-                    return;
-                if (MediaDecodeSessionFactory.IsRegistered)
-                {
-                    if (isDash || isHls)
-                        throw new NotSupportedException("This browser media session does not play adaptive streams.");
-                    currentStreamUri = streamUri;
-                    Uri main = streamLink.Sources[0];
-                    foreach (Uri source in streamLink.Sources)
-                    {
-                        await Player.OpenAsync(MediaDecodeSessionFactory.Create(new(source.AbsoluteUri, playerOptions)))
-                            .ConfigureAwait(true);
-                        playerOpened = true;
-                        if (Player.HasVideo)
-                        {
-                            main = source;
-                            break;
-                        }
-                    }
-
-                    if (!Player.HasVideo && streamLink.Sources.Count > 1)
-                        await Player.OpenAsync(MediaDecodeSessionFactory.Create(new(main.AbsoluteUri, playerOptions)))
-                            .ConfigureAwait(true);
-                    await AttachHttpAudioAsync(streamLink.Sources.Where(source => source != main)).ConfigureAwait(true);
-                }
-                else
-                {
-                IMediaSourceProvider provider;
-                if (isDash)
-                {
-                    provider = new DashMediaSourceProvider(streamUri.AbsoluteUri);
-                }
-                else if (isHls)
-                {
-                    provider = new HlsMediaSourceProvider(streamUri.AbsoluteUri);
-                }
-                else
-                {
-                    httpProvider = new HttpMediaSourceProvider(streamLink.Sources, streamLink.Headers);
-                    provider = httpProvider;
-                    if (browser is not null)
-                        WatchBrowserFile(httpProvider);
-                }
-
-                streamingProvider = (IStreamingMediaSourceProvider)provider;
-                currentStreamProvider = streamingProvider;
-                currentStreamUri = streamUri;
-                streamingProvider.TimelineChanged += OnStreamingTimelineChanged;
-                streamingProvider.LoadStageChanged += OnStreamingLoadStageChanged;
-                UpdateStreamingLoadStage(streamingProvider.LoadStage);
-                await Player
-                    .OpenOwnedAsync(provider)
-                    .ConfigureAwait(true);
-                playerOpened = true;
-                if (httpProvider is not null)
-                    await AttachHttpAudioAsync(httpProvider.AdditionalSources).ConfigureAwait(true);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                DetachStreamProvider();
-                currentStreamUri = null;
-                if (playerOpened)
-                    await Player.StopAsync().ConfigureAwait(true);
-                return;
-            }
-            catch (Exception exception)
-            {
-                DetachStreamProvider();
-                currentStreamUri = null;
-                if (playerOpened)
-                    await Player.StopAsync().ConfigureAwait(true);
-                string detail = AppErrorReporter.LogAndGetMessage(
-                    "Video.Playback",
-                    $"Could not open {streamKind} stream {streamUri.AbsoluteUri}.",
-                    exception);
-                ErrorMessage = string.Format(
-                    CultureInfo.CurrentCulture,
-                    Strings.Resources.VideoPlayer_StreamOpenFailedFormat,
-                    streamKind,
-                    detail);
-                if (browser is not null && ReferenceEquals(browserSession, browser))
-                    EndBrowserSession(BrowserSessionEndReason.Error, detail);
-                return;
-            }
-            finally
-            {
-                Volatile.Write(ref streamOpenInProgress, 0);
-                if (streamingProvider is not null)
-                    streamingProvider.LoadStageChanged -= OnStreamingLoadStageChanged;
-                IsStreamLoading = false;
-                StreamLoadingText = string.Empty;
-            }
-
-            FinishStreamOpen(streamingProvider?.Timeline ?? default);
-
-            if (browser is not null)
-            {
-                if (ReferenceEquals(browserSession, browser))
-                    StartBrowserPlayback(streamLink.StartSeconds);
-            }
-            else if (PlatformServices.CanStartPlayback?.Invoke() ?? true)
-            {
-                Player.Play();
-            }
-        }
-        finally
-        {
-            openSync.Release();
-        }
-    }
-
-    /// <summary>Clears what the previous video left on the page; a stream has no library entry, sidecars or transcoding.</summary>
-    private void PrepareStreamOpen(string title)
-    {
-        SavePlaybackPosition();
-        DetachStreamProvider();
-        ResetStreamingTimeline();
-        currentVideo = null;
-        RefreshFileActions();
-        subtitleFiles = null;
-        ErrorMessage = null;
-        ScalingQuality = settingsStore.PreferredVideoScaling;
-        DownscalingQuality = settingsStore.PreferredVideoDownscaling;
-        DebandingQuality = settingsStore.VideoDebanding;
-        PreferHardwareProcessing = settingsStore.PreferHardwareVideoProcessing;
-        EnableHdrPassthrough = settingsStore.EnableHdrPassthrough;
-        DisplayPanelBitDepth = settingsStore.DisplayPanelBitDepth;
-        ToneProfiles.Reload(settingsStore.ToneMapping);
-        ApplySubtitleBrightness(saved: null);
-        RebuildShaderPackageOptions(video: null, selectedOverride: null);
-        subtitleSourceKinds.Clear();
-        IsSubtitleBrowserOpen = false;
-        ResetTranscodeMenu();
-        IsTranscodeOffered = false;
-        MediaTitle = title;
-        Playlist = [];
-        NavigationParameter = null;
-        OnPropertyChanged(nameof(CanBrowseServerSubtitles));
-    }
-
-    /// <summary>Brings the page in step with a stream the player just opened.</summary>
-    private void FinishStreamOpen(StreamingTimeline timeline)
-    {
-        ApplyStreamingTimeline(timeline);
-        DurationSeconds = PlayerDurationSeconds;
-        Player.Volume = (float)Volume;
-        Player.Speed = Speed;
-        RefreshTracks();
-        RefreshVideoRenditions();
-        UpdatePictureAspectRatio();
-        UpdatePreferredOrientation();
-        OfferPictureInPicture();
-        ApplyDefaultSubtitle(saved: null);
-    }
-
-    private async Task AttachHttpAudioAsync(IEnumerable<Uri> sources)
-    {
-        AudioTrack? firstTrack = null;
-        foreach (Uri source in sources)
-        {
-            IReadOnlyList<AudioTrack> tracks = await Player
-                .AddExternalAudioAsync(source.AbsoluteUri)
-                .ConfigureAwait(true);
-            firstTrack ??= tracks.FirstOrDefault(track => track.IsDefault) ?? tracks.FirstOrDefault();
-        }
-
-        if (Player.ActiveAudioTrack is null && firstTrack is not null)
-            Player.SelectAudioTrack(firstTrack);
     }
 
     private async Task OpenCoreAsync(
@@ -1189,11 +672,11 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         RefreshFileActions();
         var media = new MediaReference(currentSourceId, video.Path);
         var saved = persistPlaybackState ? playbackStates.Get(media) : null;
-        ApplySubtitleBrightness(saved);
-        ApplyShaderPackageOverride(video, saved?.ShaderPackageOverride);
-        subtitleSourceKinds.Clear();
-        IsSubtitleBrowserOpen = false;
-        ResetTranscodeMenu(saved);
+        SubtitleStyle.ApplySubtitleBrightness(saved);
+        ShaderPackages.ApplyShaderPackageOverride(video, saved?.ShaderPackageOverride);
+        externalTracks.ClearSubtitleSourceKinds();
+        SubtitleBrowser.IsSubtitleBrowserOpen = false;
+        Transcode.ResetTranscodeMenu(saved?.TranscodeOverride);
         MediaTitle = video.DisplayName ?? string.Empty;
         Playlist = siblings
             .Select(item => new VideoListItemViewModel(
@@ -1209,12 +692,12 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             if (disposed)
                 return;
             var platform = await mediaResolver.ResolvePlatformAsync(media).ConfigureAwait(true);
-            subtitleFiles = mediaResolver.ResolveSubtitleBrowser(currentSourceId);
-            IsTranscodeOffered = platform is IMediaSourceProviderFactory { SupportsTranscoding: true };
+            externalTracks.SubtitleFiles = mediaResolver.ResolveSubtitleBrowser(currentSourceId);
+            Transcode.IsTranscodeOffered = platform is IMediaSourceProviderFactory { SupportsTranscoding: true };
             OnPropertyChanged(nameof(CanBrowseServerSubtitles));
             await Player
                 .OpenAsync(MediaSourceProviders.CreateDecodeSession(playerOptions, media, mediaResolver, video.MediaKind, video.DiscTitle,
-                    new RemoteTranscodeIntent(settingsStore.RemoteTranscodeSettings, transcodeOverride)))
+                    new RemoteTranscodeIntent(settingsStore.RemoteTranscodeSettings, Transcode.TranscodeOverride)))
                 .ConfigureAwait(true);
         }
         catch (Exception exception)
@@ -1226,7 +709,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             return;
         }
 
-        await AttachSidecarsAsync(video).ConfigureAwait(true);
+        await externalTracks.AttachSidecarsAsync(video).ConfigureAwait(true);
 
         DurationSeconds = Player.Duration.TotalSeconds;
         Player.Volume = (float)Volume;
@@ -1239,7 +722,8 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         // The picture this page offers has the shape of whichever video is open.
         OfferPictureInPicture();
 
-        await RestoreSubtitlesAsync(video, saved).ConfigureAwait(true);
+        await externalTracks.RestoreSubtitlesAsync(new MediaReference(currentSourceId, video.Path), saved)
+            .ConfigureAwait(true);
         if (disposed || !ReferenceEquals(currentVideo, video))
         {
             return;
@@ -1263,81 +747,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         {
             Seek(resumeTo);
         }
-    }
-
-    /// <summary>
-    /// Picks a subtitle for a video that has no choice of its own on record: the track labeled the
-    /// same as the one last used in this session, or failing that the first the video offers.
-    /// </summary>
-    private void ApplyDefaultSubtitle(VideoPlaybackState? saved)
-    {
-        if (SubtitleTracks.Count == 0 || SelectedSubtitleTrack is not null || saved is { SubtitlesOff: true })
-        {
-            return;
-        }
-
-        // Not the user's choice, so it neither becomes the session preference nor is written back
-        // as this video's own.
-        restoringTracks = true;
-        try
-        {
-            SelectedSubtitleTrack = SubtitleTracks.FirstOrDefault(track =>
-                string.Equals(track.DisplayName, preferredSubtitleName, StringComparison.Ordinal))
-                ?? SubtitleTracks[0];
-        }
-        finally
-        {
-            restoringTracks = false;
-        }
-    }
-
-    /// <summary>Re-applies the tracks the user last chose for this video.</summary>
-    private void ApplySavedTracks(VideoPlaybackState? saved)
-    {
-        if (saved is null)
-        {
-            return;
-        }
-
-        restoringTracks = true;
-        try
-        {
-            if (saved.AudioStreamIndex is { } audioIndex &&
-                AudioTracks.FirstOrDefault(track => !track.IsExternal && track.StreamIndex == audioIndex) is { } audio)
-            {
-                SelectedAudioTrack = audio;
-            }
-
-            if (saved.SubtitlesOff)
-            {
-                SelectedSubtitleTrack = null;
-            }
-            else if (FindSavedSubtitle(saved) is { } subtitle)
-            {
-                SelectedSubtitleTrack = subtitle;
-            }
-        }
-        finally
-        {
-            restoringTracks = false;
-        }
-    }
-
-    /// <summary>
-    /// The track a saved choice names. A choice made before external subtitles were remembered
-    /// carries no source, and so can only mean one of the video's own streams.
-    /// </summary>
-    private SubtitleTrack? FindSavedSubtitle(VideoPlaybackState saved)
-    {
-        if (saved.SubtitleStreamIndex is not { } index)
-        {
-            return null;
-        }
-
-        return saved.SubtitleSource is { Length: > 0 } source
-            ? SubtitleTracks.FirstOrDefault(track =>
-                string.Equals(track.Source, source, StringComparison.Ordinal) && track.StreamIndex == index)
-            : SubtitleTracks.FirstOrDefault(track => !track.IsExternal && track.StreamIndex == index);
     }
 
     /// <summary>
@@ -1371,34 +780,19 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     private void SaveShaderPackagePreference()
     {
-        if (!persistPlaybackState || !isShaderPackageLoaded || currentVideo is null)
+        if (!persistPlaybackState || currentVideo is null)
             return;
 
         var media = new MediaReference(currentSourceId, currentVideo.Path);
         VideoPlaybackState state = playbackStates.Get(media) ?? new VideoPlaybackState();
-        state.ShaderPackageOverride = ShaderPackageOverride;
+        state.ShaderPackageOverride = ShaderPackages.ShaderPackageOverride;
         WriteSubtitleBrightness(state);
         playbackStates.Save(media, state);
     }
 
-    private void ApplySubtitleBrightness(VideoPlaybackState? saved)
-    {
-        restoringSubtitleBrightness = true;
-        try
-        {
-            SubtitleBrightness mode = saved?.SubtitleBrightnessMode ?? DefaultSubtitleBrightnessMode;
-            SelectedSubtitleBrightnessOption = SubtitleBrightnessOptions.FirstOrDefault(option => option.Mode == mode)
-                ?? SubtitleBrightnessOptions.First(option => option.Mode == DefaultSubtitleBrightnessMode);
-        }
-        finally
-        {
-            restoringSubtitleBrightness = false;
-        }
-    }
-
     private void SaveSubtitleBrightnessPreference()
     {
-        if (!persistPlaybackState || restoringSubtitleBrightness || currentVideo is null)
+        if (!persistPlaybackState || currentVideo is null)
             return;
 
         var media = new MediaReference(currentSourceId, currentVideo.Path);
@@ -1409,189 +803,16 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     private void WriteSubtitleBrightness(VideoPlaybackState state)
     {
-        state.SubtitleBrightnessMode = SubtitleBrightnessMode;
-    }
-
-    private void ApplyShaderPackageOverride(DbVideoFile video, string? savedOverride)
-    {
-        bool installed = string.IsNullOrEmpty(savedOverride) ||
-            string.Equals(savedOverride, VideoShaderPackageCatalog.DisabledOverride, StringComparison.Ordinal) ||
-            shaderPackages?.Packages.Any(package => package.Id == savedOverride) == true;
-        RebuildShaderPackageOptions(video, installed ? savedOverride : null);
-    }
-
-    private void RebuildShaderPackageOptions(DbVideoFile? video, string? selectedOverride)
-    {
-        isShaderPackageLoaded = false;
-        int sourceResolution = video is null ? 0 : Math.Min(video.Width, video.Height);
-        var options = new List<VideoShaderPackageOption>
-        {
-            new(null, Localized("VideoPlayer_ScalingFilterAutomatic", "Automatic")),
-            new(VideoShaderPackageCatalog.DisabledOverride, Localized("VideoPlayer_ScalingFilterOff", "Off")),
-        };
-        foreach (VideoShaderPackage package in shaderPackages?.Packages ?? [])
-        {
-            string title = package.Manifest.Name;
-            if (!package.IsEnabled)
-            {
-                title += " " + Localized("VideoPlayer_ScalingFilterDisabledSuffix", "(disabled automatically)");
-            }
-            else if (sourceResolution > 0 &&
-                package.MaximumSourceResolution > 0 &&
-                sourceResolution > package.MaximumSourceResolution)
-            {
-                title += " " + Localized("VideoPlayer_ScalingFilterResolutionSuffix", "(above automatic limit)");
-            }
-            options.Add(new VideoShaderPackageOption(package.Id, title));
-        }
-
-        bool requestedPackageMissing = !string.IsNullOrEmpty(selectedOverride) &&
-            !string.Equals(
-                selectedOverride,
-                VideoShaderPackageCatalog.DisabledOverride,
-                StringComparison.Ordinal) &&
-            options.All(option => !string.Equals(option.Value, selectedOverride, StringComparison.Ordinal));
-        ShaderPackageOptions = options;
-        OnPropertyChanged(nameof(ShaderPackageOptions));
-        OnPropertyChanged(nameof(HasShaderPackageChoices));
-        SelectedShaderPackage = options.FirstOrDefault(option =>
-            string.Equals(option.Value, selectedOverride, StringComparison.Ordinal)) ?? options[0];
-        ShaderPackageOverride = SelectedShaderPackage.Value;
-        isShaderPackageLoaded = true;
-        OnPropertyChanged(nameof(ShaderPackageOverride));
-        if (requestedPackageMissing)
-            SaveShaderPackagePreference();
-    }
-
-    private void OnShaderPackagesChanged(object? sender, EventArgs eventArgs)
-    {
-        void Rebuild() => RebuildShaderPackageOptions(currentVideo, ShaderPackageOverride);
-        if (Dispatcher.UIThread.CheckAccess())
-            Rebuild();
-        else
-            Dispatcher.UIThread.Post(Rebuild);
+        state.SubtitleBrightnessMode = SubtitleStyle.SubtitleBrightnessMode;
     }
 
     public override void OnLocalizedTextChanged()
     {
         base.OnLocalizedTextChanged();
-        RebuildShaderPackageOptions(currentVideo, ShaderPackageOverride);
+        ShaderPackages.RebuildShaderPackageOptions(currentVideo, ShaderPackages.ShaderPackageOverride);
         if (IsStreamLoading && currentStreamProvider is { } provider)
             UpdateStreamingLoadStage(provider.LoadStage);
         OnPropertyChanged(nameof(TimeText));
-    }
-
-    private void SaveAudioTrackPreference()
-    {
-        if (!persistPlaybackState || restoringTracks || currentVideo is null)
-        {
-            return;
-        }
-
-        var media = new MediaReference(currentSourceId, currentVideo.Path);
-        var state = playbackStates.Get(media) ?? new VideoPlaybackState();
-        state.AudioStreamIndex = SelectedAudioTrack is { IsExternal: false } audio ? audio.StreamIndex : null;
-        playbackStates.Save(media, state);
-    }
-
-    /// <summary>
-    /// Remembers the subtitle picked for this video, including which file an external subtitle came
-    /// out of, so the same script is back on screen the next time the video is opened.
-    /// </summary>
-    private void SaveSubtitleTrackPreference()
-    {
-        if (!persistPlaybackState || restoringTracks || currentVideo is null)
-        {
-            return;
-        }
-
-        var media = new MediaReference(currentSourceId, currentVideo.Path);
-        var state = playbackStates.Get(media) ?? new VideoPlaybackState();
-
-        // An empty list means the saved script could not be re-attached this time (the file moved,
-        // the server was out of reach). Leaving the record alone is what lets it come back later.
-        if (SubtitleTracks.Count > 0)
-        {
-            state.SubtitleStreamIndex = SelectedSubtitleTrack?.StreamIndex;
-            state.SubtitleSource = SelectedSubtitleTrack?.Source;
-            state.SubtitleSourceKind = SelectedSubtitleTrack?.Source is { } source
-                ? subtitleSourceKinds.GetValueOrDefault(source, SubtitleSourceKind.Indexed)
-                : SubtitleSourceKind.Indexed;
-            state.SubtitlesOff = SelectedSubtitleTrack is null;
-        }
-
-        playbackStates.Save(media, state);
-    }
-
-    /// <summary>
-    /// Puts back the subtitles that are not in the video's own file: every file imported for it,
-    /// and the server file it was last watched with. Each is best-effort, because one that can no
-    /// longer be read should cost the choice and nothing more.
-    /// </summary>
-    private async Task RestoreSubtitlesAsync(DbVideoFile video, VideoPlaybackState? saved)
-    {
-        foreach (var path in persistSubtitleImports
-            ? SubtitleCache.Imports(new MediaReference(currentSourceId, video.Path))
-            : Array.Empty<string>())
-        {
-            try
-            {
-                await AttachCachedSubtitleAsync(path).ConfigureAwait(true);
-            }
-            catch (Exception exception)
-            {
-                AppLog.Warning("Video.Subtitles", $"Could not restore cached subtitles {path}.", exception);
-            }
-        }
-
-        if (subtitleFiles is null ||
-            saved is not { SubtitleSourceKind: SubtitleSourceKind.Remote, SubtitleSource: { Length: > 0 } source })
-        {
-            return;
-        }
-
-        try
-        {
-            await AttachSubtitleFileAsync(
-                source,
-                await subtitleFiles.ReadAsync(source).ConfigureAwait(true),
-                SubtitleSourceKind.Remote).ConfigureAwait(true);
-        }
-        catch (Exception exception)
-        {
-            AppLog.Warning("Video.Subtitles", $"Could not restore remote subtitles {source}.", exception);
-        }
-    }
-
-    /// <summary>
-    /// Hands the indexed sidecar files to the engine. Each is best-effort: one that cannot be
-    /// opened at play time (moved or unreadable) is skipped rather than failing the whole video.
-    /// </summary>
-    private async Task AttachSidecarsAsync(DbVideoFile video)
-    {
-        foreach (var path in video.ExternalAudioList)
-        {
-            try
-            {
-                await Player.AddExternalAudioAsync(path).ConfigureAwait(true);
-            }
-            catch (Exception exception)
-            {
-                AppLog.Warning("Video.Audio", $"Could not attach sidecar audio {path}.", exception);
-            }
-        }
-
-        foreach (var path in video.ExternalSubtitleList)
-        {
-            try
-            {
-                await Player.AddExternalSubtitleAsync(path).ConfigureAwait(true);
-            }
-            catch (Exception exception)
-            {
-                AppLog.Warning("Video.Subtitles", $"Could not attach sidecar subtitles {path}.", exception);
-            }
-        }
     }
 
     /// <summary>
@@ -1616,18 +837,9 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
                 return;
             }
 
-            if (!persistSubtitleImports)
-            {
-                SelectedSubtitleTrack = await AttachSubtitleFileAsync(
-                    picked.Name, picked.Content, SubtitleSourceKind.Indexed).ConfigureAwait(true);
-                return;
-            }
-
-            var cached = SubtitleCache.Store(
+            SelectedSubtitleTrack = await externalTracks.AttachPickedSubtitleAsync(
                 new MediaReference(currentSourceId, video.Path),
-                picked.Name,
-                picked.Content);
-            SelectedSubtitleTrack = await AttachCachedSubtitleAsync(cached, picked.Content).ConfigureAwait(true);
+                picked).ConfigureAwait(true);
         }
         catch (Exception exception)
         {
@@ -1636,145 +848,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
                 "Could not add subtitles from this device.",
                 exception);
         }
-    }
-
-    /// <summary>Opens the server's subtitle browser on the folder the video is playing out of.</summary>
-    private async Task OpenSubtitleBrowserAsync()
-    {
-        IsPlaylistOpen = false;
-        IsSubtitleBrowserOpen = true;
-        await LoadSubtitleFolderAsync(currentVideo?.FolderPath).ConfigureAwait(true);
-    }
-
-    /// <summary>
-    /// Lists one folder of the server's video library, or its roots when no folder is named. A
-    /// folder the server will not open (one the video was indexed from but is no longer served)
-    /// falls back to the roots rather than leaving the browser empty.
-    /// </summary>
-    private async Task LoadSubtitleFolderAsync(string? folderPath)
-    {
-        if (subtitleFiles is null)
-        {
-            return;
-        }
-
-        IsSubtitleBrowserLoading = true;
-        try
-        {
-            SubtitleFileListing listing;
-            try
-            {
-                listing = await subtitleFiles.ListAsync(folderPath).ConfigureAwait(true);
-            }
-            catch (Exception exception) when (folderPath is not null)
-            {
-                AppLog.Warning(
-                    "Video.Subtitles",
-                    $"Could not list subtitle folder {folderPath}; falling back to the library root.",
-                    exception);
-                listing = await subtitleFiles.ListAsync(null).ConfigureAwait(true);
-            }
-
-            SubtitleBrowserItems = listing.Entries
-                .Select(entry => new SubtitleBrowserItemViewModel(entry, ChooseSubtitleEntryCommand))
-                .ToList();
-            SubtitleBrowserPath =
-            [
-                new SubtitleBrowserCrumbViewModel(
-                    Strings.Resources.Video_LibraryRoot,
-                    null,
-                    BrowseSubtitleFolderCommand),
-                .. listing.Ancestors.Select(step =>
-                    new SubtitleBrowserCrumbViewModel(step.Name, step.Path, BrowseSubtitleFolderCommand)),
-            ];
-        }
-        catch (Exception exception)
-        {
-            ErrorMessage = AppErrorReporter.LogAndGetMessage(
-                "Video.Subtitles",
-                $"Could not list subtitle folder {folderPath ?? "<root>"}.",
-                exception);
-            IsSubtitleBrowserOpen = false;
-        }
-        finally
-        {
-            IsSubtitleBrowserLoading = false;
-        }
-    }
-
-    /// <summary>Opens a browsed folder, or fetches a browsed subtitle file and shows it.</summary>
-    private async Task ChooseSubtitleEntryAsync(SubtitleFileEntry? entry)
-    {
-        if (subtitleFiles is null || entry is null)
-        {
-            return;
-        }
-
-        if (entry.IsFolder)
-        {
-            await LoadSubtitleFolderAsync(entry.Path).ConfigureAwait(true);
-            return;
-        }
-
-        var video = currentVideo;
-        try
-        {
-            var content = await subtitleFiles.ReadAsync(entry.Path).ConfigureAwait(true);
-            if (!ReferenceEquals(currentVideo, video))
-            {
-                return;
-            }
-
-            SelectedSubtitleTrack = await AttachSubtitleFileAsync(
-                entry.Path,
-                content,
-                SubtitleSourceKind.Remote).ConfigureAwait(true);
-            IsSubtitleBrowserOpen = false;
-        }
-        catch (Exception exception)
-        {
-            ErrorMessage = AppErrorReporter.LogAndGetMessage(
-                "Video.Subtitles",
-                $"Could not load subtitles {entry.Path}.",
-                exception);
-        }
-    }
-
-    /// <summary>
-    /// Hands a script the page already holds to the engine and makes it selectable. The bytes go in
-    /// rather than the path because the session's own source cannot reach either kind of file: one
-    /// lives on this device while the video is on a server, the other is only served over the API.
-    /// </summary>
-    private async Task<SubtitleTrack> AttachSubtitleScriptAsync(string source, byte[] content, SubtitleSourceKind kind)
-    {
-        using var stream = new MemoryStream(content, writable: false);
-        var track = await Player.AddSubtitleScriptAsync(source, stream).ConfigureAwait(true);
-        subtitleSourceKinds[source] = kind;
-
-        // The engine announces the new track on a posted callback, and the picker has to hold it
-        // before the selection below can land on it.
-        RefreshTracks();
-        return track;
-    }
-
-    private async Task<SubtitleTrack> AttachCachedSubtitleAsync(string source, byte[]? content = null)
-    {
-        content ??= await File.ReadAllBytesAsync(source).ConfigureAwait(true);
-        return await AttachSubtitleFileAsync(source, content, SubtitleSourceKind.Cached).ConfigureAwait(true);
-    }
-
-    private async Task<SubtitleTrack> AttachSubtitleFileAsync(
-        string source,
-        byte[] content,
-        SubtitleSourceKind kind)
-    {
-        if (SubtitleLoader.IsScriptFile(source))
-            return await AttachSubtitleScriptAsync(source, content, kind).ConfigureAwait(true);
-
-        IReadOnlyList<SubtitleTrack> tracks = await Player.AddSubtitleFileAsync(source, content).ConfigureAwait(true);
-        subtitleSourceKinds[source] = kind;
-        RefreshTracks();
-        return tracks[0];
     }
 
     /// <summary>Polled by the view's UI timer; keeps the transport in step with the engine.</summary>
@@ -1829,21 +902,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     public void SeekRelative(double seconds) =>
         Seek(Math.Clamp(Player.Position.TotalSeconds + seconds, SeekMinimumSeconds, SeekMaximumSeconds));
 
-    private async Task GoLiveAsync()
-    {
-        if (!IsLiveStream || currentStreamUri is not { } streamUri)
-            return;
-
-        if (CanSeek)
-        {
-            Seek(Math.Max(LiveWindowStartSeconds, LiveWindowEndSeconds - 0.1));
-            Player.Play();
-            return;
-        }
-
-        await OpenStreamAsync(streamUri).ConfigureAwait(true);
-    }
-
     /// <summary>Nudges the volume, and remembers where it was so the mute has somewhere to return to.</summary>
     public void AdjustVolume(double delta)
     {
@@ -1893,145 +951,46 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     public void TakeSystemMediaControls(SystemMediaSession session)
     {
         ReleaseSystemMediaControls();
-
-        mediaSession = session;
-        session.PlayPauseRequested += OnSystemPlayPauseRequested;
-        session.NextRequested += OnSystemNextRequested;
-        session.PreviousRequested += OnSystemPreviousRequested;
-        session.SeekRequested += OnSystemSeekRequested;
-
-        // Videos carry no cover, so the album art of the suspended track has to be cleared as well.
-        session.SetArtwork(null);
-        PushSystemMediaMetadata();
-        PushSystemMediaState();
-        PushSystemMediaProgress();
+        systemMedia.Take(session);
         OfferPictureInPicture();
     }
 
     /// <summary>Gives the OS transport controls back to the music transport.</summary>
     public void ReleaseSystemMediaControls()
     {
-        if (mediaSession is not { } session)
+        if (!systemMedia.Release())
         {
             return;
         }
 
-        mediaSession = null;
-        session.PlayPauseRequested -= OnSystemPlayPauseRequested;
-        session.NextRequested -= OnSystemNextRequested;
-        session.PreviousRequested -= OnSystemPreviousRequested;
-        session.SeekRequested -= OnSystemSeekRequested;
-        session.Dispose();
         OfferPictureInPicture();
     }
 
-    private void OnSystemPlayPauseRequested() => Player.TogglePause();
-
-    private void OnSystemNextRequested() => StepPlaylist(1);
-
-    private void OnSystemPreviousRequested() => StepPlaylist(-1);
-
-    private void OnSystemSeekRequested(TimeSpan position) =>
-        Seek(SeekMinimumSeconds + position.TotalSeconds);
-
-    private void PushSystemMediaMetadata() =>
-        mediaSession?.SetNowPlaying(MediaTitle, string.Empty, string.Empty);
-
-    private void PushSystemMediaState() => mediaSession?.SetPlaybackState(IsPlaying);
-
-    private void PushSystemMediaProgress() => mediaSession?.SetPlaybackProgress(
-        TimeSpan.FromSeconds(Math.Max(0, PositionSeconds - SeekMinimumSeconds)),
-        TimeSpan.FromSeconds(Math.Max(0, SeekMaximumSeconds - SeekMinimumSeconds)));
-
-    partial void OnMediaTitleChanged(string value) => PushSystemMediaMetadata();
+    partial void OnMediaTitleChanged(string value) => systemMedia.PushMetadata();
 
     partial void OnIsPlayingChanged(bool value)
     {
-        PushSystemMediaState();
+        systemMedia.PushState();
         setKeepScreenOn(value);
         OfferPictureInPicture();
     }
 
-    /// <summary>
-    /// Lets a host that shrinks the app follow the user out of it while the video runs, so leaving
-    /// keeps the picture instead of putting it away. Only while this page is the one on screen,
-    /// which is what holding the OS transport controls amounts to: a page left on the back stack
-    /// would otherwise offer a picture the app is no longer showing.
-    /// </summary>
-    private void OfferPictureInPicture() =>
-        PlatformServices.PictureInPicture?.Offer(
-            IsPlaying && !disposed && mediaSession is not null
-                ? new PictureInPictureRequest(this, PictureAspectRatio)
-                : null);
+    partial void OnPositionSecondsChanged(double value) => systemMedia.PushProgress();
 
-    partial void OnPositionSecondsChanged(double value) => PushSystemMediaProgress();
+    partial void OnDurationSecondsChanged(double value) => systemMedia.PushProgress();
 
-    partial void OnDurationSecondsChanged(double value) => PushSystemMediaProgress();
-
-    partial void OnSelectedVideoTranscodeChanged(VideoSettingsOption value) => MarkTranscodePending();
-
-    partial void OnSelectedAudioTranscodeChanged(VideoSettingsOption value) => MarkTranscodePending();
-
-    partial void OnTranscodeVideoBitrateChanged(decimal value) => MarkTranscodePending();
-
-    partial void OnTranscodeVideoHeightChanged(decimal? value) => MarkTranscodePending();
-
-    partial void OnTranscodeAudioBitrateChanged(decimal value) => MarkTranscodePending();
-
-    partial void OnHasPendingTranscodeChangesChanged(bool value) => ApplyTranscodeCommand.NotifyCanExecuteChanged();
-
-    /// <remarks>
-    /// Each keystroke in a bitrate box raises a change, so the terms are held until asked for rather
-    /// than reopening the stream on every digit.
-    /// </remarks>
-    private void MarkTranscodePending()
+    /// <summary>Keeps the terms applied in the menu with the video, then asks the server on them.</summary>
+    private void OnTranscodeOverrideApplied(RemoteTranscodeOverride next)
     {
-        if (isTranscodeLoaded)
+        if (persistPlaybackState && currentVideo is { } video)
         {
-            HasPendingTranscodeChanges = true;
-        }
-    }
-
-    private void ApplyTranscodeOverride()
-    {
-        if (!isTranscodeLoaded)
-        {
-            return;
+            var media = new MediaReference(currentSourceId, video.Path);
+            var state = playbackStates.Get(media) ?? new VideoPlaybackState();
+            state.TranscodeOverride = next.IsEmpty ? null : next;
+            playbackStates.Save(media, state);
         }
 
-        HasPendingTranscodeChanges = false;
-        var next = new RemoteTranscodeOverride(
-            TranscodeChoice(SelectedVideoTranscode),
-            TranscodeChoice(SelectedAudioTranscode),
-            (long)Math.Max(0, TranscodeVideoBitrate * 1_000_000),
-            (long)Math.Max(0, TranscodeAudioBitrate * 1_000),
-            (int)Math.Clamp(TranscodeVideoHeight ?? 0, 0, 8192));
-        if (next != transcodeOverride)
-        {
-            transcodeOverride = next;
-            if (persistPlaybackState && currentVideo is { } video)
-            {
-                var media = new MediaReference(currentSourceId, video.Path);
-                var state = playbackStates.Get(media) ?? new VideoPlaybackState();
-                state.TranscodeOverride = next.IsEmpty ? null : next;
-                playbackStates.Save(media, state);
-            }
-
-            OnTranscodeChanged(this, EventArgs.Empty);
-        }
-    }
-
-    private void ResetTranscodeMenu(VideoPlaybackState? saved = null)
-    {
-        transcodeOverride = saved?.TranscodeOverride ?? RemoteTranscodeOverride.None;
-        isTranscodeLoaded = false;
-        SelectedVideoTranscode = FindTranscodeOption(VideoTranscodeOptions, transcodeOverride.Video);
-        SelectedAudioTranscode = FindTranscodeOption(AudioTranscodeOptions, transcodeOverride.Audio);
-        TranscodeVideoBitrate = transcodeOverride.VideoBitrate / 1_000_000m;
-        TranscodeVideoHeight = transcodeOverride.VideoHeight > 0 ? transcodeOverride.VideoHeight : null;
-        TranscodeAudioBitrate = transcodeOverride.AudioBitrate / 1_000m;
-        HasPendingTranscodeChanges = false;
-        isTranscodeLoaded = true;
+        OnTranscodeChanged(this, EventArgs.Empty);
     }
 
     /// <remarks>
@@ -2040,7 +999,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     /// </remarks>
     private void OnTranscodeChanged(object? sender, EventArgs e)
     {
-        if (IsTranscodeOffered)
+        if (Transcode.IsTranscodeOffered)
         {
             _ = RestartStreamAsync();
         }
@@ -2083,7 +1042,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             await mediaResolver.ResolvePlatformAsync(media).ConfigureAwait(true);
             await Player
                 .OpenAsync(MediaSourceProviders.CreateDecodeSession(playerOptions, media, mediaResolver, video.MediaKind, video.DiscTitle,
-                    new RemoteTranscodeIntent(settingsStore.RemoteTranscodeSettings, transcodeOverride)))
+                    new RemoteTranscodeIntent(settingsStore.RemoteTranscodeSettings, Transcode.TranscodeOverride)))
                 .ConfigureAwait(true);
         }
         catch (Exception exception)
@@ -2100,7 +1059,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             return;
         }
 
-        await AttachSidecarsAsync(video).ConfigureAwait(true);
+        await externalTracks.AttachSidecarsAsync(video).ConfigureAwait(true);
         DurationSeconds = Player.Duration.TotalSeconds;
         Player.Volume = (float)Volume;
         Player.Speed = Speed;
@@ -2109,8 +1068,9 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         var saved = persistPlaybackState
             ? playbackStates.Get(new MediaReference(currentSourceId, video.Path))
             : null;
-        subtitleSourceKinds.Clear();
-        await RestoreSubtitlesAsync(video, saved).ConfigureAwait(true);
+        externalTracks.ClearSubtitleSourceKinds();
+        await externalTracks.RestoreSubtitlesAsync(new MediaReference(currentSourceId, video.Path), saved)
+            .ConfigureAwait(true);
         if (disposed || !ReferenceEquals(currentVideo, video))
         {
             return;
@@ -2128,25 +1088,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         {
             Player.Play();
         }
-    }
-
-    private static bool? TranscodeChoice(VideoSettingsOption? option) => option?.Value switch
-    {
-        TranscodeOn => true,
-        TranscodeOff => false,
-        _ => null,
-    };
-
-    private static VideoSettingsOption FindTranscodeOption(IReadOnlyList<VideoSettingsOption> options, bool? choice)
-    {
-        string value = choice switch
-        {
-            true => TranscodeOn,
-            false => TranscodeOff,
-            _ => string.Empty,
-        };
-
-        return options.First(option => string.Equals(option.Value, value, StringComparison.Ordinal));
     }
 
     public void Dispose()
@@ -2176,8 +1117,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         setKeepScreenOn(false);
         playbackController.PropertyChanged -= OnPlaybackControllerPropertyChanged;
         settingsStore.RemoteTranscodeSettingsChanged -= OnTranscodeChanged;
-        if (shaderPackages is not null)
-            shaderPackages.Changed -= OnShaderPackagesChanged;
+        ShaderPackages.Dispose();
         Player.StateChanged -= OnStateChanged;
         Player.StallChanged -= OnStallChanged;
         Player.ErrorOccurred -= OnErrorOccurred;
@@ -2189,6 +1129,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         Player.SubtitleTracksChanged -= OnSubtitleTracksChanged;
         Player.SubtitleTrackChanged -= OnSubtitleTrackChanged;
         Player.ChaptersChanged -= OnChaptersChanged;
+        Player.VolumeChanged -= OnPlayerVolumeChanged;
         Player.Dispose();
     }
 
@@ -2208,9 +1149,27 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         }
     }
 
+    private void OnPlayerVolumeChanged(object? sender, float level) => Post(() =>
+    {
+        // A volume set outside the application (e.g. the system mixer) counts as one set here.
+        adoptingPlayerVolume = true;
+        try
+        {
+            Volume = level;
+        }
+        finally
+        {
+            adoptingPlayerVolume = false;
+        }
+    });
+
     private void ApplyVolumeToPlayer()
     {
-        Player.Volume = (float)Volume;
+        if (!adoptingPlayerVolume)
+        {
+            Player.Volume = (float)Volume;
+        }
+
         OnPropertyChanged(nameof(Volume));
         OnPropertyChanged(nameof(IsMuted));
         OnPropertyChanged(nameof(VolumeIconKey));
@@ -2222,74 +1181,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     partial void OnSelectedSpeedOptionChanged(SpeedOption? value) => Speed = value?.Value ?? 1.0;
 
-    partial void OnSelectedVideoQualityOptionChanged(VideoQualityOption? value)
-    {
-        if (isVideoRenditionLoaded && value is not null)
-            SelectVideoRendition(value.Renditions, SelectedCameraAngleOption?.Name);
-    }
-
-    partial void OnSelectedCameraAngleOptionChanged(VideoAngleOption? value)
-    {
-        if (isVideoRenditionLoaded && value is not null)
-        {
-            VideoRendition? target = SelectedVideoQualityOption?.Renditions.FirstOrDefault(
-                rendition => string.Equals(rendition.Name, value.Name, StringComparison.Ordinal));
-            target ??= Player.VideoRenditions.FirstOrDefault(
-                rendition => string.Equals(rendition.Name, value.Name, StringComparison.Ordinal));
-            if (target is not null)
-                Player.SelectVideoRendition(target);
-        }
-    }
-
-    partial void OnIsFullScreenChanged(bool value)
-    {
-        setFullScreen(value);
-        UpdatePreferredOrientation();
-    }
-
-    partial void OnIsPictureInPictureChanged(bool value)
-    {
-        if (PlatformServices.PictureInPicture is not { IsAvailable: true } host)
-        {
-            return;
-        }
-
-        // A host that shrinks the app shows this very page as the picture, so everything drawn over
-        // it has to go; the picture comes back to a page with its controls where it left them.
-        if (host.Kind == PictureInPictureKind.HostManaged)
-        {
-            AreControlsVisible = !value;
-            if (value)
-            {
-                IsPlaylistOpen = false;
-                IsSubtitleBrowserOpen = false;
-                AreShortcutsVisible = false;
-            }
-        }
-
-        if (!value)
-        {
-            host.Exit();
-            return;
-        }
-
-        // Full screen and a detached picture are the same picture in two places; the page gives way.
-        if (host.Kind == PictureInPictureKind.DetachedView)
-        {
-            IsFullScreen = false;
-        }
-
-        host.Enter(new PictureInPictureRequest(this, PictureAspectRatio));
-    }
-
-    /// <summary>Reports the mode being left by the window itself rather than by the page.</summary>
-    private void OnPictureInPictureHostChanged(bool active) => IsPictureInPicture = active;
-
-    private void UpdatePictureAspectRatio() =>
-        PictureAspectRatio = Player.Info?.DefaultVideoStream is { Height: > 0 } video
-            ? video.DisplaySize.Width / video.DisplaySize.Height
-            : 0;
-
     // The corner card has no room for anything but the picture, and the panels would come back with
     // the full view still covering it.
     partial void OnIsMinimizedChanged(bool value)
@@ -2297,7 +1188,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         if (value)
         {
             IsPlaylistOpen = false;
-            IsSubtitleBrowserOpen = false;
+            SubtitleBrowser.IsSubtitleBrowserOpen = false;
             AreShortcutsVisible = false;
             IsFullScreen = false;
         }
@@ -2311,142 +1202,25 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     partial void OnIsAutoPlayNextEnabledChanged(bool value) => settingsStore.AutoPlayNextVideo = value;
 
-    partial void OnSubtitleFontSizeChanged(decimal value)
-    {
-        int size = SubtitleFontSizeSettings.Normalize((int)Math.Round(value));
-        if (size != value)
-        {
-            SubtitleFontSize = size;
-            return;
-        }
-
-        settingsStore.SubtitleFontSize = size;
-    }
-
-    partial void OnSelectedSubtitleFontOptionChanged(SubtitleFontOption? value)
-    {
-        // The picker clears its selection while its list is replaced.
-        if (value is null)
-            return;
-
-        PlainTextSubtitleFontFamily = value.Family;
-        settingsStore.SubtitleFontFamily = value.Family ?? string.Empty;
-    }
-
-    private async Task LoadSubtitleFontsAsync()
-    {
-        IReadOnlyList<string> families;
-        try
-        {
-            families = await Task.Run(AssSubtitleRenderer.GetAvailableFontFamilies);
-        }
-        catch (Exception exception)
-        {
-            AppLog.Warning("Video.Subtitles", "Could not list subtitle fonts.", exception);
-            return;
-        }
-
-        string? current = PlainTextSubtitleFontFamily;
-        var options = new List<SubtitleFontOption>(families.Count + 2) { new(null) };
-        // A saved family that is no longer installed stays selectable; the renderer falls back for it.
-        if (current is not null && !families.Contains(current, StringComparer.OrdinalIgnoreCase))
-            options.Add(new(current));
-        options.AddRange(families.Select(family => new SubtitleFontOption(family)));
-
-        SubtitleFontOptions = options;
-        SelectedSubtitleFontOption = options.First(option =>
-            string.Equals(option.Family, current, StringComparison.OrdinalIgnoreCase));
-    }
-
-    partial void OnSelectedShaderPackageChanged(VideoShaderPackageOption value)
-    {
-        if (!isShaderPackageLoaded)
-            return;
-
-        ShaderPackageOverride = value.Value;
-        SaveShaderPackagePreference();
-    }
-
-    partial void OnSelectedSubtitleOptionChanged(SubtitleOption? value)
-    {
-        if (!suppressTrackSync)
-        {
-            SelectedSubtitleTrack = value?.Track;
-        }
-    }
-
-    partial void OnSelectedSubtitleBrightnessOptionChanged(SubtitleBrightnessOption value) =>
-        SaveSubtitleBrightnessPreference();
-
-    partial void OnSelectedAudioTrackChanged(AudioTrack? value)
-    {
-        if (suppressTrackSync)
-        {
-            return;
-        }
-
-        if (value is not null)
-        {
-            Player.SelectAudioTrack(value);
-        }
-
-        SaveAudioTrackPreference();
-    }
-
-    partial void OnSelectedSubtitleTrackChanged(SubtitleTrack? value)
-    {
-        SyncSubtitleOption();
-
-        if (CanSetSubtitleFont && !subtitleFontsRequested)
-        {
-            subtitleFontsRequested = true;
-            _ = LoadSubtitleFontsAsync();
-        }
-
-        if (suppressTrackSync)
-        {
-            return;
-        }
-
-        Player.SelectSubtitleTrack(value);
-
-        if (!restoringTracks && value is not null)
-        {
-            preferredSubtitleName = value.DisplayName;
-        }
-
-        SaveSubtitleTrackPreference();
-    }
-
-    private void SyncSubtitleOption()
-    {
-        var wasSuppressed = suppressTrackSync;
-        suppressTrackSync = true;
-        try
-        {
-            SelectedSubtitleOption = SubtitleOptions
-                .FirstOrDefault(option => ReferenceEquals(option.Track, SelectedSubtitleTrack));
-        }
-        finally
-        {
-            suppressTrackSync = wasSuppressed;
-        }
-    }
-
-    partial void OnSelectedChapterChanged(MediaChapter? value)
-    {
-        if (!suppressTrackSync && value is not null)
-        {
-            Player.Seek(value.Start);
-        }
-    }
-
     private void Stop()
     {
         EndBrowserSession(BrowserSessionEndReason.Stopped);
         Player.Stop();
+        stoppedByUser = true;
         IsPlaying = false;
         PositionSeconds = 0;
+    }
+
+    /// <summary>Stopping closes the video, so playing a stopped library video opens it again from the start.</summary>
+    private void TogglePlayback()
+    {
+        if (stoppedByUser && Player.State == PlaybackState.Stopped && NavigationParameter is VideoPlaybackRequest request)
+        {
+            _ = OpenAsync(request.Video, request.Siblings, resume: false, persistPlaybackState);
+            return;
+        }
+
+        Player.TogglePause();
     }
 
     private void ToggleMute()
@@ -2483,29 +1257,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         Volume = 0d;
     }
 
-    private void CycleAudioTrack()
-    {
-        if (AudioTracks.Count < 2)
-        {
-            return;
-        }
-
-        var index = SelectedAudioTrack is { } current ? IndexOf(AudioTracks, current) : -1;
-        SelectedAudioTrack = AudioTracks[(index + 1) % AudioTracks.Count];
-    }
-
-    /// <remarks>The picker's first entry turns subtitles off, so cycling passes through that too.</remarks>
-    private void CycleSubtitleTrack()
-    {
-        if (SubtitleOptions.Count == 0)
-        {
-            return;
-        }
-
-        var index = SelectedSubtitleOption is { } current ? IndexOf(SubtitleOptions, current) : -1;
-        SelectedSubtitleOption = SubtitleOptions[(index + 1) % SubtitleOptions.Count];
-    }
-
     private static int IndexOf<T>(IReadOnlyList<T> items, T value)
     {
         for (var i = 0; i < items.Count; i++)
@@ -2517,120 +1268,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         }
 
         return -1;
-    }
-
-    private void StepChapter(int delta)
-    {
-        if (Chapters.Count == 0)
-        {
-            return;
-        }
-
-        var chapter = Player.CurrentChapter ?? SelectedChapter;
-        if (delta < 0 && chapter is not null && Player.Position - chapter.Start >= TimeSpan.FromSeconds(3))
-        {
-            Player.Seek(chapter.Start);
-            return;
-        }
-
-        var index = chapter?.Index ?? 0;
-        SelectedChapter = Chapters[Math.Clamp(index + delta, 0, Chapters.Count - 1)];
-    }
-
-    /// <summary>Turns subtitles off and back on without losing which track was showing.</summary>
-    private void ToggleSubtitles()
-    {
-        if (SelectedSubtitleTrack is not null)
-        {
-            hiddenSubtitleTrack = SelectedSubtitleTrack;
-            SelectedSubtitleTrack = null;
-            return;
-        }
-
-        SelectedSubtitleTrack = hiddenSubtitleTrack ?? SubtitleTracks.FirstOrDefault();
-    }
-
-    /// <summary>
-    /// Asks the platform to match the screen orientation to the picture: landscape for a wider
-    /// than tall video, portrait otherwise. Only while full screen, and released when leaving it.
-    /// </summary>
-    private void UpdatePreferredOrientation()
-    {
-        if (!IsFullScreen || Player.Info?.DefaultVideoStream is not { } video || video.Height <= 0)
-        {
-            setPreferredOrientation(0);
-            return;
-        }
-
-        setPreferredOrientation(video.DisplaySize.Width / video.DisplaySize.Height);
-    }
-
-    private void RefreshTracks()
-    {
-        suppressTrackSync = true;
-        try
-        {
-            AudioTracks = Player.AudioTracks;
-            SubtitleTracks = Player.SubtitleTracks;
-            SubtitleOptions = [new SubtitleOption(null), .. Player.SubtitleTracks.Select(track => new SubtitleOption(track))];
-            Chapters = Player.Chapters;
-            SelectedAudioTrack = Player.ActiveAudioTrack;
-            SelectedSubtitleTrack = Player.ActiveSubtitleTrack;
-            SyncSubtitleOption();
-        }
-        finally
-        {
-            suppressTrackSync = false;
-        }
-
-        OnPropertyChanged(nameof(HasSubtitles));
-        OnPropertyChanged(nameof(HasChapters));
-        OnPropertyChanged(nameof(HasMultipleAudioTracks));
-        PreviousChapterCommand.NotifyCanExecuteChanged();
-        NextChapterCommand.NotifyCanExecuteChanged();
-        CycleAudioTrackCommand.NotifyCanExecuteChanged();
-        CycleSubtitleTrackCommand.NotifyCanExecuteChanged();
-    }
-
-    private void RefreshVideoRenditions()
-    {
-        VideoRendition? active = Player.ActiveVideoRendition;
-        var qualities = Player.VideoRenditions
-            .GroupBy(rendition => (rendition.Width, rendition.Height, rendition.Bandwidth))
-            .Select(group => new VideoQualityOption(group.ToList()))
-            .OrderByDescending(option => option.Renditions[0].Height)
-            .ThenByDescending(option => option.Renditions[0].Bandwidth)
-            .ToList();
-        var angles = Player.VideoRenditions
-            .Where(rendition => !string.IsNullOrWhiteSpace(rendition.Name))
-            .Select(rendition => rendition.Name)
-            .Distinct(StringComparer.Ordinal)
-            .Select(name => new VideoAngleOption(name))
-            .ToList();
-
-        isVideoRenditionLoaded = false;
-        VideoQualityOptions = qualities;
-        CameraAngleOptions = angles;
-        SelectedVideoQualityOption = active is null
-            ? qualities.FirstOrDefault()
-            : qualities.FirstOrDefault(option =>
-                option.Renditions.Any(rendition => rendition.StreamIndex == active.StreamIndex));
-        SelectedCameraAngleOption = active is null || string.IsNullOrWhiteSpace(active.Name)
-            ? angles.FirstOrDefault()
-            : angles.FirstOrDefault(option => string.Equals(option.Name, active.Name, StringComparison.Ordinal));
-        isVideoRenditionLoaded = true;
-    }
-
-    private void SelectVideoRendition(IReadOnlyList<VideoRendition> candidates, string? angleName)
-    {
-        VideoRendition? target = !string.IsNullOrWhiteSpace(angleName)
-            ? candidates.FirstOrDefault(rendition =>
-                string.Equals(rendition.Name, angleName, StringComparison.Ordinal))
-            : null;
-        target ??= candidates.FirstOrDefault(rendition => rendition.IsDefault);
-        target ??= candidates.FirstOrDefault();
-        if (target is not null)
-            Player.SelectVideoRendition(target);
     }
 
     private void OnStateChanged(object? sender, PlaybackState state) => Post(() =>
@@ -2688,112 +1325,6 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         PlayNextInList();
     });
 
-    private void OnAudioTracksChanged(object? sender, EventArgs e) => Post(RefreshTracks);
-
-    private void OnAudioTrackChanged(object? sender, AudioTrack? track) => Post(() =>
-    {
-        suppressTrackSync = true;
-        try
-        {
-            SelectedAudioTrack = Player.ActiveAudioTrack;
-        }
-        finally
-        {
-            suppressTrackSync = false;
-        }
-    });
-
-    private void OnVideoRenditionsChanged(object? sender, EventArgs e) => Post(RefreshVideoRenditions);
-
-    private void OnVideoRenditionChanged(object? sender, VideoRendition? rendition) => Post(() =>
-    {
-        RefreshVideoRenditions();
-        UpdatePictureAspectRatio();
-        UpdatePreferredOrientation();
-        OfferPictureInPicture();
-    });
-
-    private void OnStreamingTimelineChanged(object? sender, EventArgs e) => Post(() =>
-    {
-        if (currentStreamProvider is { } provider)
-            ApplyStreamingTimeline(provider.Timeline);
-    });
-
-    private void OnStreamingLoadStageChanged(object? sender, EventArgs e)
-    {
-        if (sender is not IStreamingMediaSourceProvider provider)
-            return;
-
-        Post(() =>
-        {
-            if (IsStreamLoading && ReferenceEquals(provider, currentStreamProvider))
-                UpdateStreamingLoadStage(provider.LoadStage);
-        });
-    }
-
-    private void UpdateStreamingLoadStage(StreamingLoadStage stage) => StreamLoadingText = stage switch
-    {
-        StreamingLoadStage.Connecting => Strings.Resources.VideoPlayer_StreamConnecting,
-        StreamingLoadStage.LoadingManifest => Strings.Resources.VideoPlayer_StreamLoadingManifest,
-        StreamingLoadStage.ReadingStreamInformation => Strings.Resources.VideoPlayer_StreamReadingInformation,
-        _ => Strings.Resources.Common_Loading,
-    };
-
-    private void ApplyStreamingTimeline(StreamingTimeline timeline)
-    {
-        if (!timeline.IsLive)
-        {
-            ResetStreamingTimeline();
-            return;
-        }
-
-        IsLiveStream = true;
-        LiveWindowStartSeconds = timeline.StartSeconds;
-        LiveWindowEndSeconds = timeline.EndSeconds;
-        LiveTargetDurationSeconds = timeline.TargetDurationSeconds;
-        CanSeekBackWithinLiveWindow = timeline.CanSeekBack;
-        OnPropertyChanged(nameof(CanSeek));
-        PushSystemMediaProgress();
-    }
-
-    private void ResetStreamingTimeline()
-    {
-        IsLiveStream = false;
-        LiveWindowStartSeconds = 0;
-        LiveWindowEndSeconds = 0;
-        LiveTargetDurationSeconds = 0;
-        CanSeekBackWithinLiveWindow = false;
-    }
-
-    private void DetachStreamProvider()
-    {
-        if (currentStreamProvider is { } provider)
-        {
-            provider.TimelineChanged -= OnStreamingTimelineChanged;
-            provider.LoadStageChanged -= OnStreamingLoadStageChanged;
-        }
-        currentStreamProvider = null;
-        IsStreamLoading = false;
-        StreamLoadingText = string.Empty;
-    }
-
-    private void OnSubtitleTracksChanged(object? sender, EventArgs e) => Post(RefreshTracks);
-
-    private void OnSubtitleTrackChanged(object? sender, SubtitleTrack? track) => Post(() =>
-    {
-        suppressTrackSync = true;
-        try
-        {
-            SelectedSubtitleTrack = Player.ActiveSubtitleTrack;
-        }
-        finally
-        {
-            suppressTrackSync = false;
-        }
-    });
-
-    private void OnChaptersChanged(object? sender, EventArgs e) => Post(RefreshTracks);
-
     private void PlayNextInList()
     {
         IsPlaying = false;
@@ -2830,7 +1361,14 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         }
     }
 
-    private static void Post(Action action) => Avalonia.Threading.Dispatcher.UIThread.Post(action);
+    // Player events queued before Dispose land afterwards and must not act on a closed page.
+    private void Post(Action action) => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+    {
+        if (!disposed)
+        {
+            action();
+        }
+    });
 
     private static string Format(TimeSpan value) => value.TotalHours >= 1
         ? value.ToString(@"h\:mm\:ss")

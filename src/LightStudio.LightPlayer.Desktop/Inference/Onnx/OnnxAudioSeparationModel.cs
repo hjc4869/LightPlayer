@@ -157,7 +157,7 @@ internal sealed class OnnxAudioSeparationModel : IMdxSeparationModel
         using var options = createOptions(deviceId);
         options.AddFreeDimensionOverrideByName("batch_size", 1);
         options.AddFreeDimensionOverrideByName("batch", 1);
-        return new InferenceSession(File.ReadAllBytes(Path), options);
+        return new InferenceSession(Path, options);
     }
 
     public void Dispose()

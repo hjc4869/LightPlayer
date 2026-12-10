@@ -29,6 +29,8 @@ internal sealed class SubtitleFontCache : IDisposable
     /// <summary>Quantized sizes are this many steps per factor of e apart.</summary>
     private const double SizeStepsPerE = 256;
 
+    private const int MaxSizedFonts = 256;
+
     private readonly SKFontManager manager = SKFontManager.Default;
     private readonly Dictionary<FontRequest, SubtitleFont?> byRequest = [];
     private readonly Dictionary<FontRequest, FallbackChain> chains = [];
@@ -96,6 +98,21 @@ internal sealed class SubtitleFontCache : IDisposable
 
         sizedFonts[key] = created;
         return created;
+    }
+
+    /// <summary>Whether enough sized fonts have built up that the unused ones should go.</summary>
+    public bool HasExcessSizedFonts => sizedFonts.Count > MaxSizedFonts;
+
+    /// <summary>Disposes every sized font outside <paramref name="inUse"/>.</summary>
+    public void RemoveSizedFontsExcept(HashSet<SKFont> inUse)
+    {
+        foreach ((SizedFontKey key, SKFont font) in sizedFonts)
+        {
+            if (inUse.Contains(font))
+                continue;
+            font.Dispose();
+            sizedFonts.Remove(key);
+        }
     }
 
     private static float Quantize(float value)
@@ -238,7 +255,7 @@ internal sealed class SubtitleFontCache : IDisposable
         if (byTypeface.TryGetValue(key, out SubtitleFont? cached))
             return cached;
 
-        SubtitleFont? font = SubtitleFont.TryCreate(typeface, italicRequested);
+        SubtitleFont? font = SubtitleFont.TryCreate(typeface, italicRequested, byTypeface.Values);
         byTypeface[key] = font;
         return font;
     }

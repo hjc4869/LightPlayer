@@ -116,6 +116,30 @@
     "optionsPortInvalid": {
         "message": "Gib einen Port zwischen 1 und 65535 ein."
     },
+    "optionsReadySitesHeader": {
+        "message": "Ohne Neuladen wechseln"
+    },
+    "optionsReadySitesHint": {
+        "message": "Auf diesen Websites wechselt ein Video, das nur die Seite selbst abspielen kann, ohne Neuladen der Seite zu Light Media Center und zurück. Dafür bleiben die Medien, die die Seite geladen hat, im Speicher. Änderungen gelten für Seiten, die danach geladen werden."
+    },
+    "optionsReadySitesLabel": {
+        "message": "Website hinzufügen"
+    },
+    "optionsReadySitesAdd": {
+        "message": "Hinzufügen"
+    },
+    "optionsReadySitesRemove": {
+        "message": "Entfernen"
+    },
+    "optionsReadySitesInvalid": {
+        "message": "Gib einen Websitenamen ein, z. B. example.com."
+    },
+    "optionsReadySitesEmpty": {
+        "message": "Keine Websites eingetragen."
+    },
+    "optionsReadySitesReset": {
+        "message": "Standard wiederherstellen"
+    },
     "optionsSiteAccessHeader": {
         "message": "Zugriff auf Websites"
     },

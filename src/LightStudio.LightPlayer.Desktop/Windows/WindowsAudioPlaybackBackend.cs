@@ -39,6 +39,16 @@ internal sealed class WindowsAudioSettings :
 {
     internal const string ExclusiveOptionKey = "exclusive";
 
+    // Settings show device names and the engine format; other properties, such as volume, change often.
+    private static readonly PropertyKey[] DisplayedProperties =
+    [
+        PropertyKeys.PKEY_Device_FriendlyName,
+        PropertyKeys.PKEY_Device_DeviceDesc,
+        PropertyKeys.PKEY_DeviceInterface_FriendlyName,
+        PropertyKeys.PKEY_AudioEngine_DeviceFormat,
+        PropertyKeys.PKEY_AudioEngine_OEMFormat,
+    ];
+
     private readonly object gate = new();
     private readonly MMDeviceEnumerator notificationEnumerator = new();
     private readonly MMDeviceNotificationClient notificationClient;
@@ -235,8 +245,17 @@ internal sealed class WindowsAudioSettings :
         }
     }
 
-    private void OnPropertyValueChanged(object? sender, DevicePropertyChangedEventArgs e) =>
-        RaiseChanged(configurationChanged: false, devicesChanged: true);
+    private void OnPropertyValueChanged(object? sender, DevicePropertyChangedEventArgs e)
+    {
+        foreach (var key in DisplayedProperties)
+        {
+            if (key.formatId == e.PropertyKey.formatId && key.propertyId == e.PropertyKey.propertyId)
+            {
+                RaiseChanged(configurationChanged: false, devicesChanged: true);
+                return;
+            }
+        }
+    }
 
     public void Dispose()
     {

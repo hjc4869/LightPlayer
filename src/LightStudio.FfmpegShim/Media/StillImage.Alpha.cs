@@ -18,7 +18,7 @@ public static unsafe partial class StillImage
     private static bool IsAssociatedTiff(Stream stream)
     {
         byte[] metadata = ExifBlock.Read(stream, out bool standalone);
-        return standalone && ExifOrientation.TryReadShort(metadata, 0x0152, out int value) && value == 1;
+        return standalone && ExifOrientation.TryReadShort(metadata, 0x0152, out int value, stream) && value == 1;
     }
 
     private static void UnpremultiplyPhoto(VideoFrame frame)

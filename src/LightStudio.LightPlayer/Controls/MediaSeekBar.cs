@@ -72,6 +72,8 @@ public sealed class MediaSeekBar : Control
 
     private bool isDragging;
     private double displayPosition;
+    private IPointer? dragPointer;
+    private readonly List<(double Start, double End)> segments = [];
 
     static MediaSeekBar() =>
         AffectsRender<MediaSeekBar>(
@@ -211,6 +213,13 @@ public sealed class MediaSeekBar : Control
     {
         base.OnPointerPressed(e);
 
+        // A second pointer leaves the scrub to the one that started it.
+        if (IsDragging)
+        {
+            e.Handled = true;
+            return;
+        }
+
         var point = e.GetCurrentPoint(this);
         if (Range <= 0 || (point.Pointer.Type == PointerType.Mouse && !point.Properties.IsLeftButtonPressed))
         {
@@ -218,6 +227,7 @@ public sealed class MediaSeekBar : Control
         }
 
         e.Pointer.Capture(this);
+        dragPointer = e.Pointer;
         IsDragging = true;
         DisplayPosition = PositionAt(point.Position.X);
         e.Handled = true;
@@ -227,7 +237,7 @@ public sealed class MediaSeekBar : Control
     {
         base.OnPointerMoved(e);
 
-        if (IsDragging)
+        if (IsDragging && e.Pointer == dragPointer)
         {
             DisplayPosition = PositionAt(e.GetPosition(this).X);
         }
@@ -237,7 +247,7 @@ public sealed class MediaSeekBar : Control
     {
         base.OnPointerReleased(e);
 
-        if (!IsDragging)
+        if (!IsDragging || e.Pointer != dragPointer)
         {
             return;
         }
@@ -251,7 +261,10 @@ public sealed class MediaSeekBar : Control
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
         base.OnPointerCaptureLost(e);
-        EndDrag(restorePosition: true);
+        if (e.Pointer == dragPointer)
+        {
+            EndDrag(restorePosition: true);
+        }
     }
 
     public override void Render(DrawingContext context)
@@ -272,7 +285,7 @@ public sealed class MediaSeekBar : Control
         var progressX = left + (Ratio(DisplayPosition) * width);
         var bufferedX = left + (Ratio(Buffered) * width);
 
-        var segments = BuildSegments(left, width);
+        BuildSegments(left, width);
         var radius = segments.Count == 1 ? thickness / 2 : 0;
         foreach (var (start, end) in segments)
         {
@@ -311,21 +324,21 @@ public sealed class MediaSeekBar : Control
     private double Ratio(double seconds) =>
         Range <= 0 ? 0 : Math.Clamp((seconds - Minimum) / Range, 0, 1);
 
-    /// <summary>The rail split at every chapter boundary, so the breaks are gaps rather than ticks.</summary>
-    private List<(double Start, double End)> BuildSegments(double left, double width)
+    /// <summary>Fills the rail split at every chapter boundary, so the breaks are gaps rather than ticks.</summary>
+    private void BuildSegments(double left, double width)
     {
         var right = left + width;
-        var segments = new List<(double, double)>();
+        segments.Clear();
         if (Chapters is not { Count: > 1 } chapters || Range <= 0)
         {
             segments.Add((left, right));
-            return segments;
+            return;
         }
 
         var cursor = left;
-        foreach (var chapter in chapters)
+        for (var index = 0; index < chapters.Count; index++)
         {
-            var start = chapter.Start.TotalSeconds;
+            var start = chapters[index].Start.TotalSeconds;
 
             // The opening chapter starts at the left edge, where a gap would only shorten the rail.
             if (start <= Minimum || start >= Duration)
@@ -352,8 +365,6 @@ public sealed class MediaSeekBar : Control
         {
             segments.Add((left, right));
         }
-
-        return segments;
     }
 
     private void EndDrag(bool restorePosition)
@@ -363,6 +374,7 @@ public sealed class MediaSeekBar : Control
             return;
         }
 
+        dragPointer = null;
         IsDragging = false;
         if (restorePosition)
         {

@@ -82,12 +82,14 @@ async function createDevice(context, channelCount) {
         bufferedFrames: 0,
         playedFrames: 0,
         consumedUntilTime: 0,
+        continuing: false,
         underruns: 0,
         generation: 0,
         paused: false,
         commands: new Map(),
         nextCommand: 0,
         frozenFrames: null,
+        pcmScratch: new Uint8Array(0),
     };
     node.port.onmessage = event => {
         const message = event.data;
@@ -109,6 +111,7 @@ async function createDevice(context, channelCount) {
             device.bufferedFrames = Math.max(0, device.bufferedFrames - message.frames);
             device.playedFrames += message.frames;
             device.consumedUntilTime = message.until;
+            device.continuing = message.continuing;
         } else if (message.type === "underrun") {
             device.underruns += 1;
         }
@@ -153,6 +156,7 @@ export async function reset(deviceId) {
     device.bufferedFrames = 0;
     device.playedFrames = 0;
     device.consumedUntilTime = 0;
+    device.continuing = false;
     device.frozenFrames = 0;
 }
 
@@ -185,11 +189,19 @@ export async function setVolume(deviceId, volume) {
     device.gain.gain.value = Math.max(0, Math.min(1, volume));
 }
 
-// pcm is a view of managed memory that is only valid during the call, so the samples are converted at once.
+// pcm is a view of managed memory that is only valid during the call, so its bytes are copied into a scratch
+// buffer the device reuses and converted at once.
+function pcmBytes(device, pcm) {
+    if (pcm instanceof Uint8Array) return pcm;
+    if (device.pcmScratch.length < pcm.byteLength) device.pcmScratch = new Uint8Array(pcm.byteLength);
+    pcm.copyTo(device.pcmScratch);
+    return device.pcmScratch.subarray(0, pcm.byteLength);
+}
+
 export function queuePcm16(deviceId, pcm) {
     const device = getDevice(deviceId);
     if (device.failure) throw device.failure;
-    const bytes = pcm instanceof Uint8Array ? pcm : pcm.slice();
+    const bytes = pcmBytes(device, pcm);
     const sampleCount = Math.floor(bytes.byteLength / 2);
     const samples = new Float32Array(sampleCount);
     const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
@@ -216,7 +228,7 @@ export function queuePcm16(deviceId, pcm) {
 export function queuePcm24(deviceId, pcm) {
     const device = getDevice(deviceId);
     if (device.failure) throw device.failure;
-    const bytes = pcm instanceof Uint8Array ? pcm : pcm.slice();
+    const bytes = pcmBytes(device, pcm);
     const sampleCount = Math.floor(bytes.byteLength / 3);
     const samples = new Float32Array(sampleCount);
     for (let index = 0; index < sampleCount; index++) {
@@ -255,22 +267,22 @@ export async function getSampleRate(deviceId) {
     return getDevice(deviceId).context.sampleRate;
 }
 
-export async function getBufferedFrameCount(deviceId) {
-    return getDevice(deviceId).bufferedFrames;
-}
-
-export async function getPlayedFrameCount(deviceId) {
-    const device = getDevice(deviceId);
-    return device.frozenFrames ?? playedFrames(device);
-}
-
 function playedFrames(device) {
     const context = device.context;
     // The worklet reports frames as it hands them to the graph, one outputLatency before they reach
     // the speaker; on a Bluetooth headset that is most of the audio/video offset. Discounting the
     // audio still in flight also drains it in real time once the source stops feeding the worklet.
-    const inFlight = Math.max(0, device.consumedUntilTime + getOutputLatency(context) - context.currentTime);
-    return Math.max(0, device.playedFrames - Math.round(inFlight * context.sampleRate));
+    const latency = getOutputLatency(context);
+    const inFlight = Math.max(0, device.consumedUntilTime + latency - context.currentTime);
+    return Math.max(0, device.playedFrames - Math.round(inFlight * context.sampleRate)
+        + unreportedFrames(device, context.currentTime - latency));
+}
+
+// Frames the worklet has handed to the graph by graph time `time` since its last report. It reports a run of
+// fully played quanta only every few quanta, and at once when the run ends; it cannot play what was not queued.
+function unreportedFrames(device, time) {
+    if (!device.continuing || time <= device.consumedUntilTime) return 0;
+    return Math.min(device.bufferedFrames, Math.round((time - device.consumedUntilTime) * device.context.sampleRate));
 }
 
 // baseLatency only covers the graph itself, so it is a last resort for browsers without the
@@ -283,15 +295,17 @@ function getOutputLatency(context) {
     return Number.isFinite(context.baseLatency) ? context.baseLatency : 0;
 }
 
-export async function getUnderrunCount(deviceId) {
-    return getDevice(deviceId).underruns;
-}
-
 export function now() { return performance.now() / 1000; }
+
+const snapshot = new Float64Array(4);
 
 /** Writes buffered frames, played frames, underruns and the observation time into a four-element view. */
 export function readSnapshot(deviceId, destination) {
     const device = getDevice(deviceId);
     if (device.failure) throw device.failure;
-    destination.set(new Float64Array([device.bufferedFrames, device.frozenFrames ?? playedFrames(device), device.underruns, now()]));
+    snapshot[0] = device.bufferedFrames - unreportedFrames(device, device.context.currentTime);
+    snapshot[1] = device.frozenFrames ?? playedFrames(device);
+    snapshot[2] = device.underruns;
+    snapshot[3] = now();
+    destination.set(snapshot);
 }

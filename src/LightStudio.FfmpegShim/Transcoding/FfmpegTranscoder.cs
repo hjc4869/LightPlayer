@@ -116,12 +116,20 @@ public sealed unsafe partial class FfmpegTranscoder : IDisposable
         sourceHdrMasteringLuminance = source.HdrMasteringLuminance;
         OutputParameters = source;
 
-        sourceParameters = source.ToNative();
-        decoded = av_frame_alloc();
-        filtered = av_frame_alloc();
-        if (decoded == null || filtered == null)
+        try
         {
-            throw new FfmpegException("av_frame_alloc returned null", 0);
+            sourceParameters = source.ToNative();
+            decoded = av_frame_alloc();
+            filtered = av_frame_alloc();
+            if (decoded == null || filtered == null)
+            {
+                throw new FfmpegException("av_frame_alloc returned null", 0);
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 
@@ -633,18 +641,17 @@ public sealed unsafe partial class FfmpegTranscoder : IDisposable
             return false;
         }
 
-        AVCodec* candidate = software;
-        AVCodecHWConfig* config = FindHardwareConfig(candidate, deviceType);
-        if (config == null)
+        AVCodec* candidate = FfmpegHardwareDevices.FindDecoder(
+            sourceParameters->codec_id,
+            deviceType,
+            software,
+            out AVCodecHWConfig* config);
+        if (candidate == null)
         {
-            candidate = FindDecoderForDevice(deviceType, out config);
-            if (candidate == null)
-            {
-                AppLog.Warning(
-                    "FFmpeg.Transcode",
-                    $"#{id} no decoder for codec id {sourceParameters->codec_id} advertises {choice.DeviceType}.");
-                return false;
-            }
+            AppLog.Warning(
+                "FFmpeg.Transcode",
+                $"#{id} no decoder for codec id {sourceParameters->codec_id} advertises {choice.DeviceType}.");
+            return false;
         }
 
         AVCodecContext* context = CreateDecoderContext(candidate);
@@ -685,30 +692,6 @@ public sealed unsafe partial class FfmpegTranscoder : IDisposable
                 }
             }
         }
-    }
-
-    private AVCodec* FindDecoderForDevice(AVHWDeviceType deviceType, out AVCodecHWConfig* config)
-    {
-        void* iterator = null;
-        AVCodec* candidate;
-        while ((candidate = av_codec_iterate(&iterator)) != null)
-        {
-            if (candidate->id != sourceParameters->codec_id ||
-                candidate->type != AVMediaType.AVMEDIA_TYPE_VIDEO ||
-                av_codec_is_decoder(candidate) == 0)
-            {
-                continue;
-            }
-
-            config = FindHardwareConfig(candidate, deviceType);
-            if (config != null)
-            {
-                return candidate;
-            }
-        }
-
-        config = null;
-        return null;
     }
 
     private AVCodecContext* CreateDecoderContext(AVCodec* codec)
@@ -946,7 +929,7 @@ public sealed unsafe partial class FfmpegTranscoder : IDisposable
         AVPixelFormat softwareFormat = hardwareSoftwareFormat != AVPixelFormat.AV_PIX_FMT_NONE
             ? hardwareSoftwareFormat
             : decodedPixelFormat;
-        return choice.Supports10Bit && BitDepthOf(softwareFormat) == 10
+        return choice.Supports10Bit && BitDepthOf(softwareFormat) >= 10
             ? PixelFormatName(AVPixelFormat.AV_PIX_FMT_P010LE)
             : PixelFormatName(AVPixelFormat.AV_PIX_FMT_NV12);
     }
@@ -1627,32 +1610,22 @@ public sealed unsafe partial class FfmpegTranscoder : IDisposable
     private int ThreadCount() =>
         options.ThreadCount > 0 ? options.ThreadCount : Math.Min(Environment.ProcessorCount, 8);
 
-    private static AVCodecHWConfig* FindHardwareConfig(AVCodec* codec, AVHWDeviceType deviceType)
-    {
-        for (int index = 0; ; index++)
-        {
-            AVCodecHWConfig* config = avcodec_get_hw_config(codec, index);
-            if (config == null)
-            {
-                return null;
-            }
-
-            // AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX.
-            if (config->device_type == deviceType && ((int)config->methods & 1) != 0)
-            {
-                return config;
-            }
-        }
-    }
-
     [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvCdecl)])]
     private static AVPixelFormat SelectHardwareFormat(AVCodecContext* context, AVPixelFormat* formats)
     {
         AVPixelFormat wanted = AVPixelFormat.AV_PIX_FMT_NONE;
-        if (context != null && context->opaque != null &&
-            GCHandle.FromIntPtr((IntPtr)context->opaque).Target is FfmpegTranscoder transcoder)
+        try
         {
-            wanted = transcoder.hardwarePixelFormat;
+            if (context != null && context->opaque != null &&
+                GCHandle.FromIntPtr((IntPtr)context->opaque).Target is FfmpegTranscoder transcoder)
+            {
+                wanted = transcoder.hardwarePixelFormat;
+            }
+        }
+        catch (Exception exception)
+        {
+            // Nothing may unwind into libavcodec; its default also takes the device's format.
+            AppLog.Error("FFmpeg.Transcode", "Hardware pixel format selection failed; using FFmpeg's default.", exception);
         }
 
         for (AVPixelFormat* format = formats; format != null && *format != AVPixelFormat.AV_PIX_FMT_NONE; format++)
@@ -1663,7 +1636,7 @@ public sealed unsafe partial class FfmpegTranscoder : IDisposable
             }
         }
 
-        return formats != null ? *formats : AVPixelFormat.AV_PIX_FMT_NONE;
+        return formats != null ? avcodec_default_get_format(context, formats) : AVPixelFormat.AV_PIX_FMT_NONE;
     }
 
     public void Dispose()

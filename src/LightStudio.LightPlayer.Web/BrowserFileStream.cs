@@ -99,7 +99,12 @@ internal sealed class BrowserFileStream : Stream
         }
         else
         {
+#if MULTI_THREAD_APP
             gate.Wait();
+#else
+            // The single-threaded runtime has no other thread to wait for.
+            throw new InvalidOperationException("Browser files are read on the thread that owns the JavaScript bindings.");
+#endif
         }
         try
         {

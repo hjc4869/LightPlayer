@@ -182,10 +182,10 @@ internal sealed record CubicVideoScaler(VideoScalingQuality Quality, float B, fl
             return 0.0;
         }
 
-        float3 scaleScene(float2 coord) {
+        float4 scaleSceneRgba(float2 coord) {
             float2 base = floor(coord - 0.5) + 0.5;
             float2 offset = coord - base;
-            float3 total = float3(0.0);
+            float4 total = float4(0.0);
             float weight = 0.0;
 
             for (int row = -1; row <= 2; ++row) {
@@ -193,13 +193,17 @@ internal sealed record CubicVideoScaler(VideoScalingQuality Quality, float B, fl
                 for (int column = -1; column <= 2; ++column) {
                     float tapWeight = rowWeight * cubicKernel(float(column) - offset.x);
                     float2 tap = base + float2(float(column), float(row));
-                    total += tapWeight * float4(source.eval(tap)).rgb;
+                    total += tapWeight * float4(source.eval(tap));
                     weight += tapWeight;
                 }
             }
 
             // The kernel sums to one, so this only matters to a windowed filter reusing the shape.
             return total / max(weight, 1e-6);
+        }
+
+        float3 scaleScene(float2 coord) {
+            return scaleSceneRgba(coord).rgb;
         }
         """;
 
@@ -239,10 +243,10 @@ internal sealed record LanczosVideoScaler : IVideoScaler
             return 3.0 * sin(scaled) * sin(scaled / 3.0) / (scaled * scaled);
         }
 
-        float3 scaleScene(float2 coord) {
+        float4 scaleSceneRgba(float2 coord) {
             float2 base = floor(coord - 0.5) + 0.5;
             float2 offset = coord - base;
-            float3 total = float3(0.0);
+            float4 total = float4(0.0);
             float weight = 0.0;
 
             for (int row = -2; row <= 3; ++row) {
@@ -250,12 +254,16 @@ internal sealed record LanczosVideoScaler : IVideoScaler
                 for (int column = -2; column <= 3; ++column) {
                     float tapWeight = rowWeight * lanczosKernel(float(column) - offset.x);
                     float2 tap = base + float2(float(column), float(row));
-                    total += tapWeight * float4(source.eval(tap)).rgb;
+                    total += tapWeight * float4(source.eval(tap));
                     weight += tapWeight;
                 }
             }
 
             return total / max(weight, 1e-6);
+        }
+
+        float3 scaleScene(float2 coord) {
+            return scaleSceneRgba(coord).rgb;
         }
         """;
 }
@@ -313,10 +321,10 @@ internal sealed record JincVideoScaler : IVideoScaler
             return jinc(radius) * jinc(radius * (1.2196699 / 3.2383154));
         }
 
-        float3 scaleScene(float2 coord) {
+        float4 scaleSceneRgba(float2 coord) {
             float2 base = floor(coord - 0.5) + 0.5;
             float2 offset = coord - base;
-            float3 total = float3(0.0);
+            float4 total = float4(0.0);
             float weight = 0.0;
 
             for (int row = -3; row <= 4; ++row) {
@@ -328,13 +336,17 @@ internal sealed record JincVideoScaler : IVideoScaler
                         verticalDistance * verticalDistance));
                     if (tapWeight != 0.0) {
                         float2 tap = base + float2(float(column), float(row));
-                        total += tapWeight * float4(source.eval(tap)).rgb;
+                        total += tapWeight * float4(source.eval(tap));
                         weight += tapWeight;
                     }
                 }
             }
 
             return total / max(weight, 1e-6);
+        }
+
+        float3 scaleScene(float2 coord) {
+            return scaleSceneRgba(coord).rgb;
         }
         """;
 }

@@ -371,6 +371,10 @@ public sealed partial class MediaPageViewModel
                     HasLoadMoreError = true;
                     AppErrorReporter.Report(Strings.Resources.Shell_WarnLoadPage, exception);
                 }
+                else
+                {
+                    AppLog.Warning("Library.Query", "Could not load the media page.", exception);
+                }
                 ReplaceItems([]);
             }
         }
@@ -785,6 +789,7 @@ public sealed partial class MediaPageViewModel
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             // A folder that cannot be listed keeps its glyph and says nothing about its contents.
+            AppLog.Warning("Library.Query", $"Could not list the folder {folder.Path}.", exception);
             return;
         }
 
@@ -942,10 +947,26 @@ public sealed partial class MediaPageViewModel
         IReadOnlyList<string> paths,
         CancellationToken cancellationToken)
     {
-        var loaded = await Task.WhenAll(paths.Take(MaxCollageImages).Select(path =>
-            previews.GetPreviewAsync(new MediaReference(folder.SourceId, path), cancellationToken)))
-            .ConfigureAwait(false);
-        return loaded.OfType<IImage>().ToArray();
+        var loads = paths.Take(MaxCollageImages).Select(path =>
+            previews.GetPreviewAsync(new MediaReference(folder.SourceId, path), cancellationToken)).ToArray();
+        try
+        {
+            var loaded = await Task.WhenAll(loads).ConfigureAwait(false);
+            return loaded.OfType<IImage>().ToArray();
+        }
+        catch
+        {
+            // WhenAll waits for every load, so the previews that did arrive are released here.
+            foreach (var load in loads)
+            {
+                if (load.IsCompletedSuccessfully && await load.ConfigureAwait(false) is IDisposable image)
+                {
+                    image.Dispose();
+                }
+            }
+
+            throw;
+        }
     }
 
     private static async Task FlushCollageLoadsAsync(
@@ -1040,6 +1061,7 @@ public sealed partial class MediaPageViewModel
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
+            AppLog.Warning("Library.Query", $"Could not list the folder {folderPath}.", exception);
             return null;
         }
     }
@@ -1062,6 +1084,7 @@ public sealed partial class MediaPageViewModel
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             // Browsing does not depend on the index; without it the files simply carry no metadata.
+            AppLog.Warning("Library.Query", "Could not read indexed video metadata.", exception);
             return new Dictionary<string, DbVideoFile>(StringComparer.OrdinalIgnoreCase);
         }
     }
@@ -1300,9 +1323,10 @@ public sealed partial class MediaPageViewModel
 
             callbacks.OpenVideo(video, siblings, resume);
         }
-        catch
+        catch (Exception exception)
         {
             // Keep the current page and playback state when its folder can no longer be loaded.
+            AppLog.Warning("Library.Query", $"Could not open {video.Value.Path} with its folder.", exception);
         }
     }
 
@@ -1470,7 +1494,7 @@ public sealed partial class MediaPageViewModel
             }
             else if (entry.Kind == VideoHistoryEntryKind.Photo)
             {
-                if (photos.Describe(sourceId, entry.Path) is not { } photo)
+                if (await photos.DescribeAsync(sourceId, entry.Path, cancellationToken).ConfigureAwait(true) is not { } photo)
                 {
                     continue;
                 }

@@ -165,13 +165,6 @@ internal sealed class VideoPlaneSampler : IDisposable
         }
     }
 
-    public static VideoPlaneSampler? CreatePacked(SKImage image, SKSamplingOptions sampling) =>
-        CreatePacked(
-            image,
-            sampling,
-            VideoTextureRect.Whole,
-            VideoExternalTextureColorModel.Rgb);
-
     /// <summary>
     /// Wraps an already interleaved picture, reading it out of the part of <paramref name="image"/>
     /// that <paramref name="source"/> names.
@@ -440,10 +433,10 @@ internal sealed class VideoPlaneSampler : IDisposable
                 ? PlaneBounds(
                     visibleBounds ?? SKRectI.Create(frame.GetRowBytes(0) / layout.BytesPerSample,
                         frame.GetPlaneHeight(0)),
-                    1,
-                    1,
-                    0,
-                    0)
+                    layerScaleX,
+                    layerScaleY,
+                    layerX,
+                    layerY)
                 : null;
             float[]? chromaBounds = clampToVisible
                 ? PlaneBounds(
@@ -452,10 +445,10 @@ internal sealed class VideoPlaneSampler : IDisposable
                             layout.ChromaWidth(crop.Right), layout.ChromaHeight(crop.Bottom))
                         : SKRectI.Create(frame.GetRowBytes(1) /
                             (layout.BytesPerSample * (layout.InterleavedChroma ? 2 : 1)), frame.GetPlaneHeight(1)),
-                    chromaScaleX,
-                    chromaScaleY,
-                    chromaX,
-                    chromaY)
+                    combinedScaleX,
+                    combinedScaleY,
+                    chromaX + (layerX / chromaScaleX),
+                    chromaY + (layerY / chromaScaleY))
                 : null;
 
             return new VideoPlaneSampler(
@@ -496,8 +489,8 @@ internal sealed class VideoPlaneSampler : IDisposable
         .Replace("sampleChroma(", prefix + "SampleChroma(", StringComparison.Ordinal)
         .Replace("lumaTexel", prefix + "lumaTexel", StringComparison.Ordinal)
         .Replace("chromaTexel", prefix + "chromaTexel", StringComparison.Ordinal)
-        .Replace("lumaBounds", prefix + "LumaBounds", StringComparison.Ordinal)
-        .Replace("chromaBounds", prefix + "ChromaBounds", StringComparison.Ordinal)
+        .Replace("lumaBounds", prefix + "lumaBounds", StringComparison.Ordinal)
+        .Replace("chromaBounds", prefix + "chromaBounds", StringComparison.Ordinal)
         .Replace("luma.", prefix + "luma.", StringComparison.Ordinal)
         .Replace("chroma.", prefix + "chroma.", StringComparison.Ordinal)
         .Replace("cb.", prefix + "cb.", StringComparison.Ordinal)
@@ -522,8 +515,8 @@ internal sealed class VideoPlaneSampler : IDisposable
     /// </summary>
     private static float[] PlaneBounds(
         SKRectI bounds,
-        int scaleX,
-        int scaleY,
+        double scaleX,
+        double scaleY,
         double offsetX,
         double offsetY) =>
     [

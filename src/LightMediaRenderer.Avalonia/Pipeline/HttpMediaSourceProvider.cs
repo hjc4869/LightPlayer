@@ -152,9 +152,9 @@ public sealed class HttpMediaSourceProvider : IMediaSourceProvider, IStreamingMe
             return;
 
         disposed = true;
+        // Cancelled but not disposed: other threads may still cancel it or read its token.
         lifetime.Cancel();
         client.Dispose();
-        lifetime.Dispose();
     }
 
     private IPacketSource OpenSource(Uri source)

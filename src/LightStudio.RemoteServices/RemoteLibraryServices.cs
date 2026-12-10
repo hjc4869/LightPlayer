@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Remote;
 using LightStudio.LightPlayer.Services;
@@ -69,15 +71,6 @@ public sealed class RemoteMusicFolderBrowser(RemoteApiClient client) : IMusicFol
     public Task<MusicFolderListing> ListAsync(string? folderPath, CancellationToken cancellationToken = default) =>
         client.GetAsync<MusicFolderListing>("music/browse" +
             (folderPath is null ? string.Empty : $"?path={Uri.EscapeDataString(folderPath)}"), cancellationToken);
-}
-
-public sealed class RemoteLibraryLocationService(
-    IReadOnlyList<string> folders,
-    IReadOnlyList<string> videoFolders) : ILibraryLocationService
-{
-    public IReadOnlyList<string> GetLibraryFolderPaths() => folders;
-
-    public IReadOnlyList<string> GetVideoFolderPaths() => videoFolders;
 }
 
 /// <param name="imageCache">
@@ -248,8 +241,8 @@ public sealed class RemoteVideoLibraryQueryService(RemoteApiClient client, Remot
         var bytes = imageCache is null
             ? await client.GetBytesAsync(requestPath, cancellationToken).ConfigureAwait(false)
             : await imageCache
-                .GetVideoPreviewAsync(path, token => client.GetBytesAsync(requestPath, token))
-                .WaitAsync(cancellationToken).ConfigureAwait(false);
+                .GetVideoPreviewAsync(path, token => client.GetBytesAsync(requestPath, token), cancellationToken)
+                .ConfigureAwait(false);
         return bytes.Length == 0 ? null : bytes;
     }
 
@@ -454,6 +447,9 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
     private readonly RemoteApiClient client;
     private readonly CancellationTokenSource disposeCancellation = new();
     private readonly Task pollingTask;
+    private readonly List<ScanFollower> followers = [];
+
+    /// <summary>Guarded by <see cref="followers"/>.</summary>
     private long? eventCursor;
 
     public RemoteLibraryScanService(RemoteApiClient client)
@@ -468,18 +464,77 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
     public event EventHandler<LibraryScanCompletedEventArgs>? ScanCompleted;
 
     /// <summary>Starts a scan on the server and follows its events until it completes.</summary>
+    /// <remarks>
+    /// The events arrive through the long poll this service already holds. Until that poll has a
+    /// position to continue from, the scan polls on its own.
+    /// </remarks>
     public async Task<LibraryScanResult> ScanAsync()
     {
         var cancellationToken = disposeCancellation.Token;
+        ScanFollower? follower = null;
+        lock (followers)
+        {
+            if (eventCursor is not null)
+            {
+                follower = new ScanFollower();
+                followers.Add(follower);
+            }
+        }
+
+        try
+        {
+            return await FollowScanAsync(follower, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (follower is not null)
+            {
+                lock (followers)
+                {
+                    followers.Remove(follower);
+                }
+            }
+        }
+    }
+
+    private async Task<LibraryScanResult> FollowScanAsync(ScanFollower? follower, CancellationToken cancellationToken)
+    {
         var started = await client.PostAsync<RemoteScanStarted>("library/scan", cancellationToken).ConfigureAwait(false);
+        if (follower is not null)
+        {
+            lock (followers)
+            {
+                follower.Started = true;
+            }
+        }
+
         var warnings = new List<LibraryScanWarning>();
         var after = started.Cursor;
+        var caughtUp = false;
         while (true)
         {
-            var page = await client.GetAsync<RemoteScanEvents>(
-                $"library/scan/events?after={after}",
-                cancellationToken).ConfigureAwait(false);
-            foreach (var value in page.Events.OrderBy(value => value.Id))
+            var page = follower is null
+                ? await client.GetAsync<RemoteScanEvents>(
+                    $"library/scan/events?after={after}",
+                    cancellationToken).ConfigureAwait(false)
+                : await follower.ReadAsync(cancellationToken).ConfigureAwait(false);
+
+            // The poll may deliver a page it was sent before the scan began.
+            if (follower is not null && !caughtUp && page.Cursor < after)
+            {
+                continue;
+            }
+
+            caughtUp = true;
+            var events = page.Events.Where(value => value.Id > after).OrderBy(value => value.Id).ToArray();
+
+            // An empty page with a moved cursor means the server no longer has these events, as after a restart.
+            if (events.Length == 0 && page.Cursor != after)
+            {
+                throw new InvalidOperationException("The server no longer reports events for this library scan.");
+            }
+
+            foreach (var value in events)
             {
                 if (value is { Type: "warning", Warning: { } warning })
                 {
@@ -510,26 +565,55 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            RemoteScanEvents? page = null;
             try
             {
                 // The first request names no cursor, so it returns at once with the current position
                 // and only events from then on are published.
-                var page = await client.GetAsync<RemoteScanEvents>(
-                    eventCursor is { } after ? $"library/scan/events?after={after}" : "library/scan/events",
+                long? cursor;
+                lock (followers)
+                {
+                    cursor = eventCursor;
+                }
+
+                page = await client.GetAsync<RemoteScanEvents>(
+                    cursor is { } after ? $"library/scan/events?after={after}" : "library/scan/events",
                     cancellationToken).ConfigureAwait(false);
+                lock (followers)
+                {
+                    foreach (var follower in followers)
+                    {
+                        follower.Deliver(page);
+                    }
+                }
+
                 foreach (var value in page.Events.OrderBy(value => value.Id))
                 {
                     Publish(value);
                 }
 
-                eventCursor = page.Cursor;
+                lock (followers)
+                {
+                    eventCursor = page.Cursor;
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return;
             }
-            catch (Exception)
+            catch (Exception exception)
             {
+                if (page is null)
+                {
+                    lock (followers)
+                    {
+                        foreach (var follower in followers.Where(follower => follower.Started))
+                        {
+                            follower.Fail(exception);
+                        }
+                    }
+                }
+
                 // Any failure here is transient by nature (the server restarted, the request timed
                 // out, the connection dropped mid-response); giving up would silently stop scan
                 // progress for the rest of the session.
@@ -570,5 +654,29 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
         disposeCancellation.Cancel();
         disposeCancellation.Dispose();
         _ = pollingTask;
+    }
+
+    /// <summary>
+    /// A scan reading the event pages the poll receives. Each page starts no later than where the
+    /// previous one ended, and the first no later than where the scan starts.
+    /// </summary>
+    private sealed class ScanFollower
+    {
+        private readonly Channel<(RemoteScanEvents? Page, ExceptionDispatchInfo? Failure)> pages =
+            Channel.CreateUnbounded<(RemoteScanEvents?, ExceptionDispatchInfo?)>(new UnboundedChannelOptions { SingleReader = true });
+
+        /// <summary>Whether the scan request has returned. Guarded by the service's follower list.</summary>
+        public bool Started { get; set; }
+
+        public void Deliver(RemoteScanEvents page) => pages.Writer.TryWrite((page, null));
+
+        public void Fail(Exception exception) => pages.Writer.TryWrite((null, ExceptionDispatchInfo.Capture(exception)));
+
+        public async Task<RemoteScanEvents> ReadAsync(CancellationToken cancellationToken)
+        {
+            var (page, failure) = await pages.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            failure?.Throw();
+            return page!;
+        }
     }
 }

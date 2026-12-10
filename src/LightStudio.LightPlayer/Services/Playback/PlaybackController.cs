@@ -67,7 +67,6 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
 
     public void DeferPlaybackUntil(Task outputReleased) => videoOutputReleased = outputReleased;
     private CancellationTokenSource? loopCts;
-    private double currentDurationMs;
 
     [ObservableProperty]
     private MusicPlaybackItemModel? currentItem;
@@ -757,6 +756,8 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
             return;
         }
 
+        ReclaimAudioDevice();
+
         var pathArray = RegisterMany(items);
         if (pathArray.Length == 0)
         {
@@ -898,8 +899,8 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
 
     public PlaybackQueuePersistedState? CreatePersistedState()
     {
-        var items = QueueItems
-            .Where(item => !string.IsNullOrEmpty(item.FilePath))
+        var models = QueueItems.Where(item => !string.IsNullOrEmpty(item.FilePath)).ToArray();
+        var items = models
             .Select(item => new PlaybackQueueItemState(
                 item.FilePath,
                 item.Title,
@@ -914,12 +915,8 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
             return null;
         }
 
-        var index = CurrentItem is null
-            ? -1
-            : Array.FindIndex(items, item =>
-                string.Equals(item.SourceId, CurrentItem.SourceId.Value, StringComparison.Ordinal) &&
-                PathsEqual(CurrentItem.SourceId, item.FilePath, CurrentItem.FilePath) &&
-                item.StartTimeMs == CurrentItem.StartTimeMs);
+        // By reference: a track queued twice must restore at the copy that was playing.
+        var index = CurrentItem is null ? -1 : Array.IndexOf(models, CurrentItem);
         return new PlaybackQueuePersistedState(items, index, PositionMs, DurationMs, (int)Mode, Volume);
     }
 
@@ -998,7 +995,6 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
 
     private void OnCoreTrackStarted(object? sender, PlaybackQueueTrackStartedEventArgs e)
     {
-        currentDurationMs = e.Duration.TotalMilliseconds;
         var path = e.Item.FilePath;
         var startMs = e.Item.IsCueTrack ? (int)e.Item.StartTime.TotalMilliseconds : (int?)null;
         var title = e.Title;
@@ -1028,6 +1024,7 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
             if (Math.Abs(Volume - clamped) > 0.0001)
             {
                 Volume = clamped;
+                RequestPersist();
             }
         });
     }
@@ -1259,22 +1256,19 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
 
     private async Task StopLoopAsync()
     {
-        if (!LoopRunning)
+        // Another command may start a loop while this one waits, so stop until none is running on resume.
+        while (LoopRunning)
         {
-            loopTask = null;
-            return;
-        }
-
-        core!.Stop();
-        loopCts?.Cancel();
-        var task = loopTask!;
-        try
-        {
-            await task;
-        }
-        catch
-        {
-            // Already surfaced through RunLoopAsync.
+            core!.Stop();
+            loopCts?.Cancel();
+            try
+            {
+                await loopTask!;
+            }
+            catch
+            {
+                // Already surfaced through RunLoopAsync.
+            }
         }
 
         loopCts?.Cancel();

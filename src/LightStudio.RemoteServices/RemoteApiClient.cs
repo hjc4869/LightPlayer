@@ -5,7 +5,6 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using System.Threading;
@@ -205,81 +204,16 @@ public sealed class RemoteApiClient : IDisposable, IRemoteMediaRangeClient
         return await ReadResponseAsync<TResponse>(response, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<TResponse> PutAsync<TRequest, TResponse>(
+    /// <summary>Posts with <paramref name="sessionToken"/> as the bearer token in place of the client's own.</summary>
+    public async Task<TResponse> PostAsync<TResponse>(
         string path,
-        TRequest request,
-        CancellationToken cancellationToken = default) =>
-        SendJsonAsync<TRequest, TResponse>(HttpMethod.Put, path, request, cancellationToken);
-
-    public Task<TResponse> PatchAsync<TRequest, TResponse>(
-        string path,
-        TRequest request,
-        CancellationToken cancellationToken = default) =>
-        SendJsonAsync<TRequest, TResponse>(HttpMethod.Patch, path, request, cancellationToken);
-
-    public Task<TResponse> DeleteAsync<TRequest, TResponse>(
-        string path,
-        TRequest request,
-        CancellationToken cancellationToken = default) =>
-        SendJsonAsync<TRequest, TResponse>(HttpMethod.Delete, path, request, cancellationToken);
-
-    public async Task SendAsync<TRequest>(
-        HttpMethod method,
-        string path,
-        TRequest request,
-        CancellationToken cancellationToken = default)
+        string sessionToken,
+        CancellationToken cancellationToken)
     {
-        using var message = CreateJsonRequest(method, path, request);
-        using var response = await httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<TResponse> SendAsync<TResponse>(
-        HttpMethod method,
-        string path,
-        CancellationToken cancellationToken = default)
-    {
-        using var message = new HttpRequestMessage(method, path);
+        using var message = new HttpRequestMessage(HttpMethod.Post, path);
+        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", sessionToken);
         using var response = await httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
         return await ReadResponseAsync<TResponse>(response, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task SendAsync(
-        HttpMethod method,
-        string path,
-        CancellationToken cancellationToken = default)
-    {
-        using var message = new HttpRequestMessage(method, path);
-        using var response = await httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task<TResponse> SendTextAsync<TResponse>(
-        HttpMethod method,
-        string path,
-        string content,
-        CancellationToken cancellationToken = default)
-    {
-        using var message = new HttpRequestMessage(method, path)
-        {
-            Content = new StringContent(content, Encoding.UTF8, "text/plain"),
-        };
-        using var response = await httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
-        return await ReadResponseAsync<TResponse>(response, cancellationToken).ConfigureAwait(false);
-    }
-
-    public async Task SendTextAsync(
-        HttpMethod method,
-        string path,
-        string content,
-        CancellationToken cancellationToken = default)
-    {
-        using var message = new HttpRequestMessage(method, path)
-        {
-            Content = new StringContent(content, Encoding.UTF8, "text/plain"),
-        };
-        using var response = await httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<byte[]> GetBytesAsync(string path, CancellationToken cancellationToken = default)
@@ -319,6 +253,14 @@ public sealed class RemoteApiClient : IDisposable, IRemoteMediaRangeClient
         using var response = await httpClient
             .SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);
+
+        // An empty file has no first byte to return.
+        if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
+            && response.Content.Headers.ContentRange?.Length == 0)
+        {
+            return new RemoteResourceInfo(0, response.Headers.ETag?.ToString(), false);
+        }
+
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
         var contentRange = response.Content.Headers.ContentRange;
@@ -364,12 +306,23 @@ public sealed class RemoteApiClient : IDisposable, IRemoteMediaRangeClient
         {
             Headers = { Range = new RangeHeaderValue(offset, offset + count - 1) },
         };
-        using var response = await httpClient.SendAsync(message, cancellationToken).ConfigureAwait(false);
+        using var response = await httpClient
+            .SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
         await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
 
         if (response.StatusCode != HttpStatusCode.PartialContent)
         {
             throw new InvalidDataException($"The remote API ignored the byte range request for '{path}'.");
+        }
+
+        var contentRange = response.Content.Headers.ContentRange;
+        if (contentRange is null
+            || !string.Equals(contentRange.Unit, "bytes", StringComparison.OrdinalIgnoreCase)
+            || contentRange.From != offset
+            || contentRange.To != offset + count - 1)
+        {
+            throw new InvalidDataException($"The remote API returned the wrong byte range for '{path}'.");
         }
 
         if (entityTag is { Length: > 0 }
@@ -379,7 +332,13 @@ public sealed class RemoteApiClient : IDisposable, IRemoteMediaRangeClient
             throw new InvalidDataException($"The remote file '{path}' changed while it was being read.");
         }
 
-        return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (bytes.Length != count)
+        {
+            throw new IOException($"The remote API returned {bytes.Length} bytes when {count} were requested.");
+        }
+
+        return bytes;
     }
 
     Task<RemoteResourceInfo> IRemoteMediaRangeClient.GetResourceInfoAsync(

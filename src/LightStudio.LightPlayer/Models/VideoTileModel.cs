@@ -85,6 +85,8 @@ public sealed partial class VideoTileModel : SelectionItemModel
     private CancellationTokenSource? previewRequest;
     private bool previewLoaded;
     private int previewHolders;
+    private int subtitleImportsVersion = -1;
+    private bool hasSubtitleImports;
 
     private VideoTileModel(string title, string subtitle, bool isFolder)
     {
@@ -95,8 +97,11 @@ public sealed partial class VideoTileModel : SelectionItemModel
     }
 
     /// <summary>Creates a tile for a video file.</summary>
-    public static VideoTileModel ForVideo(Sourced<DbVideoFile> video, string subtitle) =>
-        new(video.Value.DisplayName ?? string.Empty, subtitle, isFolder: false) { SourcedVideo = video };
+    public static VideoTileModel ForVideo(Sourced<DbVideoFile> video, string subtitle)
+    {
+        SubtitleCache.Preload();
+        return new(video.Value.DisplayName ?? string.Empty, subtitle, isFolder: false) { SourcedVideo = video };
+    }
 
     /// <summary>Creates a tile for a browsable folder.</summary>
     public static VideoTileModel ForFolder(string name, VideoFolderReference folder, string subtitle) =>
@@ -179,12 +184,28 @@ public sealed partial class VideoTileModel : SelectionItemModel
     /// <summary>
     /// Whether a subtitle has been imported for this video, and so is there to drop. Read as the
     /// context menu opens rather than as the tile is built, because an import made since then
-    /// happened on the playback page and never reached this list.
+    /// happened on the playback page and never reached this list; the answer is kept until the
+    /// subtitle cache records a change.
     /// </summary>
-    public bool CanClearSubtitleCache =>
-        ClearSubtitleCacheCommand is not null &&
-        SourcedVideo is { } video &&
-        SubtitleCache.HasImports(new MediaReference(video.SourceId, video.Value.Path));
+    public bool CanClearSubtitleCache
+    {
+        get
+        {
+            if (ClearSubtitleCacheCommand is null || SourcedVideo is not { } video)
+            {
+                return false;
+            }
+
+            var version = SubtitleCache.Version;
+            if (version != subtitleImportsVersion)
+            {
+                hasSubtitleImports = SubtitleCache.HasImports(new MediaReference(video.SourceId, video.Value.Path));
+                subtitleImportsVersion = version;
+            }
+
+            return hasSubtitleImports;
+        }
+    }
 
     public bool CanClearPlaybackProgress =>
         ClearPlaybackProgressCommand is not null && (IsFolder || HasPlaybackProgress || IsWatched);
@@ -376,16 +397,20 @@ public sealed partial class VideoTileModel : SelectionItemModel
         }
         finally
         {
-            lock (previewGate)
+            // The loader hands its image to the UI thread; settle after it lands so a release before then still cancels it.
+            AlbumArtService.AfterPendingApplies(() =>
             {
-                if (ReferenceEquals(previewRequest, request))
+                lock (previewGate)
                 {
-                    previewLoaded = true;
-                    previewRequest = null;
-                }
+                    if (ReferenceEquals(previewRequest, request))
+                    {
+                        previewLoaded = true;
+                        previewRequest = null;
+                    }
 
-                request.Dispose();
-            }
+                    request.Dispose();
+                }
+            });
         }
     }
 }

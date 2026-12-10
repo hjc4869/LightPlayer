@@ -193,6 +193,7 @@ public static unsafe partial class MediaInspector
             bool isVideo = parameters->codec_type == AVMediaType.AVMEDIA_TYPE_VIDEO;
             bool isAudio = parameters->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO;
             AVRational guessed = av_guess_frame_rate(format, stream, null);
+            AVRational sampleAspectRatio = av_guess_sample_aspect_ratio(format, stream, null);
             VideoDisplayMatrix.Read(isVideo ? parameters : null, out int rotation, out bool mirrorHorizontally);
 
             streams[index] = new MediaStreamInspection
@@ -215,8 +216,8 @@ public static unsafe partial class MediaInspector
                 AverageFrameRate = isVideo && stream->avg_frame_rate.den > 0
                     ? Utils.RationalToDouble(stream->avg_frame_rate)
                     : 0,
-                SampleAspectRatio = isVideo ? DescribeRatio(parameters->sample_aspect_ratio) : null,
-                DisplayAspectRatio = isVideo ? DescribeDisplayAspectRatio(parameters) : null,
+                SampleAspectRatio = isVideo ? DescribeRatio(sampleAspectRatio) : null,
+                DisplayAspectRatio = isVideo ? DescribeDisplayAspectRatio(parameters, sampleAspectRatio) : null,
                 Rotation = rotation,
                 MirrorHorizontally = mirrorHorizontally,
                 BitDepth = isVideo ? BitDepthOf((AVPixelFormat)parameters->format) : 0,
@@ -321,16 +322,16 @@ public static unsafe partial class MediaInspector
     private static string DescribeRatio(AVRational ratio) =>
         ratio.num > 0 && ratio.den > 0 && ratio.num != ratio.den ? $"{ratio.num}:{ratio.den}" : null;
 
-    private static string DescribeDisplayAspectRatio(AVCodecParameters* parameters)
+    private static string DescribeDisplayAspectRatio(AVCodecParameters* parameters, AVRational sample)
     {
         if (parameters->width <= 0 || parameters->height <= 0)
         {
             return null;
         }
 
-        AVRational sample = parameters->sample_aspect_ratio;
-        long num = parameters->width * (long)(sample.num > 0 ? sample.num : 1);
-        long den = parameters->height * (long)(sample.den > 0 ? sample.den : 1);
+        bool known = sample.num > 0 && sample.den > 0;
+        long num = parameters->width * (long)(known ? sample.num : 1);
+        long den = parameters->height * (long)(known ? sample.den : 1);
         int reducedNum;
         int reducedDen;
         av_reduce(&reducedNum, &reducedDen, num, den, 1024 * 1024);
@@ -381,7 +382,7 @@ public static unsafe partial class MediaInspector
     private static TimeSpan FromAvTimeBase(long value) =>
         value == AV_NOPTS_VALUE || value <= 0
             ? TimeSpan.Zero
-            : TimeSpan.FromSeconds(value / (double)AV_TIME_BASE);
+            : Utils.SecondsToTimeSpan(value / (double)AV_TIME_BASE);
 
     private static TimeSpan FromTimeBase(long value, AVRational timeBase)
     {
@@ -390,6 +391,6 @@ public static unsafe partial class MediaInspector
             return TimeSpan.Zero;
         }
 
-        return TimeSpan.FromSeconds(value * Utils.RationalToDouble(timeBase));
+        return Utils.SecondsToTimeSpan(value * Utils.RationalToDouble(timeBase));
     }
 }

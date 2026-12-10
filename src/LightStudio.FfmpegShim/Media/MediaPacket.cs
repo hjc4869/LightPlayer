@@ -167,6 +167,8 @@ public sealed unsafe partial class MediaPacket : IMediaQueueItem, IPacketWriter
         ReadOnlySpan<byte> payload,
         ReadOnlySpan<byte> hdr10PlusMetadata = default)
     {
+        // av_new_packet overwrites the packet without releasing what it held.
+        av_packet_unref(Handle);
         FfmpegError.ThrowIfError(av_new_packet(Handle, payload.Length), "av_new_packet");
         payload.CopyTo(new Span<byte>(Handle->data, payload.Length));
 

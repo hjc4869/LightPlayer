@@ -82,6 +82,17 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
     private static readonly IntPtr SelSkipBackwardCommand = ObjC.Sel("skipBackwardCommand");
     private static readonly IntPtr SelStopCommand = ObjC.Sel("stopCommand");
 
+    // The commands this class handles; they are enabled only while an item is queued.
+    private static readonly IntPtr[] TransportCommands =
+    [
+        SelPlayCommand,
+        SelPauseCommand,
+        SelTogglePlayPauseCommand,
+        SelNextTrackCommand,
+        SelPreviousTrackCommand,
+        SelChangePlaybackPositionCommand,
+    ];
+
     // Selectors of the dynamically-registered command target class.
     private static readonly IntPtr SelOnPlay = ObjC.Sel("onPlay:");
     private static readonly IntPtr SelOnPause = ObjC.Sel("onPause:");
@@ -125,6 +136,7 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
     private bool hasItem;
     private bool isPlaying;
     private bool disposed;
+    private (string Title, string Artist, string Album)? nowPlaying;
 
     public AppleSystemMediaControls()
     {
@@ -180,6 +192,14 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
 
         try
         {
+            if (nowPlaying != (title, artist, album))
+            {
+                // The timeline of the previous track must not show until progress for this one arrives.
+                nowPlaying = (title, artist, album);
+                ObjC.Send(nowPlayingInfo, SelRemoveObjectForKey, keyDuration);
+                SetDoubleValue(keyElapsed, 0.0);
+            }
+
             SetStringValue(keyTitle, title);
             SetStringValue(keyArtist, artist);
             SetStringValue(keyAlbum, album);
@@ -205,15 +225,23 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
 
         try
         {
+            bool hadItem;
             lock (gate)
             {
+                hadItem = this.hasItem;
                 this.hasItem = hasItem;
                 this.isPlaying = isPlaying && hasItem;
+            }
+
+            if (hadItem != hasItem)
+            {
+                SetCommandsEnabled(hasItem);
             }
 
             if (!hasItem)
             {
                 // Nothing queued: clear the now-playing panel entirely.
+                nowPlaying = null;
                 ObjC.Send(nowPlayingInfo, SelRemoveAllObjects);
                 SetArtworkImage(IntPtr.Zero);
                 ObjC.Send(infoCenter, SelSetNowPlayingInfo, IntPtr.Zero);
@@ -333,6 +361,7 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
 
         try
         {
+            SetCommandsEnabled(false);
             RemoveTarget(SelPlayCommand);
             RemoveTarget(SelPauseCommand);
             RemoveTarget(SelTogglePlayPauseCommand);
@@ -427,12 +456,13 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
 
     private void WireCommands()
     {
-        EnableCommand(SelPlayCommand, SelOnPlay);
-        EnableCommand(SelPauseCommand, SelOnPause);
-        EnableCommand(SelTogglePlayPauseCommand, SelOnTogglePlayPause);
-        EnableCommand(SelNextTrackCommand, SelOnNextTrack);
-        EnableCommand(SelPreviousTrackCommand, SelOnPreviousTrack);
-        EnableCommand(SelChangePlaybackPositionCommand, SelOnChangePlaybackPosition);
+        AddTarget(SelPlayCommand, SelOnPlay);
+        AddTarget(SelPauseCommand, SelOnPause);
+        AddTarget(SelTogglePlayPauseCommand, SelOnTogglePlayPause);
+        AddTarget(SelNextTrackCommand, SelOnNextTrack);
+        AddTarget(SelPreviousTrackCommand, SelOnPreviousTrack);
+        AddTarget(SelChangePlaybackPositionCommand, SelOnChangePlaybackPosition);
+        SetCommandsEnabled(false);
 
         // Disable transport commands the player does not implement so the OS does not surface
         // inert controls.
@@ -443,16 +473,25 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
         DisableCommand(SelStopCommand);
     }
 
-    private void EnableCommand(IntPtr commandSelector, IntPtr actionSelector)
+    private void AddTarget(IntPtr commandSelector, IntPtr actionSelector)
     {
         var command = ObjC.Send(commandCenter, commandSelector);
-        if (command == IntPtr.Zero)
+        if (command != IntPtr.Zero)
         {
-            return;
+            ObjC.Send(command, SelAddTargetAction, commandTarget, actionSelector);
         }
+    }
 
-        ObjC.Send(command, SelSetEnabled, ObjC.Yes);
-        ObjC.Send(command, SelAddTargetAction, commandTarget, actionSelector);
+    private void SetCommandsEnabled(bool enabled)
+    {
+        foreach (var commandSelector in TransportCommands)
+        {
+            var command = ObjC.Send(commandCenter, commandSelector);
+            if (command != IntPtr.Zero)
+            {
+                ObjC.Send(command, SelSetEnabled, enabled ? ObjC.Yes : ObjC.No);
+            }
+        }
     }
 
     private void DisableCommand(IntPtr commandSelector)

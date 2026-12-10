@@ -103,7 +103,7 @@ export class SqliteEngine {
                 const pointer = this.module._sqlite3_column_text(statement, column);
                 const bytes = this.module._sqlite3_column_bytes(statement, column);
                 if (bytes > maximumResultBytes) throw new Error("SQLite text exceeds the result budget.");
-                text = new TextDecoder().decode(this.module.HEAPU8.subarray(pointer, pointer + bytes));
+                text = this.module.textDecoder.decode(this.module.HEAPU8.subarray(pointer, pointer + bytes));
                 break;
             }
             case 4: {

@@ -116,6 +116,30 @@
     "optionsPortInvalid": {
         "message": "1 から 65535 までのポート番号を入力してください。"
     },
+    "optionsReadySitesHeader": {
+        "message": "再読み込みせずに切り替え"
+    },
+    "optionsReadySitesHint": {
+        "message": "これらのサイトでは、ページ自身でしか再生できない動画を、ページを再読み込みせずに Light Media Center へ移したり戻したりできます。そのため、ページが読み込んだメディアをメモリに保持します。変更はその後に読み込まれるページから適用されます。"
+    },
+    "optionsReadySitesLabel": {
+        "message": "サイトを追加"
+    },
+    "optionsReadySitesAdd": {
+        "message": "追加"
+    },
+    "optionsReadySitesRemove": {
+        "message": "削除"
+    },
+    "optionsReadySitesInvalid": {
+        "message": "example.com のようなサイト名を入力してください。"
+    },
+    "optionsReadySitesEmpty": {
+        "message": "サイトは登録されていません。"
+    },
+    "optionsReadySitesReset": {
+        "message": "既定に戻す"
+    },
     "optionsSiteAccessHeader": {
         "message": "Web サイトへのアクセス"
     },

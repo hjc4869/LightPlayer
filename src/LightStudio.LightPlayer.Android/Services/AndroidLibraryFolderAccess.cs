@@ -85,6 +85,7 @@ internal sealed class AndroidLibraryFolderAccess(Context context, AndroidMultime
                 null,
                 null,
                 null);
+            using var closeCursor = cursor.CloseOnDispose();
             if (cursor is not null && cursor.MoveToFirst())
             {
                 var name = cursor.GetString(0);

@@ -204,6 +204,29 @@ public sealed partial class LibraryTileModel : SelectionItemModel
     }
 
     /// <summary>
+    /// Loads the artwork again for the views still showing this tile when they display it larger than
+    /// it was requested at, keeping the current image until the replacement arrives.
+    /// </summary>
+    internal void GrowArt(int pixelSize)
+    {
+        CancellationTokenSource request;
+        lock (artGate)
+        {
+            if (pixelSize <= ArtPixelSize || artHolders == 0 || ArtLoader is null)
+            {
+                return;
+            }
+
+            ArtPixelSize = pixelSize;
+            artRequest?.Cancel();
+            artLoaded = false;
+            artRequest = request = new CancellationTokenSource();
+        }
+
+        _ = Task.Run(() => RunArtLoaderAsync(request));
+    }
+
+    /// <summary>
     /// Drops one displayed view of this tile, freeing the artwork once the last one goes: when the
     /// tile scrolls out of the virtualized window, or when its page is torn down. The tile reloads
     /// the art if it is shown again.
@@ -258,16 +281,20 @@ public sealed partial class LibraryTileModel : SelectionItemModel
         }
         finally
         {
-            lock (artGate)
+            // The loader hands its image to the UI thread; settle after it lands so a release before then still cancels it.
+            AlbumArtService.AfterPendingApplies(() =>
             {
-                if (ReferenceEquals(artRequest, request))
+                lock (artGate)
                 {
-                    artLoaded = true;
-                    artRequest = null;
-                }
+                    if (ReferenceEquals(artRequest, request))
+                    {
+                        artLoaded = true;
+                        artRequest = null;
+                    }
 
-                request.Dispose();
-            }
+                    request.Dispose();
+                }
+            });
         }
     }
 }

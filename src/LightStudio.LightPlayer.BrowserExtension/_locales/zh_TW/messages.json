@@ -116,6 +116,30 @@
     "optionsPortInvalid": {
         "message": "請輸入 1 到 65535 之間的連接埠。"
     },
+    "optionsReadySitesHeader": {
+        "message": "無需重新載入即可切換"
+    },
+    "optionsReadySitesHint": {
+        "message": "在這些網站上，只能由網頁本身播放的影片可以切換到 Light Media Center 再切換回來，無需重新載入網頁。為此，網頁已載入的媒體會保留在記憶體中。變更會套用到之後載入的網頁。"
+    },
+    "optionsReadySitesLabel": {
+        "message": "新增網站"
+    },
+    "optionsReadySitesAdd": {
+        "message": "新增"
+    },
+    "optionsReadySitesRemove": {
+        "message": "移除"
+    },
+    "optionsReadySitesInvalid": {
+        "message": "請輸入網站名稱，例如 example.com。"
+    },
+    "optionsReadySitesEmpty": {
+        "message": "清單中沒有網站。"
+    },
+    "optionsReadySitesReset": {
+        "message": "還原預設值"
+    },
     "optionsSiteAccessHeader": {
         "message": "網站存取權"
     },

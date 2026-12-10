@@ -1,3 +1,6 @@
+// A run of fully played render quanta is reported every this many quanta; the page extrapolates in between.
+const reportQuanta = 8;
+
 class LightPlayerPcmProcessor extends AudioWorkletProcessor {
     constructor(options) {
         super();
@@ -9,6 +12,10 @@ class LightPlayerPcmProcessor extends AudioWorkletProcessor {
         this.sourceEnded = false;
         this.starved = false;
         this.generation = 0;
+        this.running = false;
+        this.pendingFrames = 0;
+        this.pendingQuanta = 0;
+        this.until = 0;
         this.port.onmessage = event => this.handleMessage(event.data);
     }
 
@@ -30,6 +37,9 @@ class LightPlayerPcmProcessor extends AudioWorkletProcessor {
             this.active = false;
             this.sourceEnded = true;
             this.starved = false;
+            this.running = false;
+            this.pendingFrames = 0;
+            this.pendingQuanta = 0;
             return;
         }
 
@@ -50,6 +60,7 @@ class LightPlayerPcmProcessor extends AudioWorkletProcessor {
                 this.starved = false;
                 break;
             case "active":
+                if (!message.value) this.endRun();
                 this.active = message.value;
                 this.starved = false;
                 break;
@@ -96,15 +107,18 @@ class LightPlayerPcmProcessor extends AudioWorkletProcessor {
         }
 
         if (consumedFrames > 0) {
-            this.port.postMessage({
-                type: "consumed",
-                frames: consumedFrames,
-                // Graph time at which the last of these frames leaves the worklet. The output
-                // device plays it one outputLatency later, which is what the position is measured
-                // against.
-                until: currentTime + (consumedFrames / sampleRate),
-                generation: this.generation,
-            });
+            this.pendingFrames += consumedFrames;
+            this.pendingQuanta++;
+            // Graph time at which the last of these frames leaves the worklet. The output device
+            // plays it one outputLatency later, which is what the position is measured against.
+            this.until = currentTime + (consumedFrames / sampleRate);
+        }
+
+        if (outputOffset < outputFrames) {
+            this.endRun();
+        } else if (!this.running || this.pendingQuanta >= reportQuanta) {
+            this.running = true;
+            this.report(true);
         }
 
         if (outputOffset < outputFrames && !this.sourceEnded && !this.starved) {
@@ -118,6 +132,24 @@ class LightPlayerPcmProcessor extends AudioWorkletProcessor {
         }
 
         return true;
+    }
+
+    // Reports the frames of a run that ended, so the page stops extrapolating.
+    endRun() {
+        if (this.running || this.pendingFrames > 0) this.report(false);
+        this.running = false;
+    }
+
+    report(continuing) {
+        this.port.postMessage({
+            type: "consumed",
+            frames: this.pendingFrames,
+            until: this.until,
+            continuing,
+            generation: this.generation,
+        });
+        this.pendingFrames = 0;
+        this.pendingQuanta = 0;
     }
 }
 

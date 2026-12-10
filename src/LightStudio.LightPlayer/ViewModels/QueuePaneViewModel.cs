@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LightStudio.LightPlayer.Models;
+using LightStudio.LightPlayer.Services;
 using LightStudio.LightPlayer.Services.Playback;
 
 namespace LightStudio.LightPlayer.ViewModels;
@@ -335,7 +336,7 @@ public partial class QueuePaneViewModel : ObservableObject
         IsEditMode = false;
     }
 
-    private async void Save()
+    private async void Save() => await AppErrorReporter.GuardAsync(async () =>
     {
         var name = PlaylistName?.Trim();
         if (SaveAsPlaylist is not null && !string.IsNullOrWhiteSpace(name))
@@ -345,5 +346,5 @@ public partial class QueuePaneViewModel : ObservableObject
 
         PlaylistName = string.Empty;
         IsEditMode = false;
-    }
+    });
 }

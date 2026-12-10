@@ -6,8 +6,7 @@ namespace LightStudio.LightPlayer.Services;
 
 /// <summary>
 /// Resolves command-line and desktop activation arguments into playable targets.
-/// Launch targets may be existing local files or absolute HTTP(S) stream URLs;
-/// file-only callers can continue to extract local paths.
+/// Launch targets may be existing local files or absolute HTTP(S) stream URLs.
 /// </summary>
 public static class FileActivation
 {
@@ -46,27 +45,6 @@ public static class FileActivation
         }
 
         return targets;
-    }
-
-    /// <summary>Extracts the existing local file paths from launch arguments.</summary>
-    public static IReadOnlyList<string> ExtractPaths(IEnumerable<string> args)
-    {
-        var paths = new List<string>();
-        if (args is null)
-        {
-            return paths;
-        }
-
-        foreach (var arg in args)
-        {
-            var path = ToLocalPath(arg);
-            if (path is not null && File.Exists(path))
-            {
-                paths.Add(path);
-            }
-        }
-
-        return paths;
     }
 
     /// <summary>

@@ -88,7 +88,7 @@ public sealed class LibraryScanService : ILibraryScanService, IDisposable
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            ScanCompleted?.Invoke(this, new LibraryScanCompletedEventArgs(0, 0));
+            RaiseScanCompleted(new LibraryScanCompletedEventArgs(0, 0));
             completion.TrySetCanceled(cancellation.Token);
         }
         catch (Exception exception)
@@ -96,7 +96,7 @@ public sealed class LibraryScanService : ILibraryScanService, IDisposable
             AppLog.Error("Library.Scan", "The library scan failed.", exception);
             ScanWarning?.Invoke(this, new LibraryScanWarningEventArgs(
                 new LibraryScanWarning("Library", exception.GetBaseException().Message)));
-            ScanCompleted?.Invoke(this, new LibraryScanCompletedEventArgs(0, 1)
+            RaiseScanCompleted(new LibraryScanCompletedEventArgs(0, 1)
             {
                 HasChanges = false,
                 Failed = true,
@@ -112,6 +112,27 @@ public sealed class LibraryScanService : ILibraryScanService, IDisposable
                 StartMonitoring();
             }
             cancellation.Dispose();
+        }
+    }
+
+    // A failing handler must not fail the scan or report it a second time.
+    private void RaiseScanCompleted(LibraryScanCompletedEventArgs args)
+    {
+        if (ScanCompleted is not { } handlers)
+        {
+            return;
+        }
+
+        foreach (var handler in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((EventHandler<LibraryScanCompletedEventArgs>)handler)(this, args);
+            }
+            catch (Exception exception)
+            {
+                AppLog.Error("Library.Scan", "A library scan completion handler failed.", exception);
+            }
         }
     }
 
@@ -332,7 +353,7 @@ public sealed class LibraryScanService : ILibraryScanService, IDisposable
         if (!shouldScanMusic && !shouldScanMedia)
         {
             var emptyResult = new LibraryScanResult(0, warnings) { HasChanges = false };
-            ScanCompleted?.Invoke(this, new LibraryScanCompletedEventArgs(emptyResult.IndexedCount, emptyResult.Warnings.Count) { HasChanges = false });
+            RaiseScanCompleted(new LibraryScanCompletedEventArgs(emptyResult.IndexedCount, emptyResult.Warnings.Count) { HasChanges = false });
             return emptyResult;
         }
 
@@ -356,7 +377,7 @@ public sealed class LibraryScanService : ILibraryScanService, IDisposable
             ImageIndexedCount = imageCount,
             HasChanges = musicChanged || mediaChanged,
         };
-        ScanCompleted?.Invoke(this, new LibraryScanCompletedEventArgs(scanResult.IndexedCount, scanResult.Warnings.Count)
+        RaiseScanCompleted(new LibraryScanCompletedEventArgs(scanResult.IndexedCount, scanResult.Warnings.Count)
         {
             HasChanges = scanResult.HasChanges,
             VideoIndexedCount = scanResult.VideoIndexedCount,

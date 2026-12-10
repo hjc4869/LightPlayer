@@ -21,6 +21,15 @@
     return n;
   }
 
+  function subtractRange(ranges, start, end) {
+    const out = [];
+    for (const [s, e] of ranges) {
+      if (s < start) out.push([s, Math.min(e, start)]);
+      if (e > end) out.push([Math.max(s, end), e]);
+    }
+    return internal.normalizeRanges(out);
+  }
+
   function copyBytes(data) {
     const tag = Object.prototype.toString.call(data);
     let bytes;
@@ -55,9 +64,12 @@
     items.forEach((item, i) => Object.defineProperty(list, i, { value: item, configurable: true, enumerable: true }));
   }
 
+  // `factory`, when given, makes and drops the buffer surfaces: `add(type)` returns the object the
+  // page gets from addSourceBuffer, and `remove(surface)` runs before the core drops it.
   class MediaSourceCore {
-    constructor(surface) {
+    constructor(surface, factory) {
       this.surface = surface;
+      this.factory = factory || null;
       this.readyState = 'closed';
       this.duration = NaN;
       this.buffers = [];
@@ -65,6 +77,9 @@
       this.activeSourceBuffers = new SourceBufferList(KEY);
       this.element = null;
       this.liveSeekable = null;
+      // Buffers still replaying, and the source's own messages held back until none is.
+      this.replaying = 0;
+      this.deferred = [];
     }
 
     get session() {
@@ -72,8 +87,19 @@
     }
 
     send(message) {
+      if (this.replaying) this.deferred.push(message);
+      else this.post(message);
+    }
+
+    post(message) {
       const session = this.session;
       if (session) session.send(message);
+    }
+
+    replayEnded() {
+      this.replaying = Math.max(0, this.replaying - 1);
+      if (this.replaying) return;
+      for (const message of this.deferred.splice(0)) this.post(message);
     }
 
     anyUpdating() {
@@ -112,7 +138,7 @@
         throw domError('InvalidStateError', "Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.");
       }
       const session = this.session;
-      const surface = new SourceBuffer(KEY);
+      const surface = this.factory ? this.factory.add(type) : new SourceBuffer(KEY);
       const core = new SourceBufferCore(surface, this, type, session.nextBufferId());
       sourceBuffers.set(surface, core);
       session.registerBuffer(core);
@@ -128,6 +154,7 @@
       if (!core || !this.buffers.includes(core)) {
         throw domError('NotFoundError', "Failed to execute 'removeSourceBuffer' on 'MediaSource': The SourceBuffer provided is not contained in this MediaSource.");
       }
+      if (this.factory) this.factory.remove(surface);
       if (core.updating) core.abortOperation();
       const active = this.buffers.filter((b) => b.active && b !== core);
       if (core.active) {
@@ -192,6 +219,43 @@
       this.readyState = 'open';
       queueFire(this.surface, 'sourceopen');
       return true;
+    }
+
+    // Continues a source that another sink played so far: `open` or `ended`, with its duration and
+    // live range, attached to `element` without `sourceopen`.
+    adopt(element, fields) {
+      this.element = element;
+      this.readyState = fields.readyState === 'ended' ? 'ended' : 'open';
+      this.duration = fields.duration;
+      this.liveSeekable = fields.liveSeekable || null;
+    }
+
+    // One buffer of an adopted source: declared to the application with `fields.declaredType`, then
+    // given `fields.ops` (see SourceBufferCore.replay) before anything the page does, from `adopted`
+    // on, once every buffer is declared.
+    adoptBuffer(surface, fields) {
+      const session = this.session;
+      const core = new SourceBufferCore(surface, this, fields.mimeType, session.nextBufferId());
+      sourceBuffers.set(surface, core);
+      session.registerBuffer(core);
+      this.buffers.push(core);
+      core.active = true;
+      core.timestampOffset = fields.timestampOffset;
+      core.appendWindowStart = fields.appendWindowStart;
+      core.appendWindowEnd = fields.appendWindowEnd;
+      setListItems(this.sourceBuffers, this.buffers.map((b) => b.surface));
+      setListItems(this.activeSourceBuffers, this.buffers.map((b) => b.surface));
+      this.post({ type: 'addSourceBuffer', buffer: core.id, mimeType: fields.declaredType });
+      core.replay(fields.ops, fields.held, false);
+      return core;
+    }
+
+    // Starts the replays once every buffer was adopted; an ended source ends after them.
+    adopted() {
+      if (!Number.isNaN(this.duration)) this.post({ type: 'duration', value: this.duration === Infinity ? null : this.duration });
+      for (const b of this.buffers.slice()) b.pump();
+      if (this.readyState === 'ended') this.send({ type: 'endOfStream', error: null });
+      if (this.element) this.element.timelineChanged();
     }
 
     detach() {
@@ -300,6 +364,11 @@
       this.tracks = null;
       this.active = false;
       this.removed = false;
+      // Replay operations still to go out, the ranges the buffer reports meanwhile, and the
+      // application's own ranges behind them.
+      this.hidden = null;
+      this.held = null;
+      this.appRanges = [];
     }
 
     get session() {
@@ -308,7 +377,61 @@
 
     send(message) {
       message.buffer = this.id;
-      this.mediaSource.send(message);
+      if (this.hidden) this.hidden.push({ message });
+      else this.mediaSource.send(message);
+    }
+
+    // Gives the application what another sink holds for this buffer: `ops` are `{ message }` and
+    // `{ bytes }` items (an ArrayBuffer, or a function that returns one when it is sent), sent in
+    // order before anything the page does, with one append on the wire,
+    // and complete without events. Until the last one completed the buffer reports `held` joined
+    // with what the application reports, so the page sees no media go away.
+    replay(ops, held, start) {
+      this.hidden = ops.slice();
+      this.held = held ? internal.normalizeRanges(held) : null;
+      this.appRanges = [];
+      if (this.held) {
+        this.ranges = this.held;
+        this.rangesObject = null;
+      }
+      this.mediaSource.replaying++;
+      if (start !== false) this.pump();
+    }
+
+    endReplay() {
+      this.hidden = null;
+      if (this.held) {
+        this.held = null;
+        this.ranges = this.appRanges;
+        this.rangesObject = null;
+        if (this.mediaSource.element) this.mediaSource.element.bufferedChanged();
+      }
+      this.mediaSource.replayEnded();
+      if (typeof this.onreplayed === 'function') this.onreplayed();
+    }
+
+    get replaying() {
+      return this.hidden !== null;
+    }
+
+    // Sends replay operations until an append is on the wire, then the page's pending append.
+    pump() {
+      const session = this.session;
+      if (!session || this.inFlight) return;
+      if (this.hidden) {
+        while (this.hidden.length && !this.inFlight) {
+          const op = this.hidden.shift();
+          if (op.bytes) {
+            this.inFlight = ++this.sequence;
+            session.append(this.id, this.inFlight, typeof op.bytes === 'function' ? op.bytes() : op.bytes);
+          } else {
+            this.mediaSource.post(Object.assign({}, op.message, { buffer: this.id }));
+          }
+        }
+        if (this.hidden.length || this.inFlight) return;
+        this.endReplay();
+      }
+      this.sendPendingAppend();
     }
 
     checkUsable(operation) {
@@ -335,13 +458,13 @@
       this.updating = true;
       this.pending = { kind: 'append', bytes, sequence: 0 };
       queueFire(this.surface, 'updatestart');
-      this.sendPendingAppend();
+      this.pump();
     }
 
     sendPendingAppend() {
       const pending = this.pending;
       const session = this.session;
-      if (!pending || pending.kind !== 'append' || pending.sequence || this.inFlight || !session) return;
+      if (!pending || pending.kind !== 'append' || pending.sequence || this.inFlight || this.hidden || !session) return;
       pending.sequence = ++this.sequence;
       this.inFlight = pending.sequence;
       const bytes = pending.bytes;
@@ -361,6 +484,7 @@
         throw new TypeError('Failed to ' + op + ': The end value provided (' + end + ') must be greater than the start value provided (' + start + ').');
       }
       this.mediaSource.reopenIfEnded();
+      if (this.held) this.held = subtractRange(this.held, start, end);
       this.updating = true;
       const request = this.session.nextRequest();
       this.pending = { kind: 'remove', request };
@@ -456,7 +580,13 @@
 
     updateRanges(ranges, full) {
       if (ranges !== undefined) {
-        this.ranges = internal.normalizeRanges(ranges);
+        const reported = internal.normalizeRanges(ranges);
+        if (this.held) {
+          this.appRanges = reported;
+          this.ranges = internal.normalizeRanges(this.held.concat(reported));
+        } else {
+          this.ranges = reported;
+        }
         this.rangesObject = null;
       }
       if (typeof full === 'boolean') this.full = full;
@@ -483,8 +613,12 @@
           queueFire(this.surface, 'updateend');
           if (this.mediaSource.element) this.mediaSource.element.dataAppended();
         }
+      } else if (failed && this.hidden) {
+        // Media the page appended before does not decode in the application.
+        this.endReplay();
+        this.mediaSource.runEndOfStream('decode');
       }
-      this.sendPendingAppend();
+      this.pump();
     }
 
     onRemoved(message) {
@@ -511,6 +645,11 @@
       this.removed = true;
       this.updating = false;
       this.pending = null;
+      if (this.hidden) {
+        this.hidden = null;
+        this.held = null;
+        this.mediaSource.replayEnded();
+      }
       const session = this.session;
       if (session) session.unregisterBuffer(this);
     }
@@ -597,6 +736,14 @@
   internal.revokeObjectUrl = (url) => sourcesByUrl.delete(String(url));
   internal.mediaSourceForUrl = (url) => sourcesByUrl.get(String(url)) || null;
   internal.mediaSourceCore = (surface) => mediaSources.get(surface) || null;
+  internal.sourceBufferCore = (surface) => sourceBuffers.get(surface) || null;
+  // A source core over another object, such as a native MediaSource whose members the takeover shim
+  // diverts: the remote MediaSource and SourceBuffer members then work on that object and its buffers.
+  internal.wrapMediaSource = function (surface, factory) {
+    const core = new MediaSourceCore(surface, factory);
+    mediaSources.set(surface, core);
+    return core;
+  };
 
   R.MediaSource = MediaSource;
   R.SourceBuffer = SourceBuffer;

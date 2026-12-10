@@ -23,7 +23,11 @@ public partial class ShellView
 {
     private BackGesture? backGesture;
 
-    public bool TryBeginPredictiveBack(bool fromRightEdge = false)
+    /// <summary>
+    /// Starts previewing the next back action. <paramref name="slideOnly"/> limits it to the back
+    /// actions whose pages slide sideways, and reports whether that preview is following progress.
+    /// </summary>
+    public bool TryBeginPredictiveBack(bool fromRightEdge = false, bool slideOnly = false)
     {
         CancelPredictiveBack();
         if (Shell is not { } shell || !CanPreviewBack(shell) || PageHost.IsTransitioning ||
@@ -32,39 +36,55 @@ public partial class ShellView
 
         MasterDetailView.BackPreview? detail = null;
         ShellViewModel.BackNavigation? navigation = null;
-        if (shell.CurrentPage is IInPageBackHandler { CanHandleBack: true } handler)
+
+        // The settings sheet covers the page, so only its own open section goes back while it is up.
+        IInPageBackHandler? inPage = shell.IsSettingsSheetOpen ? shell.SettingsSheet : shell.CurrentPage as IInPageBackHandler;
+        if (inPage is { CanHandleBack: true } handler)
         {
             if (fromRightEdge || !handler.CanPreviewBack)
                 return false;
-            Visual root = shell.ShowLibraryPager ? LibraryPagerHost : PageHost;
+            Visual root = shell.IsSettingsSheetOpen ? SettingsSheetView : shell.ShowLibraryPager ? LibraryPagerHost : PageHost;
             detail = root.GetVisualDescendants().OfType<MasterDetailView>()
                 .Select(view => view.BeginBackPreview(handler)).FirstOrDefault(preview => preview is not null);
             if (detail is null)
                 return false;
+        }
+        else if (shell.IsSettingsSheetOpen)
+        {
+            return false;
         }
         else
         {
             navigation = shell.PrepareBackNavigation();
             if (navigation is null)
                 return false;
-            if (navigation.Transition is NoPageTransition or EntrancePageTransition || shell.ShowLibraryPager && navigation.UsesLibraryPager)
+            if (navigation.Transition is NoPageTransition or EntrancePageTransition || shell.ShowLibraryPager && navigation.UsesLibraryPager ||
+                slideOnly && navigation.Transition is not SlidePageTransition)
             {
                 navigation.Dispose();
                 return false;
             }
         }
 
-        backGesture = new BackGesture(this, shell, navigation, detail, fromRightEdge);
+        backGesture = new BackGesture(this, shell, navigation, detail, fromRightEdge, slideOnly);
         backGesture.Start();
         if (backGesture.WasDeclined)
         {
             backGesture = null;
             return false;
         }
+        if (slideOnly && !backGesture.IsPreviewing)
+        {
+            CancelPredictiveBack();
+            return false;
+        }
         return true;
     }
 
     public void UpdatePredictiveBack(double progress) => backGesture?.Update(progress);
+
+    /// <summary>How far the previewed page travels between the two ends of the progress, or 0 without a preview.</summary>
+    private double PredictiveBackTravel => backGesture?.Travel ?? 0;
 
     public async Task CompletePredictiveBackAsync(bool commit)
     {
@@ -117,6 +137,7 @@ public partial class ShellView
         private readonly List<Visual> ancestors;
         private readonly bool fromPager;
         private readonly bool fromRightEdge;
+        private readonly bool slideOnly;
         private PageTransitionHost.ContentPreview? content;
         private ConnectedPageTransition? connected;
         private PageTransitionSession? session;
@@ -127,13 +148,14 @@ public partial class ShellView
         private bool committing;
 
         internal BackGesture(ShellView owner, ShellViewModel shell, ShellViewModel.BackNavigation? navigation,
-            MasterDetailView.BackPreview? detail, bool fromRightEdge)
+            MasterDetailView.BackPreview? detail, bool fromRightEdge, bool slideOnly)
         {
             this.owner = owner;
             this.shell = shell;
             this.navigation = navigation;
             this.detail = detail;
             this.fromRightEdge = fromRightEdge;
+            this.slideOnly = slideOnly;
             source = shell.CurrentPage;
             fromPager = shell.ShowLibraryPager;
             token = cancellation.Token;
@@ -151,6 +173,8 @@ public partial class ShellView
             (navigation?.IsCurrent ?? detail?.IsCurrent ?? false) && content?.IsDisposed != true;
 
         internal bool WasDeclined { get; private set; }
+        internal bool IsPreviewing => !disposed && session is not null;
+        internal double Travel => IsPreviewing ? session!.Travel : 0;
 
         internal void Start() => ready = PrepareAsync();
 
@@ -174,6 +198,11 @@ public partial class ShellView
                         source, navigation.To, navigation.Transition) ??
                         ArtworkPageTransition.Create(owner.ShellRoot, source, navigation.To, navigation.Transition);
                     owner.connectedTransition = connected;
+                    if (slideOnly && connected is not null)
+                    {
+                        Dispose();
+                        return;
+                    }
                     if (fromRightEdge && connected is null && navigation.Transition is SlidePageTransition)
                     {
                         Decline();

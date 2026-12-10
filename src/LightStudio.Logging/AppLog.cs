@@ -25,11 +25,13 @@ public enum AppLogLevel
 public static class AppLog
 {
     private const long MaximumFileBytes = 10 * 1024 * 1024;
+    private const long RotationRetryBytes = 1024 * 1024;
     private const int RetainedFileCount = 3;
 
     private static readonly object Gate = new();
     private static StreamWriter? fileWriter;
     private static string? currentFilePath;
+    private static long rotationLength = MaximumFileBytes;
     private static bool consoleEnabled;
     private static AppLogLevel minimumLevel = AppLogLevel.Information;
     private static int exceptionHandlersAttached;
@@ -199,15 +201,7 @@ public static class AppLog
             return;
         }
 
-        string line = string.Create(
-            CultureInfo.InvariantCulture,
-            $"{DateTimeOffset.UtcNow:O} [{Abbreviation(level)}] [{Sanitize(category)}] " +
-            $"[thread:{Environment.CurrentManagedThreadId}] {Sanitize(message)}");
-        if (exception is not null)
-        {
-            line += Environment.NewLine + exception;
-        }
-
+        string line = FormatLine(level, category, message, exception);
         lock (Gate)
         {
             if (consoleEnabled)
@@ -230,7 +224,7 @@ public static class AppLog
             try
             {
                 fileWriter.WriteLine(line);
-                if (fileWriter.BaseStream.Length >= MaximumFileBytes)
+                if (fileWriter.BaseStream.Length >= rotationLength)
                 {
                     DisposeFileWriter(clearPath: false);
                     OpenFileWriter();
@@ -254,18 +248,59 @@ public static class AppLog
         }
     }
 
+    private static string FormatLine(AppLogLevel level, string category, string message, Exception? exception)
+    {
+        string line = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{DateTimeOffset.UtcNow:O} [{Abbreviation(level)}] [{Sanitize(category)}] " +
+            $"[thread:{Environment.CurrentManagedThreadId}] {Sanitize(message)}");
+        if (exception is not null)
+        {
+            line += Environment.NewLine + Describe(exception);
+        }
+
+        return line;
+    }
+
+    private static string Describe(Exception exception)
+    {
+        try
+        {
+            return exception.ToString();
+        }
+        catch (Exception formatError)
+        {
+            return $"{exception.GetType().FullName} (its description threw {formatError.GetType().FullName})";
+        }
+    }
+
     private static void OpenFileWriter()
     {
         string path = currentFilePath
             ?? throw new InvalidOperationException("No log file path was configured.");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        RotateIfNeeded(path);
+        Exception? rotationError = null;
+        rotationLength = MaximumFileBytes;
+        try
+        {
+            RotateIfNeeded(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Open handles, such as a log export on Windows, can block renames; keep appending and retry later.
+            rotationError = exception;
+        }
 
         var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
         fileWriter = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
         {
             AutoFlush = true,
         };
+        if (rotationError is not null)
+        {
+            rotationLength = stream.Length + RotationRetryBytes;
+            fileWriter.WriteLine(FormatLine(AppLogLevel.Warning, "Logging", "Could not rotate the log file.", rotationError));
+        }
     }
 
     private static void RotateIfNeeded(string path)

@@ -27,12 +27,15 @@ internal sealed class BrowserVideoShaderPackageStore(string directory)
             if (!available)
                 return;
 
-            int size = await BlockStoreInterop.ReadBeginAsync(StoreId, SnapshotName);
+            int token = BlockStoreInterop.NextReadToken();
+            int size = await BlockStoreInterop.ReadBeginAsync(StoreId, SnapshotName, -1, token);
             if (size <= 0)
                 return;
 
             var data = new byte[size];
-            await BlockStoreInterop.ReadEndAsync(StoreId, SnapshotName, data);
+            if (!await BlockStoreInterop.ReadEndAsync(token, data))
+                return;
+
             Directory.CreateDirectory(directory);
             using var stream = new MemoryStream(data, writable: false);
             using var archive = new ZipArchive(stream, ZipArchiveMode.Read);

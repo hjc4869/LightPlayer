@@ -132,7 +132,7 @@ internal sealed class MergeSession<TSource, TOutput> : IUnifiedQuerySession
     private readonly int pageSize;
     private readonly bool suppressDuplicates;
     private readonly Dictionary<string, DuplicateOwner> duplicateOwners = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, EmittedDuplicate> emittedDuplicates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<EmittedDuplicate>> emittedDuplicates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<RankedSourceItem<TSource>>> emittedGroups = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> emittedIdentities = new(StringComparer.Ordinal);
     private readonly List<UnifiedVisibilityRemoval> pendingRemovals = [];
@@ -450,11 +450,11 @@ internal sealed class MergeSession<TSource, TOutput> : IUnifiedQuerySession
         if (!duplicateOwners.TryGetValue(key, out var owner) || item.Priority < owner.Priority)
         {
             duplicateOwners[key] = new DuplicateOwner(item.SourceId, item.Priority);
-            if (emittedDuplicates.TryGetValue(key, out var emitted) &&
-                emitted.SourceId != item.SourceId && item.Priority < emitted.Priority)
+            if (emittedDuplicates.TryGetValue(key, out var emitted))
             {
-                pendingRemovals.Add(emitted.Removal);
-                emittedDuplicates.Remove(key);
+                bool Superseded(EmittedDuplicate copy) => copy.SourceId != item.SourceId && item.Priority < copy.Priority;
+                pendingRemovals.AddRange(emitted.Where(Superseded).Select(copy => copy.Removal));
+                emitted.RemoveAll(Superseded);
             }
         }
     }
@@ -464,10 +464,12 @@ internal sealed class MergeSession<TSource, TOutput> : IUnifiedQuerySession
         var item = group[0];
         if (suppressDuplicates && duplicateKey?.Invoke(item.Value) is { } key)
         {
-            emittedDuplicates[key] = new EmittedDuplicate(
-                item.SourceId,
-                item.Priority,
-                visibilityRemoval(item));
+            if (!emittedDuplicates.TryGetValue(key, out var copies))
+            {
+                emittedDuplicates[key] = copies = [];
+            }
+
+            copies.Add(new EmittedDuplicate(item.SourceId, item.Priority, visibilityRemoval(item)));
         }
 
         if (groupKey?.Invoke(item.Value) is { } groupIdentity)
@@ -481,7 +483,11 @@ internal sealed class MergeSession<TSource, TOutput> : IUnifiedQuerySession
 
     private void ThrowIfInvalidated()
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        if (disposed)
+        {
+            throw new UnifiedQueryInvalidatedException("The unified page cursor has expired.");
+        }
+
         if (registry.DefinitionsGeneration != snapshot.DefinitionsGeneration ||
             registry.PriorityGeneration != snapshot.PriorityGeneration ||
             registry.CatalogGeneration != snapshot.CatalogGeneration)
@@ -490,10 +496,13 @@ internal sealed class MergeSession<TSource, TOutput> : IUnifiedQuerySession
         }
     }
 
+    /// <summary>
+    /// Retires the session. The consumer gate stays usable so a read still running or waiting on it
+    /// finishes, and the next read reports the cursor as expired.
+    /// </summary>
     public void Dispose()
     {
         disposed = true;
-        consumer.Dispose();
     }
 
     private sealed class SourceState(ILibrarySource source, int priority)

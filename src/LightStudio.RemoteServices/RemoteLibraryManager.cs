@@ -27,6 +27,9 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
 
     private readonly object gate = new();
+
+    /// <summary>Orders source additions, removals, and updates reaching the registry; taken before <see cref="gate"/>.</summary>
+    private readonly object sourcesGate = new();
     private readonly IKeyValueStore deviceState;
     private readonly Func<RemoteLibraryDefinition, IMediaBlockStore> blockStoreFactory;
     private readonly Func<RemoteLibraryDefinition, RemoteImageCache?> imageCacheFactory;
@@ -277,6 +280,10 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
             }
             catch (Exception exception) when (allowOffline && exception is not OperationCanceledException)
             {
+                AppLog.Warning(
+                    "Remote.Library",
+                    $"Could not authenticate remote library {definition.Id}; saving it offline.",
+                    exception);
                 definition = definition with { Token = string.Empty };
             }
         }
@@ -383,7 +390,12 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
             throw new NotSupportedException("This remote library uses browser or API-key authentication.");
         }
 
-        var token = await RequestTokenAsync(definition, username, password, cancellationToken).ConfigureAwait(false);
+        string token;
+        using (var client = createClient(definition, null))
+        {
+            token = await RequestTokenAsync(client, username, password, cancellationToken).ConfigureAwait(false);
+        }
+
         var updated = definition with
         {
             Token = token,
@@ -500,21 +512,27 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
     public void Remove(LibrarySourceId sourceId, bool deleteCaches)
     {
         RemoteLibraryDefinition? removed;
-        lock (gate)
+        lock (sourcesGate)
         {
-            ThrowIfDisposed();
-            var index = definitions.FindIndex(definition => definition.Id == sourceId);
-            if (index < 0)
+            RemoteLibrarySource[] remaining;
+            lock (gate)
             {
-                return;
+                ThrowIfDisposed();
+                var index = definitions.FindIndex(definition => definition.Id == sourceId);
+                if (index < 0)
+                {
+                    return;
+                }
+
+                removed = definitions[index];
+                definitions.RemoveAt(index);
+                sources.Remove(sourceId);
+                sessionPasswords.Remove(sourceId);
+                SaveDefinitionsLocked();
+                remaining = definitions.Select(item => sources[item.Id]).ToArray();
             }
 
-            removed = definitions[index];
-            definitions.RemoveAt(index);
-            sources.Remove(sourceId);
-            sessionPasswords.Remove(sourceId);
-            SaveDefinitionsLocked();
-            registry.ReplaceRemoteSources(definitions.Select(item => sources[item.Id]).ToArray());
+            registry.ReplaceRemoteSources(remaining);
         }
 
         RemoveRemoteRefresh(sourceId);
@@ -859,7 +877,7 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
         }
 
         if (definition.Token.Length > 0 &&
-            await RefreshTokenAsync(definition, cancellationToken).ConfigureAwait(false) is { } refreshed)
+            await RefreshTokenAsync(probe, definition.Token, cancellationToken).ConfigureAwait(false) is { } refreshed)
         {
             return definition with { Token = refreshed };
         }
@@ -867,7 +885,7 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
         if (definition.Username.Length > 0 && definition.Password.Length > 0)
         {
             var token = await RequestTokenAsync(
-                definition,
+                probe,
                 definition.Username,
                 definition.Password,
                 cancellationToken).ConfigureAwait(false);
@@ -950,15 +968,15 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
     /// Exchanges the stored token for one with a fresh expiry, so a library in regular use never has
     /// to sign in again. Null when the server no longer accepts the token.
     /// </summary>
-    private async Task<string?> RefreshTokenAsync(
-        RemoteLibraryDefinition definition,
+    private static async Task<string?> RefreshTokenAsync(
+        RemoteApiClient client,
+        string token,
         CancellationToken cancellationToken)
     {
-        using var client = createClient(definition, definition.Token);
         try
         {
             var result = await client
-                .PostAsync<RemoteLoginResult>(RemoteApiDefaults.RefreshPath, cancellationToken)
+                .PostAsync<RemoteLoginResult>(RemoteApiDefaults.RefreshPath, token, cancellationToken)
                 .ConfigureAwait(false);
             return string.IsNullOrEmpty(result.Token)
                 ? throw new InvalidOperationException("The server did not return a session token.")
@@ -971,13 +989,12 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
         }
     }
 
-    private async Task<string> RequestTokenAsync(
-        RemoteLibraryDefinition definition,
+    private static async Task<string> RequestTokenAsync(
+        RemoteApiClient client,
         string username,
         string password,
         CancellationToken cancellationToken)
     {
-        using var client = createClient(definition, null);
         var result = await client.PostAsync<RemoteLoginRequest, RemoteLoginResult>(
             RemoteApiDefaults.LoginPath,
             new RemoteLoginRequest(username, password),
@@ -1067,29 +1084,43 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
 
     private RemoteLibrarySource CommitDefinition(RemoteLibraryDefinition definition, bool persist = true)
     {
-        lock (gate)
+        lock (sourcesGate)
         {
-            ThrowIfDisposed();
-            var index = definitions.FindIndex(item => item.Id == definition.Id);
             RemoteLibrarySource source;
-            if (index < 0)
+            RemoteLibrarySource[]? added = null;
+            var reconnect = false;
+            lock (gate)
             {
-                definitions.Add(definition);
-                source = CreateSource(definition, refreshOnConnect: true);
-                sources.Add(definition.Id, source);
-                registry.ReplaceRemoteSources(definitions.Select(item => sources[item.Id]).ToArray());
+                ThrowIfDisposed();
+                var index = definitions.FindIndex(item => item.Id == definition.Id);
+                if (index < 0)
+                {
+                    definitions.Add(definition);
+                    source = CreateSource(definition, refreshOnConnect: true);
+                    sources.Add(definition.Id, source);
+                    added = definitions.Select(item => sources[item.Id]).ToArray();
+                }
+                else
+                {
+                    definitions[index] = definition;
+                    source = sources[definition.Id];
+                    reconnect = source.UpdateDefinition(definition);
+                }
+
+                if (persist)
+                {
+                    SaveDefinitionsLocked();
+                }
+            }
+
+            if (added is not null)
+            {
+                registry.ReplaceRemoteSources(added);
             }
             else
             {
-                definitions[index] = definition;
-                source = sources[definition.Id];
-                source.UpdateDefinition(definition);
+                source.CompleteDefinitionUpdate(reconnect);
                 registry.NotifyDefinitionChanged(definition.Id);
-            }
-
-            if (persist)
-            {
-                SaveDefinitionsLocked();
             }
 
             return source;
@@ -1142,21 +1173,14 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
         attempt.Cancel();
         if (completed == work)
         {
-            ObserveFault(expiry);
+            RemoteRetryPolicy.Observe(expiry);
             return await work.ConfigureAwait(false);
         }
 
-        ObserveFault(work);
+        RemoteRetryPolicy.Observe(work);
         cancellationToken.ThrowIfCancellationRequested();
         throw new TimeoutException($"The remote server did not respond within {ProbeTimeout.TotalSeconds:0} seconds.");
     }
-
-    private static void ObserveFault(Task task) =>
-        _ = task.ContinueWith(
-            static completed => _ = completed.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
 
     private static bool SameConnectionIdentity(
         RemoteLibraryDefinition first,
@@ -1423,7 +1447,7 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
                     server.Token ?? string.Empty)).ToArray();
             }
 
-            var migrated = legacy.Select(server => NormalizeDefinition(MigrateLegacyDefinition(
+            var migrated = SanitizeLoaded(legacy.Select(server => MigrateLegacyDefinition(
                 new LegacyRemoteLibraryDefinition(
                     default,
                     server.Name,
@@ -1434,12 +1458,13 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
                     server.Password,
                     LoadMusic: true,
                     LoadVideo: true,
-                    StorageKey: server.Id)))).ToList();
+                    StorageKey: server.Id))));
             SaveMigratedDefinitions(migrated, LegacyServersKey);
             return migrated;
         }
-        catch (JsonException)
+        catch (JsonException exception)
         {
+            AppLog.Warning("Remote.Library", "Invalid remote library definitions; ignoring them.", exception);
             return [];
         }
     }
@@ -1500,8 +1525,9 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
                 : JsonSerializer.Deserialize(json, RemoteStateJsonContext.Default.LibraryVisibilitySettings)
                     ?? new LibraryVisibilitySettings();
         }
-        catch (JsonException)
+        catch (JsonException exception)
         {
+            AppLog.Warning("Remote.Library", "Invalid library visibility settings; using defaults.", exception);
             return new LibraryVisibilitySettings();
         }
     }
@@ -1721,6 +1747,7 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            AppLog.Warning("Remote.Library", $"Could not delete the removed library folder '{path}'.", exception);
         }
     }
 
@@ -1738,14 +1765,17 @@ public sealed class RemoteLibraryManager : IRemoteLibraryManager
 
     public void Dispose()
     {
-        lock (gate)
+        lock (sourcesGate)
         {
-            if (disposed)
+            lock (gate)
             {
-                return;
-            }
+                if (disposed)
+                {
+                    return;
+                }
 
-            disposed = true;
+                disposed = true;
+            }
         }
 
         if (localScanService is not null)
@@ -1875,19 +1905,27 @@ internal sealed class RemoteLibrarySource : ILibrarySource
         return cancellationToken.CanBeCanceled ? pending.WaitAsync(cancellationToken) : pending;
     }
 
-    public void UpdateDefinition(RemoteLibraryDefinition updated)
+    /// <summary>
+    /// Stores <paramref name="updated"/> and returns whether the connection has to be replaced; the
+    /// caller then passes that to <see cref="CompleteDefinitionUpdate"/>.
+    /// </summary>
+    public bool UpdateDefinition(RemoteLibraryDefinition updated)
     {
-        bool reconnect;
         lock (gate)
         {
-            reconnect = !SameEndpointAndCredentials(definition, updated);
+            var reconnect = !SameEndpointAndCredentials(definition, updated);
             definition = updated;
             if (reconnect)
             {
                 refreshOnNextConnection = true;
             }
-        }
 
+            return reconnect;
+        }
+    }
+
+    public void CompleteDefinitionUpdate(bool reconnect)
+    {
         if (reconnect)
         {
             ResetConnection();

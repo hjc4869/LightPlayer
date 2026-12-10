@@ -31,6 +31,4 @@ internal sealed class AssDialogue
 
     /// <summary>Order within the file, used to keep same-layer events stacked deterministically.</summary>
     public int Index { get; internal set; }
-
-    public bool IsActiveAt(TimeSpan time) => time >= Start && time < End;
 }

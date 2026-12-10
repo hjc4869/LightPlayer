@@ -70,8 +70,9 @@ internal static class VideoPhotoColor
 
     public const string MainOutput = """
         float4 main(float2 coord) {
-            float opacity = clamp(float(source.eval(coord).a), 0.0, 1.0);
-            float3 scene = opacity > 0.0 ? scaleScene(coord) / opacity : float3(0.0);
+            float4 sample = scaleSceneRgba(coord);
+            float opacity = clamp(sample.a, 0.0, 1.0);
+            float3 scene = opacity > 0.0 ? sample.rgb / opacity : float3(0.0);
             return float4(encodeOutput(fitRange(convertGamut(scene)), coord) * opacity, opacity);
         }
         """;

@@ -28,6 +28,9 @@
     const dirtyTabs = new Set();
     let dirtyWorkers = false;
     let flushTimer = null;
+    // Tabs and frames cleared before the stored records were restored: tabId -> null for the whole
+    // tab, or a Set of frame ids. Their stored records are dropped on restore.
+    let cleared = new Map();
 
     const restored = restore();
 
@@ -36,10 +39,21 @@
             const stored = await api.storage.session.get(null);
             for (const [key, value] of Object.entries(stored)) {
                 if (key === workersKey) {
+                    const current = workers;
                     workers = new Map(Object.entries(value));
+                    for (const [origin, records] of current) {
+                        workers.set(origin, trim([...(workers.get(origin) ?? []), ...records]));
+                    }
                 } else if (key.startsWith(tabKeyPrefix)) {
                     const tabId = Number(key.slice(tabKeyPrefix.length));
+                    const tombstone = cleared.get(tabId);
+                    if (tombstone === null) {
+                        continue;
+                    }
                     const frames = new Map(Object.entries(value).map(([frameId, records]) => [Number(frameId), records]));
+                    for (const frameId of tombstone ?? []) {
+                        frames.delete(frameId);
+                    }
                     const current = tabs.get(tabId);
                     if (current) {
                         // Requests recorded since this context started are newer than the stored ones.
@@ -52,6 +66,25 @@
             }
         } catch (error) {
             console.error('Light Media Center: restoring request records failed', error);
+        } finally {
+            cleared = null;
+        }
+    }
+
+    // Forgets the records of a tab, or of one frame when frameId is given.
+    function clear(tabId, frameId = null) {
+        if (cleared) {
+            const tombstone = cleared.get(tabId);
+            if (frameId === null) {
+                cleared.set(tabId, null);
+            } else if (tombstone !== null) {
+                cleared.set(tabId, (tombstone ?? new Set()).add(frameId));
+            }
+        }
+        const removed = frameId === null ? tabs.delete(tabId) : !!tabs.get(tabId)?.delete(frameId);
+        if (removed || cleared) {
+            dirtyTabs.add(tabId);
+            scheduleFlush();
         }
     }
 
@@ -230,18 +263,7 @@
         if (details.tabId < 0) {
             return;
         }
-        if (details.type === 'main_frame') {
-            if (tabs.delete(details.tabId)) {
-                dirtyTabs.add(details.tabId);
-                scheduleFlush();
-            }
-        } else {
-            const frames = tabs.get(details.tabId);
-            if (frames?.delete(details.frameId)) {
-                dirtyTabs.add(details.tabId);
-                scheduleFlush();
-            }
-        }
+        clear(details.tabId, details.type === 'main_frame' ? null : details.frameId);
     }
 
     function onRequestDone(details) {
@@ -249,10 +271,7 @@
     }
 
     function onTabRemoved(tabId) {
-        if (tabs.delete(tabId)) {
-            dirtyTabs.add(tabId);
-            scheduleFlush();
-        }
+        clear(tabId);
     }
 
     const filter = { urls: ['<all_urls>'], types: ['media', 'xmlhttprequest'] };

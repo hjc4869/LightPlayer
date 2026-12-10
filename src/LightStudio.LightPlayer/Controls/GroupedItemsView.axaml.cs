@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using Avalonia;
@@ -54,6 +55,7 @@ public partial class GroupedItemsView : UserControl
         AvaloniaProperty.Register<GroupedItemsView, SelectionItemModel?>(nameof(SelectedItem),
             defaultBindingMode: BindingMode.TwoWay);
 
+    private readonly Stack<Visual> nameSearch = new();
     private GroupedItemsModel? observed;
     private Vector savedOffset;
     private bool initialized;
@@ -137,7 +139,7 @@ public partial class GroupedItemsView : UserControl
             {
                 if (!container.IsVisible || ItemsHost.ItemFromContainer(container) is not SelectionItemModel || container.Bounds.Width <= 0)
                     continue;
-                var target = container.GetVisualDescendants().OfType<Control>().FirstOrDefault(control => control.Name == name);
+                var target = FindDescendant(container, name);
                 if (target is null || target.Bounds.Width <= 0 ||
                     target.TranslatePoint(default, container) is not { } left ||
                     target.TranslatePoint(new Point(target.Bounds.Width, 0), container) is not { } right)
@@ -148,6 +150,26 @@ public partial class GroupedItemsView : UserControl
         }
         SetAndRaise(ActualHeaderPaddingProperty, ref actualHeaderPadding, padding);
         UpdatePickerInsets();
+    }
+
+    // The first descendant with the name in visual tree order.
+    private Control? FindDescendant(Visual root, string name)
+    {
+        nameSearch.Push(root);
+        while (nameSearch.TryPop(out var visual))
+        {
+            if (visual != root && visual is Control { Name: { } current } control && current == name)
+            {
+                nameSearch.Clear();
+                return control;
+            }
+            if (visual.GetVisualChildren() is IReadOnlyList<Visual> children)
+            {
+                for (var index = children.Count - 1; index >= 0; index--)
+                    nameSearch.Push(children[index]);
+            }
+        }
+        return null;
     }
 
     private void UpdatePickerInsets()

@@ -83,6 +83,7 @@ public sealed class AppDelegate : AvaloniaAppDelegate<App>
         PlatformServices.ObserveDeviceRegions = IosDeviceRegions.Observe;
         PlatformServices.PictureInPicture = new IosPictureInPictureHost();
         PlatformServices.UsesTouchChrome = true;
+        PlatformServices.SupportsBackSwipe = true;
 
 #if LMR_AVALONIA_FORK
         PlatformServices.SupportsAdvancedColorOutput = true;

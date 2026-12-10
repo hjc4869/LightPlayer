@@ -372,7 +372,7 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
         }
 
         TimeSpan duration = format->duration != AV_NOPTS_VALUE && format->duration > 0
-            ? TimeSpan.FromSeconds(format->duration / (double)AV_TIME_BASE)
+            ? Utils.SecondsToTimeSpan(format->duration / (double)AV_TIME_BASE)
             : TimeSpan.Zero;
 
         CanSeek = (format->ctx_flags & AVFMTCTX_UNSEEKABLE) == 0 &&
@@ -512,8 +512,8 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
             ReadMetadata(chapter->metadata).TryGetValue("title", out string title);
             chapters.Add(new MediaChapter(
                 i,
-                TimeSpan.FromSeconds(Math.Max(0, start)),
-                TimeSpan.FromSeconds(Math.Max(0, end)),
+                Utils.SecondsToTimeSpan(Math.Max(0, start)),
+                Utils.SecondsToTimeSpan(Math.Max(0, end)),
                 title));
         }
 
@@ -552,7 +552,7 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
             : null;
 
         TimeSpan streamDuration = stream->duration != AV_NOPTS_VALUE && stream->duration > 0
-            ? TimeSpan.FromSeconds(stream->duration * Utils.RationalToDouble(stream->time_base))
+            ? Utils.SecondsToTimeSpan(stream->duration * Utils.RationalToDouble(stream->time_base))
             : TimeSpan.Zero;
 
         VideoDisplayMatrix.Read(par, out int rotation, out bool mirrorHorizontally);
@@ -684,7 +684,9 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
         else
             AudioStreamIndex = -1;
 
-        if (format->streams[streamIndex]->codecpar->codec_type != AVMediaType.AVMEDIA_TYPE_VIDEO)
+        if (format->streams[streamIndex]->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_VIDEO)
+            VideoStreamIndex = streamIndex;
+        else
             VideoStreamIndex = -1;
     }
 

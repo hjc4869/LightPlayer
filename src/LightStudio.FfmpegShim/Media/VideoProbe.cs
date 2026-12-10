@@ -5,6 +5,7 @@ using LightMediaRenderer.Contracts;
 using LightStudio.FfmpegShim.Decoding;
 using LightStudio.FfmpegShim.Demuxing;
 using LightStudio.FfmpegShim.Interop;
+using LightStudio.Logging;
 using LightStudio.NativeBindings.Types;
 using static LightStudio.FfmpegShim.Ffmpeg;
 
@@ -261,7 +262,7 @@ public static unsafe partial class VideoProbe
         AVCodecParameters* par = video->codecpar;
 
         TimeSpan duration = format->duration != AV_NOPTS_VALUE && format->duration > 0
-            ? TimeSpan.FromSeconds(format->duration / (double)AV_TIME_BASE)
+            ? Utils.SecondsToTimeSpan(format->duration / (double)AV_TIME_BASE)
             : TimeSpan.Zero;
 
         AVRational guessed = av_guess_frame_rate(format, video, null);
@@ -298,8 +299,16 @@ public static unsafe partial class VideoProbe
         if (!withPreview)
             return result;
 
-        return DecodePreview(format, video, videoIndex, result, previewPosition, maxPreviewDimension, retainPreviewFrame,
-            logTransferFunctions?.GetValueOrDefault(videoIndex)) ?? result;
+        try
+        {
+            return DecodePreview(format, video, videoIndex, result, previewPosition, maxPreviewDimension, retainPreviewFrame,
+                logTransferFunctions?.GetValueOrDefault(videoIndex)) ?? result;
+        }
+        catch (FfmpegException exception)
+        {
+            AppLog.Warning("FFmpeg.Decode", "Could not decode a video preview frame.", exception);
+            return result;
+        }
     }
 
     private static VideoProbeResult DecodePreview(
@@ -360,7 +369,8 @@ public static unsafe partial class VideoProbe
                 if (position <= TimeSpan.Zero)
                     return null;
 
-                avformat_seek_file(format, videoIndex, long.MinValue, long.MinValue, long.MaxValue, AVSEEK_FLAG_BACKWARD);
+                long start = video->start_time != AV_NOPTS_VALUE ? video->start_time : 0;
+                avformat_seek_file(format, videoIndex, long.MinValue, start, long.MaxValue, AVSEEK_FLAG_BACKWARD);
                 avcodec_flush_buffers(context);
                 enhancement?.Flush();
                 if (!TryDecodeForward(format, context, videoIndex, packet, frame, targetPts, enhancement))
@@ -387,7 +397,7 @@ public static unsafe partial class VideoProbe
                 {
                     if (logTransferFunction is not null)
                         VideoFrameMetadata.ApplyLogTransferFunction(retained, logTransferFunction);
-                    VideoFrame layer = enhancement?.Take(frame->pts);
+                    VideoFrame layer = enhancement?.Take(Timestamp(frame));
                     if (retained.DolbyVision.EnhancementLayerResidual)
                         retained.AttachEnhancementLayer(layer);
                     else
@@ -422,6 +432,12 @@ public static unsafe partial class VideoProbe
                     null,
                     null);
                 if (scaler == null)
+                    return null;
+                AVColorSpace colorSpace = frame->colorspace == AVColorSpace.AVCOL_SPC_UNSPECIFIED
+                    ? video->codecpar->color_space : frame->colorspace;
+                AVColorRange range = frame->color_range == AVColorRange.AVCOL_RANGE_UNSPECIFIED
+                    ? video->codecpar->color_range : frame->color_range;
+                if (VideoFrameMetadata.ConfigureScaler(scaler, (AVPixelFormat)frame->format, colorSpace, range, frame->height) < 0)
                     return null;
 
                 int stride = targetWidth * 4;
@@ -595,6 +611,10 @@ public static unsafe partial class VideoProbe
         return target;
     }
 
+    /// <summary>The time the Dolby Vision enhancement decoder files its layers under.</summary>
+    private static long Timestamp(AVFrame* frame) =>
+        frame->best_effort_timestamp != AV_NOPTS_VALUE ? frame->best_effort_timestamp : frame->pts;
+
     /// <summary>True when the decoder reconstructed the frame without falling back to concealment.</summary>
     private static bool IsIntact(AVFrame* frame)
         => frame->decode_error_flags == 0 && (frame->flags & AV_FRAME_FLAG_CORRUPT) == 0;
@@ -693,7 +713,7 @@ public static unsafe partial class VideoProbe
                     // running out before the target does not turn a successful decode into an
                     // empty frame.
                     if (latest->width > 0)
-                        enhancement?.Take(latest->pts)?.Release();
+                        enhancement?.Take(Timestamp(latest))?.Release();
                     av_frame_unref(latest);
                     av_frame_move_ref(latest, frame);
                 }

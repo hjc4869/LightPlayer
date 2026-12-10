@@ -95,8 +95,13 @@
 
         <!-- Items / empty state -->
         <Panel>
-            <ScrollViewer IsVisible="{Binding ShowContent}" Margin="10,0,10,0">
-                <ItemsControl ItemsSource="{Binding Rows}">
+            <ScrollViewer IsVisible="{Binding ShowContent}">
+                <ItemsControl ItemsSource="{Binding Rows}" Margin="10,0,10,0">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <controls:NestedFocusVirtualizingStackPanel Orientation="Vertical" />
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
                     <ItemsControl.ItemTemplate>
                         <DataTemplate x:DataType="models:TrackRowModel">
                             <controls:SelectionItem>

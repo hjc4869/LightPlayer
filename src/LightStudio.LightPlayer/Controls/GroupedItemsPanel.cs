@@ -35,6 +35,8 @@ public sealed class GroupedItemsPanel : VirtualizingPanel
     private readonly Dictionary<Control, int> indices = [];
     private readonly Dictionary<(object Key, Type Type, bool Folder), Stack<Control>> pool = [];
     private readonly HashSet<Control> anchors = [];
+    private readonly List<int> outside = [];
+    private Control[]? realizedContainers;
     private IScrollAnchorProvider? anchorProvider;
     private GroupedItemsModel? source;
     private IDataTemplate? currentTemplate;
@@ -68,6 +70,9 @@ public sealed class GroupedItemsPanel : VirtualizingPanel
     public bool IsList { get => GetValue(IsListProperty); set => SetValue(IsListProperty, value); }
     public bool FoldersAsList { get => GetValue(FoldersAsListProperty); set => SetValue(FoldersAsListProperty, value); }
     public Thickness ContentInset { get => GetValue(ContentInsetProperty); set => SetValue(ContentInsetProperty, value); }
+
+    /// <summary>Number of items in the current viewport plus its row buffer.</summary>
+    internal int RealizationWindowSize { get; private set; } = 1;
 
     public Rect GetItemBounds(int index)
     {
@@ -104,6 +109,7 @@ public sealed class GroupedItemsPanel : VirtualizingPanel
         if (ItemsControl?.ItemsSource is not GroupedItemsModel model || model.Count == 0)
         {
             RecycleOutside(-1, -1);
+            RealizationWindowSize = 1;
             return default;
         }
         var availableWidth = double.IsFinite(availableSize.Width) ? Math.Max(1, availableSize.Width) : Math.Max(1, MinItemWidth);
@@ -163,6 +169,7 @@ public sealed class GroupedItemsPanel : VirtualizingPanel
             LayoutUpdated += RestoreScrollPosition;
         }
         GetVisibleRange(visible, out var first, out var last);
+        RealizationWindowSize = last - first + 1;
         RecycleOutside(first, last);
         for (var index = first; index <= last; index++)
         {
@@ -244,20 +251,28 @@ public sealed class GroupedItemsPanel : VirtualizingPanel
         }
         generator.ItemContainerPrepared(container, item, index);
         realized.Add(index, new RealizedItem(container, item, poolKey));
+        realizedContainers = null;
         indices.Add(container, index);
         return container;
     }
 
     private void RecycleOutside(int first, int last)
     {
-        foreach (var index in realized.Keys.Where(index => index < first || index > last).ToArray())
+        foreach (var index in realized.Keys)
+        {
+            if (index < first || index > last)
+                outside.Add(index);
+        }
+        foreach (var index in outside)
             Recycle(index);
+        outside.Clear();
     }
 
     private void Recycle(int index)
     {
         var entry = realized[index];
         realized.Remove(index);
+        realizedContainers = null;
         indices.Remove(entry.Control);
         if (anchors.Remove(entry.Control))
             anchorProvider?.UnregisterAnchorCandidate(entry.Control);
@@ -302,6 +317,7 @@ public sealed class GroupedItemsPanel : VirtualizingPanel
         ClearContainers();
         layoutKey = null;
         source = null;
+        RealizationWindowSize = 1;
     }
 
     private void ClearContainers()
@@ -364,7 +380,9 @@ public sealed class GroupedItemsPanel : VirtualizingPanel
 
     protected override Control? ContainerFromIndex(int index) => realized.GetValueOrDefault(index)?.Control;
     protected override int IndexFromContainer(Control container) => indices.GetValueOrDefault(container, -1);
-    protected override IEnumerable<Control>? GetRealizedContainers() => realized.Values.Select(item => item.Control).ToArray();
+    // The snapshot is kept until a container is realized or recycled.
+    protected override IEnumerable<Control>? GetRealizedContainers() =>
+        realizedContainers ??= realized.Values.Select(item => item.Control).ToArray();
 
     protected override Control? ScrollIntoView(int index)
     {

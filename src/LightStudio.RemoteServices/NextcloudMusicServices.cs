@@ -38,6 +38,7 @@ internal sealed class NextcloudMusicCatalog
         this.client = client;
         this.save = save;
         this.albumGrouping = albumGrouping;
+        client.RememberSongs(initialState.Songs);
         snapshot = new NextcloudMusicSnapshot(
             initialState.Albums, initialState.Songs, initialState.CacheRevision, albumGrouping());
     }
@@ -129,6 +130,10 @@ internal sealed class NextcloudMusicSnapshot
     private readonly Dictionary<string, DbMediaFile[]> filesByFolder;
     private readonly Dictionary<string, MediaLibraryAlbum> albumsByTrack;
     private readonly Dictionary<string, string?> coverArtByTrack;
+
+    /// <summary>The most recently paged orderings, so a page does not sort the whole catalog again.</summary>
+    private const int OrderingCacheCapacity = 4;
+    private readonly List<(NextcloudOrderingKey Key, object Values)> orderings = [];
 
     public NextcloudMusicSnapshot(
         IReadOnlyList<NextcloudMusicAlbum> remoteAlbums,
@@ -263,6 +268,42 @@ internal sealed class NextcloudMusicSnapshot
         albumsByTrack.TryGetValue(trackId, out album!);
 
     public string? CoverArtForTrack(string trackId) => coverArtByTrack.GetValueOrDefault(trackId);
+
+    /// <summary>
+    /// Returns the ordering <paramref name="key"/> names. A first page sorts only as far as it reads;
+    /// a later page sorts once and keeps the result.
+    /// </summary>
+    public IEnumerable<T> Ordered<T>(NextcloudOrderingKey key, bool firstPage, IEnumerable<T> order)
+    {
+        lock (orderings)
+        {
+            var index = orderings.FindIndex(entry => entry.Key == key);
+            if (index >= 0)
+            {
+                var entry = orderings[index];
+                orderings.RemoveAt(index);
+                orderings.Insert(0, entry);
+                return (T[])entry.Values;
+            }
+        }
+
+        if (firstPage)
+        {
+            return order;
+        }
+
+        var values = order.ToArray();
+        lock (orderings)
+        {
+            orderings.RemoveAll(entry => entry.Key == key);
+            orderings.Insert(0, (key, values));
+            if (orderings.Count > OrderingCacheCapacity)
+            {
+                orderings.RemoveAt(orderings.Count - 1);
+            }
+        }
+        return values;
+    }
 
     private static DbMediaFile ToMediaFile(
         NextcloudMusicSong song,
@@ -415,6 +456,9 @@ internal sealed class NextcloudMusicSnapshot
     }
 }
 
+/// <summary>Identifies one ordering of a snapshot's items for <see cref="NextcloudMusicSnapshot.Ordered"/>.</summary>
+internal readonly record struct NextcloudOrderingKey(string Kind, long Value, bool Ascending, string? Folder = null);
+
 internal sealed class NextcloudMusicQueryService(NextcloudMusicCatalog catalog) : ILibraryQueryService
 {
     private static readonly StringComparer TextComparer = StringComparer.OrdinalIgnoreCase;
@@ -434,21 +478,20 @@ internal sealed class NextcloudMusicQueryService(NextcloudMusicCatalog catalog) 
     {
         request.Validate();
         cancellationToken.ThrowIfCancellationRequested();
-        IEnumerable<MediaLibraryAlbum> ordered = request.Sort switch
+        var snapshot = catalog.Snapshot;
+        var albums = snapshot.Albums;
+        var ordered = request.Sort switch
         {
-            AlbumSortField.ArtistName => catalog.Snapshot.Albums
-                .OrderBy(album => album.Artist, TextComparer)
+            AlbumSortField.ArtistName => OrderByDirection(albums, album => album.Artist, request.Ascending)
                 .ThenBy(album => album.Title, TextComparer),
-            AlbumSortField.Year => catalog.Snapshot.Albums
-                .OrderBy(album => album.Date, TextComparer)
+            AlbumSortField.Year => OrderByDirection(albums, album => album.Date, request.Ascending)
                 .ThenBy(album => album.Title, TextComparer),
-            _ => catalog.Snapshot.Albums.OrderBy(album => album.Title, TextComparer),
+            _ => OrderByDirection(albums, album => album.Title, request.Ascending),
         };
-        if (!request.Ascending)
-        {
-            ordered = ordered.Reverse();
-        }
-        return Task.FromResult(Page(ordered, request.PageSize, request.Cursor));
+        return Task.FromResult(Page(
+            snapshot.Ordered(new NextcloudOrderingKey("albums", (long)request.Sort, request.Ascending), request.Cursor is null, ordered),
+            request.PageSize,
+            request.Cursor));
     }
 
     public Task<IReadOnlyList<MediaLibraryArtist>> GetArtistsAsync() =>
@@ -460,13 +503,15 @@ internal sealed class NextcloudMusicQueryService(NextcloudMusicCatalog catalog) 
     {
         request.Validate();
         cancellationToken.ThrowIfCancellationRequested();
-        IEnumerable<MediaLibraryArtistBrowseItem> ordered = catalog.Snapshot.ArtistBrowseItems
-            .OrderBy(item => item.Artist.Name, TextComparer);
-        if (!request.Ascending)
-        {
-            ordered = ordered.Reverse();
-        }
-        return Task.FromResult(Page(ordered, request.PageSize, request.Cursor));
+        var snapshot = catalog.Snapshot;
+        var ordered = OrderByDirection(
+            snapshot.ArtistBrowseItems,
+            item => item.Artist.Name,
+            request.Ascending);
+        return Task.FromResult(Page(
+            snapshot.Ordered(new NextcloudOrderingKey("artists", 0, request.Ascending), request.Cursor is null, ordered),
+            request.PageSize,
+            request.Cursor));
     }
 
     public Task<IReadOnlyList<DbMediaFile>> GetMediaFilesAsync() =>
@@ -484,45 +529,43 @@ internal sealed class NextcloudMusicQueryService(NextcloudMusicCatalog catalog) 
     {
         request.Validate();
         cancellationToken.ThrowIfCancellationRequested();
-        var files = catalog.Snapshot.FilesInFolder(request.FolderPath);
+        var snapshot = catalog.Snapshot;
+        var files = snapshot.FilesInFolder(request.FolderPath);
+        var key = new NextcloudOrderingKey("tracks", (long)request.Sort, request.Ascending, request.FolderPath);
         if (request.Sort == MediaFileSortField.Duration)
         {
             var byDuration = request.Ascending
             ? files.OrderBy(file => file.Duration)
             : files.OrderByDescending(file => file.Duration);
             return Task.FromResult(Page(
-                byDuration.ThenBy(file => file.Title, TextComparer).ThenBy(file => file.Id),
+                snapshot.Ordered(
+                    key,
+                    request.Cursor is null,
+                    byDuration.ThenBy(file => file.Title, TextComparer).ThenBy(file => file.Id)),
                 request.PageSize,
                 request.Cursor));
         }
 
-        IEnumerable<DbMediaFile> ordered = request.Sort switch
+        var ordered = request.Sort switch
         {
-            MediaFileSortField.AlbumName => files
-                .OrderBy(file => file.Album, TextComparer)
+            MediaFileSortField.AlbumName => OrderByDirection(files, file => file.Album, request.Ascending)
                 .ThenBy(file => Number(file.DiscNumber))
                 .ThenBy(file => Number(file.TrackNumber))
                 .ThenBy(file => file.Title, TextComparer),
-            MediaFileSortField.ArtistName => files
-                .OrderBy(file => file.Artist, TextComparer)
+            MediaFileSortField.ArtistName => OrderByDirection(files, file => file.Artist, request.Ascending)
                 .ThenBy(file => file.Album, TextComparer)
                 .ThenBy(file => file.Title, TextComparer),
-            MediaFileSortField.Genre => files
-                .OrderBy(file => file.Genre, TextComparer)
+            MediaFileSortField.Genre => OrderByDirection(files, file => file.Genre, request.Ascending)
                 .ThenBy(file => file.Title, TextComparer),
-            MediaFileSortField.Year => files
-                .OrderBy(file => file.Date, TextComparer)
+            MediaFileSortField.Year => OrderByDirection(files, file => file.Date, request.Ascending)
                 .ThenBy(file => file.Title, TextComparer),
-            MediaFileSortField.DateAdded => files
-                .OrderBy(file => file.DatabaseItemAddedDate)
+            MediaFileSortField.DateAdded => (request.Ascending
+                    ? files.OrderBy(file => file.DatabaseItemAddedDate)
+                    : files.OrderByDescending(file => file.DatabaseItemAddedDate))
                 .ThenBy(file => file.Title, TextComparer),
-            _ => files.OrderBy(file => file.Title, TextComparer),
+            _ => OrderByDirection(files, file => file.Title, request.Ascending),
         };
-        if (!request.Ascending)
-        {
-            ordered = ordered.Reverse();
-        }
-        return Task.FromResult(Page(ordered, request.PageSize, request.Cursor));
+        return Task.FromResult(Page(snapshot.Ordered(key, request.Cursor is null, ordered), request.PageSize, request.Cursor));
     }
 
     public Task<PagedResult<DbMediaFile>> GetShuffledMediaFilesPageAsync(
@@ -531,10 +574,14 @@ internal sealed class NextcloudMusicQueryService(NextcloudMusicCatalog catalog) 
     {
         request.Validate();
         cancellationToken.ThrowIfCancellationRequested();
-        var ordered = catalog.Snapshot.Files
+        var snapshot = catalog.Snapshot;
+        var ordered = snapshot.Files
             .OrderBy(file => NextcloudMusicSnapshot.StableHash(request.Seed, file.Path))
             .ThenBy(file => file.Path, StringComparer.Ordinal);
-        return Task.FromResult(Page(ordered, request.PageSize, request.Cursor));
+        return Task.FromResult(Page(
+            snapshot.Ordered(new NextcloudOrderingKey("shuffled", request.Seed, true), request.Cursor is null, ordered),
+            request.PageSize,
+            request.Cursor));
     }
 
     public Task<MediaLibraryAlbum> GetAlbumByNameAsync(string? albumArtist, string? albumName) =>
@@ -546,23 +593,23 @@ internal sealed class NextcloudMusicQueryService(NextcloudMusicCatalog catalog) 
             TextComparer.Equals(album.ArtistForQuery, albumArtist ?? string.Empty)
             && TextComparer.Equals(album.Title, albumName ?? string.Empty)
             && (albumGroupingKey is null || StringComparer.Ordinal.Equals(album.AlbumGroupingKey, albumGroupingKey)))
-            ?? throw new ArgumentException($"Album {albumName} from artist {albumArtist} not found."));
+            ?? throw new LibraryItemNotFoundException($"Album {albumName} from artist {albumArtist} not found."));
 
     public Task<MediaLibraryAlbum> GetAlbumByTrackPathAsync(string path) =>
         Task.FromResult(catalog.Snapshot.TryGetAlbumByTrack(path, out var album)
             ? album
-            : throw new ArgumentException($"No album found for the track '{path}'."));
+            : throw new LibraryItemNotFoundException($"No album found for the track '{path}'."));
 
     public Task<MediaLibraryArtist> GetArtistByNameAsync(string? name) =>
         Task.FromResult(catalog.Snapshot.Artists.FirstOrDefault(artist =>
             TextComparer.Equals(artist.Name, name ?? string.Empty))
-            ?? throw new ArgumentException($"Artist {name} not found."));
+            ?? throw new LibraryItemNotFoundException($"Artist {name} not found."));
 
     public Task<MediaLibraryArtist> GetArtistByTrackPathAsync(string path)
     {
         if (!catalog.Snapshot.TryGetFile(path, out var file))
         {
-            throw new ArgumentException($"No artist found for the track '{path}'.");
+            throw new LibraryItemNotFoundException($"No artist found for the track '{path}'.");
         }
         return GetArtistByNameAsync(file.Artist);
     }
@@ -611,6 +658,12 @@ internal sealed class NextcloudMusicQueryService(NextcloudMusicCatalog catalog) 
 
     private static bool Contains(string? value, string keyword) =>
         value?.Contains(keyword, StringComparison.OrdinalIgnoreCase) == true;
+
+    private static IOrderedEnumerable<T> OrderByDirection<T>(
+        IEnumerable<T> values,
+        Func<T, string?> key,
+        bool ascending) =>
+        ascending ? values.OrderBy(key, TextComparer) : values.OrderByDescending(key, TextComparer);
 
     private static int Number(string value) =>
         int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var result)
@@ -838,8 +891,8 @@ internal sealed class NextcloudMusicPlatformIO : IMultiMediaPlatformIO
             ? await client.GetCoverArtAsync(coverArt, cancellationToken).ConfigureAwait(false)
             : await imageCache.GetAlbumArtAsync(
                     $"{client.EndpointIdentity}\n{coverArt}\n{snapshot.CacheRevision}",
-                    token => client.GetCoverArtAsync(coverArt, token))
-                .WaitAsync(cancellationToken)
+                    token => client.GetCoverArtAsync(coverArt, token),
+                    cancellationToken)
                 .ConfigureAwait(false);
     }
 

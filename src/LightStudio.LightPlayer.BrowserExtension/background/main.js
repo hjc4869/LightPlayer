@@ -30,11 +30,14 @@
         }
     }
 
+    function isExtensionPage(sender) {
+        return typeof sender.url === 'string' && sender.url.startsWith(api.runtime.getURL(''));
+    }
+
     // The tab a request is about: the tab an extension page such as the popup names, which may run
     // in a tab of its own, or the sender's own tab for a content script.
     function tabOf(message, sender) {
-        const extensionPage = typeof sender.url === 'string' && sender.url.startsWith(api.runtime.getURL(''));
-        if (extensionPage) {
+        if (isExtensionPage(sender)) {
             return Number.isInteger(message.tabId) ? message.tabId : null;
         }
         return sender.tab ? sender.tab.id : null;
@@ -154,6 +157,21 @@
             return true;
         },
         takeoverArm: armTab,
+        // A frame of a site kept ready switches a video to the application, after a click on the
+        // control or in the popup.
+        takeoverArmReady: async (message, sender) => {
+            if (!sender.tab || isExtensionPage(sender)) {
+                return { ok: false, reason: 'error' };
+            }
+            try {
+                return { ok: true, capabilities: await takeover.armReady(sender.tab.id, sender.origin) };
+            } catch (error) {
+                if (!error.reason) {
+                    throw error;
+                }
+                return { ok: false, reason: error.reason };
+            }
+        },
         takeoverDisarm: async (message, sender) => {
             const tabId = tabOf(message, sender);
             if (tabId !== null) {
@@ -166,7 +184,9 @@
             if (tabId === null) {
                 return { armed: false };
             }
-            return { ...await takeover.state(tabId), tabTitle: sender.tab?.title ?? null, tabUrl: sender.tab?.url ?? null };
+            // A frame asks about frames of its own origin; an extension page about the tab.
+            const origin = isExtensionPage(sender) ? null : sender.origin;
+            return { ...await takeover.state(tabId, origin), tabTitle: sender.tab?.title ?? null, tabUrl: sender.tab?.url ?? null };
         },
         openOptions: async () => {
             await api.runtime.openOptionsPage();

@@ -43,34 +43,8 @@
             Focusable="{Binding IsFolder}"
             KeyDown="OnRowKeyDown"
             Tapped="OnTapped"
-            DoubleTapped="OnDoubleTapped">
-        <Border.ContextFlyout>
-            <MenuFlyout>
-                <MenuItem Header="{Binding Selection_Select, Source={x:Static strings:LocalizedStrings.Instance}}"
-                          Command="{Binding Selection.EnterCommand}" CommandParameter="{Binding}" IsVisible="{Binding CanSelect}" />
-                <Separator IsVisible="{Binding CanSelect}" />
-                <MenuItem Header="{Binding Common_Open, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding OpenMusicFolderCommand}" IsVisible="{Binding IsFolder}" />
-                <MenuItem Header="{Binding Common_Play, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding FolderPlayCommand}" IsVisible="{Binding IsFolder}" />
-                <MenuItem Header="{Binding Common_Play, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding PlayCommand}" IsVisible="{Binding !IsFolder}" />
-                <MenuItem Header="{Binding Common_PlayNext, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding FolderPlayNextCommand}" IsVisible="{Binding IsFolder}" />
-                <MenuItem Header="{Binding Common_PlayNext, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding PlayNextCommand}" IsVisible="{Binding !IsFolder}" />
-                <MenuItem Header="{Binding Common_AddToQueue, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding FolderAddToQueueCommand}" IsVisible="{Binding IsFolder}" />
-                <MenuItem Header="{Binding Common_AddToQueue, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding AddToQueueCommand}" IsVisible="{Binding !IsFolder}" />
-                <MenuItem Header="{Binding Common_AddToPlaylist, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding FolderAddToPlaylistCommand}" IsVisible="{Binding IsFolder}" />
-                <MenuItem Header="{Binding Common_AddToPlaylist, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding AddToPlaylistCommand}" IsVisible="{Binding !IsFolder}" />
-                <MenuItem Header="{Binding Common_RemoveFromPlaylist, Source={x:Static strings:LocalizedStrings.Instance}}"
-                          Command="{Binding RemoveFromPlaylistCommand}"
-                          IsVisible="{Binding IsPlaylistItem}" />
-                <Separator IsVisible="{Binding !IsFolder}" />
-                <MenuItem Header="{Binding Common_GoToAlbum, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding OpenAlbumCommand}" IsVisible="{Binding CanOpenAlbum}" />
-                <MenuItem Header="{Binding Common_GoToArtist, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding OpenArtistCommand}" IsVisible="{Binding CanOpenArtist}" />
-                <Separator IsVisible="{Binding !IsFolder}" />
-                <MenuItem Header="{Binding Common_Properties, Source={x:Static strings:LocalizedStrings.Instance}}" Command="{Binding PropertiesCommand}" IsVisible="{Binding !IsFolder}" />
-                <MenuItem Header="{Binding Common_OpenContainingFolder, Source={x:Static strings:LocalizedStrings.Instance}}"
-                          Command="{Binding OpenFolderCommand}"
-                          IsVisible="{Binding CanOpenContainingFolder}" />
-            </MenuFlyout>
-        </Border.ContextFlyout>
+            DoubleTapped="OnDoubleTapped"
+            ContextFlyout="{StaticResource TrackRowContextFlyout}">
 
         <Panel>
             <!-- Wide / medium layout: a single columnar row. The Album, Year and Genre

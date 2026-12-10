@@ -338,7 +338,7 @@ public partial class LibrarySettingsSectionViewModel : SettingsSectionViewModel
         {
             if (await picker.PickFolderAsync(forVideo) is { } picked)
             {
-                AddFolder(picked.Identifier, picked.DisplayName, forVideo: forVideo);
+                await AddExistingFolderAsync(picked.Identifier, picked.DisplayName, forVideo);
             }
 
             return;
@@ -370,7 +370,7 @@ public partial class LibrarySettingsSectionViewModel : SettingsSectionViewModel
         var localPath = folder.TryGetLocalPath();
         if (!string.IsNullOrWhiteSpace(localPath))
         {
-            AddFolder(localPath, forVideo: forVideo);
+            await AddExistingFolderAsync(localPath, null, forVideo);
             return;
         }
 
@@ -392,28 +392,28 @@ public partial class LibrarySettingsSectionViewModel : SettingsSectionViewModel
             return;
         }
 
-        AddFolder(reference.Identifier, reference.DisplayName, forVideo: forVideo);
+        await AddExistingFolderAsync(reference.Identifier, reference.DisplayName, forVideo);
     }
 
     /// <summary>
     /// Seeds the user's Music and Videos folders when the library has no folders yet (first run),
     /// so most users start with sensible content while still being free to edit it.
     /// </summary>
-    public void EnsureDefaultFolders()
+    public async Task EnsureDefaultFoldersAsync()
     {
         if (LibraryFolders.Count == 0)
         {
-            foreach (var path in GetDefaultFolderPaths(forVideo: false))
+            foreach (var path in await GetDefaultFolderPathsAsync(forVideo: false))
             {
-                AddFolder(path, requireExisting: false);
+                AddFolder(path);
             }
         }
 
         if (VideoFolders.Count == 0)
         {
-            foreach (var path in GetDefaultFolderPaths(forVideo: true))
+            foreach (var path in await GetDefaultFolderPathsAsync(forVideo: true))
             {
-                AddFolder(path, requireExisting: false, forVideo: true);
+                AddFolder(path, forVideo: true);
             }
         }
     }
@@ -430,7 +430,7 @@ public partial class LibrarySettingsSectionViewModel : SettingsSectionViewModel
         }
 
         var target = forVideo ? VideoFolders : LibraryFolders;
-        var defaults = GetDefaultFolderPaths(forVideo);
+        var defaults = await GetDefaultFolderPathsAsync(forVideo);
         var missing = new List<string>();
         foreach (var path in defaults)
         {
@@ -475,12 +475,15 @@ public partial class LibrarySettingsSectionViewModel : SettingsSectionViewModel
 
         foreach (var path in missing)
         {
-            AddFolder(path, requireExisting: false, forVideo: forVideo);
+            AddFolder(path, forVideo: forVideo);
         }
     }
 
-    /// <summary>The folders this platform seeds the library with, or an empty list when it has none.</summary>
-    private static IReadOnlyList<string> GetDefaultFolderPaths(bool forVideo)
+    /// <summary>
+    /// The folders this platform seeds the library with, or an empty list when it has none. The user's
+    /// own folders are looked up and checked on the thread pool.
+    /// </summary>
+    private static async Task<IReadOnlyList<string>> GetDefaultFolderPathsAsync(bool forVideo)
     {
         var access = PlatformServices.LibraryFolderAccess;
         var platformDefaults = forVideo
@@ -497,20 +500,29 @@ public partial class LibrarySettingsSectionViewModel : SettingsSectionViewModel
         var pathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
             ? StringComparer.OrdinalIgnoreCase
             : StringComparer.Ordinal;
-        return specialFolders
+        return await Task.Run(() => specialFolders
             .Select(Environment.GetFolderPath)
             .Where(path => !string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
             .Distinct(pathComparer)
-            .ToArray();
+            .ToArray());
     }
 
-    private void AddFolder(
-        string path,
-        string? displayName = null,
-        bool requireExisting = true,
-        bool forVideo = false)
+    /// <summary>Adds a chosen folder once it is known to exist; a local path is checked on the thread pool.</summary>
+    private async Task AddExistingFolderAsync(string path, string? displayName, bool forVideo)
     {
-        if (!TryNormalizeFolderIdentifier(path, requireExisting, out var normalizedPath))
+        if (!IsUriIdentifier(path) &&
+            !await Task.Run(() => TryNormalizeFolderIdentifier(path, requireExisting: true, out _)))
+        {
+            StatusMessage = Strings.Resources.LibrarySettings_ChooseExistingFolder;
+            return;
+        }
+
+        AddFolder(path, displayName, forVideo);
+    }
+
+    private void AddFolder(string path, string? displayName = null, bool forVideo = false)
+    {
+        if (!TryNormalizeFolderIdentifier(path, requireExisting: false, out var normalizedPath))
         {
             StatusMessage = Strings.Resources.LibrarySettings_ChooseExistingFolder;
             return;

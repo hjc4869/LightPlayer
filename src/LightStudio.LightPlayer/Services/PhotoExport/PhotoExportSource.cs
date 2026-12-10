@@ -371,10 +371,24 @@ internal static class PhotoExportSource
                     }
 
                     int start = first;
-                    await Task.Run(() => Parallel.For(0, decoded.Length,
-                        new ParallelOptions { CancellationToken = cancellationToken },
-                        index => RasterizeTile(downloaded[index] ?? decoded[index], tiles.GetBounds(start + index), image,
-                            cancellationToken)), cancellationToken).ConfigureAwait(false);
+                    void Rasterize(int index) =>
+                        RasterizeTile(downloaded[index] ?? decoded[index], tiles.GetBounds(start + index), image, cancellationToken);
+                    await Task.Run(() =>
+                    {
+                        // The browser runtimes keep Parallel out of shared code, so tiles there are rasterized in order.
+                        if (OperatingSystem.IsBrowser())
+                        {
+                            for (int index = 0; index < decoded.Length; index++)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                Rasterize(index);
+                            }
+                        }
+                        else
+                        {
+                            Parallel.For(0, decoded.Length, new ParallelOptions { CancellationToken = cancellationToken }, Rasterize);
+                        }
+                    }, cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {

@@ -2,10 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Models;
 using LightStudio.LightPlayer.Services;
+using LightStudio.Logging;
 using LightStudio.MediaLibraryCore.IO;
 using LightStudio.MediaLibraryCore.Lyrics;
 using LightStudio.MediaLibraryCore.Lyrics.RuntimeApi;
@@ -14,13 +17,14 @@ namespace LightStudio.LightPlayer.Services;
 
 /// <summary>
 /// Loads LRC sidecars and cached lyrics, and manages online searches, downloads, and imports.
+/// Methods that touch files run them off the calling thread.
 /// </summary>
 public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolverAwareLyricsService
 {
+    private const int MaxFileNameLength = 255;
     private readonly string cacheDirectory = AppPaths.CacheSubdirectory("Lyrics");
     private readonly ILyricSourceService? sources;
     private readonly DirectoryStorageCache cacheStorage;
-    private MediaReference? currentMedia;
 
     public LyricsService(ILyricSourceService? sources = null)
     {
@@ -40,9 +44,11 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
     public Task ClearAsync() => cacheStorage.ClearAsync();
 
     /// <summary>Finds and parses lyrics for a track, or returns null when none exist.</summary>
-    public async Task<ParsedLrc?> LoadAsync(string title, string artist, MediaReference? media)
+    public Task<ParsedLrc?> LoadAsync(string title, string artist, MediaReference? media) =>
+        Task.Run(() => LoadCoreAsync(title, artist, media));
+
+    private async Task<ParsedLrc?> LoadCoreAsync(string title, string artist, MediaReference? media)
     {
-        currentMedia = media;
         var cache = CachePath(title, artist, media);
         var sidecar = await ResolveSidecarAsync(media).ConfigureAwait(false);
         if (sidecar is not null)
@@ -57,16 +63,19 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
                 if (!string.IsNullOrWhiteSpace(content))
                 {
                     var parsed = LrcParser.Parse(content);
-                    parsed.CacheFileName = cache;
+                    parsed.CacheFileName = CachePath(title, artist, media, sidecar: true);
                     if (parsed.Sentences.Count > 0)
                     {
+                        parsed.Offset = await Task.Run(() => ReadSavedOffset(parsed.CacheFileName, parsed.Offset))
+                            .ConfigureAwait(false);
                         return parsed;
                     }
                 }
             }
-            catch
+            catch (Exception exception)
             {
                 // Try the app-owned cache next.
+                AppLog.Warning("Lyrics", $"Could not read lyrics sidecar '{sidecar.Value.Path}'.", exception);
             }
         }
 
@@ -83,8 +92,9 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
                 parsed.CacheFileName = cache;
                 return parsed.Sentences.Count > 0 ? parsed : null;
             }
-            catch
+            catch (Exception exception)
             {
+                AppLog.Warning("Lyrics", $"Could not read cached lyrics '{cache}'.", exception);
                 return null;
             }
         }).ConfigureAwait(false);
@@ -94,16 +104,22 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
     /// Loads local lyrics, then downloads the top online result when its title and artist match.
     /// A miss writes an empty cache marker so the track is not searched again.
     /// </summary>
-    public async Task<LyricsSearchResult> AutoSearchAsync(
+    public Task<LyricsSearchResult> AutoSearchAsync(
         string title,
         string artist,
         MediaReference? media,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() => AutoSearchCoreAsync(title, artist, media, cancellationToken));
+
+    private async Task<LyricsSearchResult> AutoSearchCoreAsync(
+        string title,
+        string artist,
+        MediaReference? media,
+        CancellationToken cancellationToken)
     {
         // Local lyrics take precedence over online results.
         cancellationToken.ThrowIfCancellationRequested();
-        currentMedia = media;
-        var local = await LoadAsync(title, artist, media);
+        var local = await LoadCoreAsync(title, artist, media);
         if (local is not null)
         {
             return new LyricsSearchResult(local, Array.Empty<ExternalLrcInfo>());
@@ -131,8 +147,9 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
         {
             throw;
         }
-        catch
+        catch (Exception exception)
         {
+            AppLog.Warning("Lyrics", "Automatic lyric search failed.", exception);
             return new LyricsSearchResult(null, Array.Empty<ExternalLrcInfo>());
         }
 
@@ -145,7 +162,7 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
             return new LyricsSearchResult(null, candidates);
         }
 
-        var downloaded = await DownloadAsync(candidates[0], title, artist, cancellationToken);
+        var downloaded = await DownloadCoreAsync(candidates[0], title, artist, media, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         if (downloaded is null)
         {
@@ -166,11 +183,20 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
     }
 
     /// <summary>Downloads a chosen candidate, caches it for the track, and parses it.</summary>
-    public async Task<ParsedLrc?> DownloadAsync(
+    public Task<ParsedLrc?> DownloadAsync(
         ExternalLrcInfo candidate,
         string title,
         string artist,
-        CancellationToken cancellationToken = default)
+        MediaReference? media,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() => DownloadCoreAsync(candidate, title, artist, media, cancellationToken));
+
+    private async Task<ParsedLrc?> DownloadCoreAsync(
+        ExternalLrcInfo candidate,
+        string title,
+        string artist,
+        MediaReference? media,
+        CancellationToken cancellationToken)
     {
         if (sources is null)
         {
@@ -185,35 +211,37 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
 
         try
         {
-            var cache = CachePath(title, artist, currentMedia);
-            File.WriteAllText(cache, download.Content);
+            var cache = CachePath(title, artist, media);
+            WriteCache(cache, download.Content);
             var parsed = download.Type == LyricType.Synced
                 ? LrcParser.Parse(download.Content)
                 : LrcParser.ParsePlain(download.Content);
             parsed.CacheFileName = cache;
             return parsed.Sentences.Count > 0 ? parsed : null;
         }
-        catch
+        catch (Exception exception)
         {
+            AppLog.Warning("Lyrics", "Could not cache or parse downloaded lyrics.", exception);
             return null;
         }
     }
 
     /// <summary>Stores frontend-read LRC content in the cache and returns the parsed result.</summary>
-    public async Task<ParsedLrc?> ImportAsync(string title, string artist, string content)
+    public async Task<ParsedLrc?> ImportAsync(string title, string artist, MediaReference? media, string content)
     {
         return await Task.Run<ParsedLrc?>(() =>
         {
             try
             {
-                var cache = CachePath(title, artist, currentMedia);
-                File.WriteAllText(cache, content);
+                var cache = CachePath(title, artist, media);
+                WriteCache(cache, content);
                 var parsed = LrcParser.Parse(content);
                 parsed.CacheFileName = cache;
                 return parsed.Sentences.Count > 0 ? parsed : null;
             }
-            catch
+            catch (Exception exception)
             {
+                AppLog.Warning("Lyrics", "Could not import lyrics.", exception);
                 return null;
             }
         });
@@ -233,25 +261,25 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
             {
                 File.WriteAllText(lyrics.CacheFileName, lyrics.SaveAsLrc());
             }
-            catch
+            catch (Exception exception)
             {
-                // Best effort.
+                AppLog.Warning("Lyrics", $"Could not save lyrics '{lyrics.CacheFileName}'.", exception);
             }
         });
     }
 
     /// <summary>Removes cached lyrics for a track (empties the cache file).</summary>
-    public Task ClearAsync(string title, string artist)
+    public Task ClearAsync(string title, string artist, MediaReference? media)
     {
         return Task.Run(() =>
         {
             try
             {
-                File.WriteAllText(CachePath(title, artist, currentMedia), string.Empty);
+                File.WriteAllText(CachePath(title, artist, media), string.Empty);
             }
-            catch
+            catch (Exception exception)
             {
-                // Best effort.
+                AppLog.Warning("Lyrics", "Could not clear cached lyrics.", exception);
             }
         });
     }
@@ -262,9 +290,36 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
         {
             File.WriteAllText(path, string.Empty);
         }
-        catch
+        catch (Exception exception)
         {
-            // Best effort: a missing marker just means we search again next time.
+            // A missing marker just means the track is searched again next time.
+            AppLog.Warning("Lyrics", $"Could not write lyric search marker '{path}'.", exception);
+        }
+    }
+
+    private static void WriteCache(string path, string content)
+    {
+        try
+        {
+            File.WriteAllText(path, content);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // The lyrics are still shown; the track is searched again next time.
+            AppLog.Warning("Lyrics", $"Could not cache lyrics '{path}'.", exception);
+        }
+    }
+
+    private static long ReadSavedOffset(string path, long offset)
+    {
+        try
+        {
+            return File.Exists(path) ? LrcParser.Parse(File.ReadAllText(path)).Offset : offset;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Warning("Lyrics", $"Could not read saved lyric offset '{path}'.", exception);
+            return offset;
         }
     }
 
@@ -294,21 +349,59 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
                 .ConfigureAwait(false);
             return string.IsNullOrEmpty(sidecar) ? null : (platform, sidecar);
         }
-        catch
+        catch (Exception exception)
         {
+            AppLog.Warning("Lyrics", $"Could not look for a lyrics sidecar of '{reference.Path}'.", exception);
             return null;
         }
     }
 
-    private string CachePath(string title, string artist, MediaReference? media)
+    private string CachePath(string title, string artist, MediaReference? media, bool sidecar = false)
     {
         var directory = media is { SourceId: var sourceId } && sourceId != LibrarySourceId.Local
             ? Path.Combine(cacheDirectory, Sanitize(sourceId.Value))
             : cacheDirectory;
+        if (sidecar)
+        {
+            // Offset edits to sidecar lyrics are saved here, leaving the sidecar file unchanged.
+            directory = Path.Combine(directory, "Sidecars");
+        }
+
         Directory.CreateDirectory(directory);
-        var name = Sanitize($"{artist} - {title}") + ".lrc";
-        return Path.Combine(directory, name);
+        return Path.Combine(directory, CacheFileName(Sanitize($"{artist} - {title}")));
     }
+
+    private static string CacheFileName(string name)
+    {
+        const string extension = ".lrc";
+        if (FileNameLength(name + extension) <= MaxFileNameLength)
+        {
+            return name + extension;
+        }
+
+        // Long names keep a readable prefix and a hash of the full name.
+        var suffix = "~" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(name)))[..16] + extension;
+        var budget = MaxFileNameLength - FileNameLength(suffix);
+        var length = 0;
+        while (length < name.Length)
+        {
+            var count = char.IsSurrogatePair(name, length) ? 2 : 1;
+            var size = FileNameLength(name.Substring(length, count));
+            if (size > budget)
+            {
+                break;
+            }
+
+            budget -= size;
+            length += count;
+        }
+
+        return name[..length].TrimEnd() + suffix;
+    }
+
+    // File names are limited to 255 UTF-16 units on Windows and 255 UTF-8 bytes elsewhere.
+    private static int FileNameLength(string name) =>
+        OperatingSystem.IsWindows() ? name.Length : Encoding.UTF8.GetByteCount(name);
 
     private static string Sanitize(string name)
     {

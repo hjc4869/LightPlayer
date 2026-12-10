@@ -15,6 +15,7 @@ public partial class LibraryTile : UserControl
     private readonly DragInitiator drag = new();
     private LibraryTileModel? boundTile;
     private LibraryTileModel? artHolder;
+    private TopLevel? scalingSource;
     private bool attached;
 
     public LibraryTile()
@@ -116,6 +117,7 @@ public partial class LibraryTile : UserControl
     {
         base.OnAttachedToVisualTree(e);
         attached = true;
+        ObserveScaling(TopLevel.GetTopLevel(this));
         UpdateArtHold();
     }
 
@@ -123,8 +125,28 @@ public partial class LibraryTile : UserControl
     {
         base.OnDetachedFromVisualTree(e);
         attached = false;
+        ObserveScaling(null);
         UpdateArtHold();
     }
+
+    // A window can learn its display scaling after the tiles have requested their artwork (a Wayland
+    // surface is told its scale only once it is mapped), so a growing scale requests it again.
+    private void ObserveScaling(TopLevel? topLevel)
+    {
+        if (scalingSource is not null)
+        {
+            scalingSource.ScalingChanged -= OnScalingChanged;
+        }
+
+        scalingSource = topLevel;
+        if (scalingSource is not null)
+        {
+            scalingSource.ScalingChanged += OnScalingChanged;
+        }
+    }
+
+    private void OnScalingChanged(object? sender, EventArgs e) =>
+        artHolder?.GrowArt(ArtPixelSize(this.FindAncestorOfType<UniformTileGrid>()));
 
     // Exactly one artwork hold per tile control, taken while it is bound and on screen. Tiles are
     // recycled by the virtualizing grid and torn down when scrolled out of the realized window, so
@@ -146,7 +168,8 @@ public partial class LibraryTile : UserControl
         }
 
         var grid = this.FindAncestorOfType<UniformTileGrid>();
-        artHolder.RequestArt(grid?.RealizationWindowSize ?? 1, ArtPixelSize(grid), FastImage.GetCachePool(this));
+        var windowSize = grid?.RealizationWindowSize ?? this.FindAncestorOfType<GroupedItemsPanel>()?.RealizationWindowSize ?? 1;
+        artHolder.RequestArt(windowSize, ArtPixelSize(grid), FastImage.GetCachePool(this));
     }
 
     // Library grids scale the tile through a Viewbox so that it fills the grid's uniform cell; tile

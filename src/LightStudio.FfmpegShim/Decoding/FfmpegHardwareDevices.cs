@@ -6,9 +6,13 @@ using static LightStudio.FfmpegShim.Ffmpeg;
 
 namespace LightStudio.FfmpegShim.Decoding;
 
-/// <summary>Managed access to the hardware device types exposed by the loaded FFmpeg build.</summary>
+/// <summary>Managed access to the hardware device types and codec configurations exposed by the loaded FFmpeg build.</summary>
 public static unsafe partial class FfmpegHardwareDevices
 {
+    // AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX and AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX.
+    internal const int DeviceContextMethod = 1;
+    internal const int FramesContextMethod = 2;
+
     /// <summary>
     /// Returns the hardware device types supported by both the current platform policy and the
     /// loaded FFmpeg build, in automatic-selection order.
@@ -70,5 +74,48 @@ public static unsafe partial class FfmpegHardwareDevices
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         return av_hwdevice_find_type_by_name(name);
+    }
+
+    /// <summary>The codec's configuration for a device of this type through <paramref name="method"/>, or null.</summary>
+    internal static AVCodecHWConfig* FindConfig(AVCodec* codec, AVHWDeviceType deviceType, int method = DeviceContextMethod)
+    {
+        if (codec == null)
+            return null;
+
+        for (int index = 0; ; index++)
+        {
+            AVCodecHWConfig* config = avcodec_get_hw_config(codec, index);
+            if (config == null || (config->device_type == deviceType && ((int)config->methods & method) != 0))
+                return config;
+        }
+    }
+
+    /// <summary>
+    /// A decoder for the codec that advertises the device type: <paramref name="preferred"/> when it does,
+    /// otherwise the first that does, since avcodec_find_decoder may prefer a software wrapper such as libdav1d.
+    /// </summary>
+    internal static AVCodec* FindDecoder(
+        AVCodecID codecId,
+        AVHWDeviceType deviceType,
+        AVCodec* preferred,
+        out AVCodecHWConfig* config)
+    {
+        config = FindConfig(preferred, deviceType);
+        if (config != null)
+            return preferred;
+
+        void* iterator = null;
+        AVCodec* candidate;
+        while ((candidate = av_codec_iterate(&iterator)) != null)
+        {
+            if (candidate == preferred || candidate->id != codecId || av_codec_is_decoder(candidate) == 0)
+                continue;
+
+            config = FindConfig(candidate, deviceType);
+            if (config != null)
+                return candidate;
+        }
+
+        return null;
     }
 }

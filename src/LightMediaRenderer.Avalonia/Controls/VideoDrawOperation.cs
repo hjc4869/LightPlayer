@@ -229,11 +229,6 @@ internal sealed class VideoDrawOperation : ICustomDrawOperation
     {
         imageCache?.SetRenderContext(lease);
 
-        // Where each top level draws with a graphics context of its own (the browser), this is the
-        // only paint known to belong to the view showing the picture, and so the only one whose
-        // context the decoders may hand their frames to.
-        RenderThreadScheduler.EnterRenderPass();
-
         byte alpha = (byte)Math.Clamp(lease.CurrentOpacity * 255, 0, 255);
         target = lease.GetOutputColorSpace();
         targetColorSpace = lease.GetOutputSkColorSpace();
@@ -248,7 +243,10 @@ internal sealed class VideoDrawOperation : ICustomDrawOperation
             hdrPassthrough,
             preferredColorVolume,
             toneMapping);
-        linearNitsPerUnit = hdrOutput.LinearNitsPerUnit;
+        // The color plan multiplies surface values by the reference white scale.
+        linearNitsPerUnit = hdrOutput.ReferenceWhiteScale > 0
+            ? hdrOutput.LinearNitsPerUnit / hdrOutput.ReferenceWhiteScale
+            : hdrOutput.LinearNitsPerUnit;
         // The automatic mapping is reported whatever options are applied, so a host can show it.
         if (toneMappingOutputChanged is not null)
         {
@@ -325,10 +323,13 @@ internal sealed class VideoDrawOperation : ICustomDrawOperation
                 (float)visible.Right,
                 (float)visible.Bottom);
             SKRect device = canvas.TotalMatrix.MapRect(logical);
-            int left = (int)Math.Floor(device.Left);
-            int top = (int)Math.Floor(device.Top);
-            int right = (int)Math.Ceiling(device.Right);
-            int bottom = (int)Math.Ceiling(device.Bottom);
+
+            // Only the part inside the surface and this draw's clip holds the picture.
+            SKRectI clip = canvas.DeviceClipBounds;
+            int left = Math.Max((int)Math.Floor(device.Left), clip.Left);
+            int top = Math.Max((int)Math.Floor(device.Top), clip.Top);
+            int right = Math.Min((int)Math.Ceiling(device.Right), clip.Right);
+            int bottom = Math.Min((int)Math.Ceiling(device.Bottom), clip.Bottom);
             int width = right - left;
             int height = bottom - top;
             if (width <= 0 || height <= 0)

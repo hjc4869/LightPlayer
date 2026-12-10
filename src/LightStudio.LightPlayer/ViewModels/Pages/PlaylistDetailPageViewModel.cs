@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
@@ -106,7 +105,7 @@ public sealed partial class PlaylistDetailPageViewModel : SelectionPageViewModel
     protected override void OnHasShellBackButtonChanged(bool value) =>
         ShowBackButton = !PlatformServices.HostProvidesBackNavigation && !value;
 
-    public ObservableCollection<TrackRowModel> Rows { get; } = new();
+    public BulkObservableCollection<TrackRowModel> Rows { get; } = new();
 
     /// <inheritdoc />
     public void SetNowPlaying(MediaItemKey? mediaItem)
@@ -155,15 +154,11 @@ public sealed partial class PlaylistDetailPageViewModel : SelectionPageViewModel
         playlist.PropertyChanged += OnPlaylistPropertyChanged;
         playlist.Items.CollectionChanged += OnPlaylistItemsChanged;
 
-        foreach (var item in playlist.Items)
-        {
-            AddRow(item);
-        }
-
+        Rows.ReplaceAll(playlist.Items.Select(CreateRow).ToList());
         UpdateState();
     }
 
-    private void AddRow(PlaylistItemModel item)
+    private TrackRowModel CreateRow(PlaylistItemModel item)
     {
         var row = new TrackRowModel(
             mediaFileId: 0,
@@ -187,7 +182,7 @@ public sealed partial class PlaylistDetailPageViewModel : SelectionPageViewModel
         };
 
         rowToItem[row] = item;
-        Rows.Add(row);
+        return row;
     }
 
     private async void RemoveRow(TrackRowModel row) =>
@@ -292,16 +287,8 @@ public sealed partial class PlaylistDetailPageViewModel : SelectionPageViewModel
     private void SyncRowsFromPlaylist()
     {
         Selection.Exit();
-        Rows.Clear();
         rowToItem.Clear();
-        if (playlist is not null)
-        {
-            foreach (var item in playlist.Items)
-            {
-                AddRow(item);
-            }
-        }
-
+        Rows.ReplaceAll(playlist?.Items.Select(CreateRow).ToList() ?? []);
         UpdateState();
     }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -52,6 +53,7 @@ public sealed record VideoShaderPackage
         int passCount,
         bool isEnabled,
         int maximumSourceResolution,
+        Action<FileVideoScaleStage> track,
         FileVideoScaleStage? preloadedStage = null)
     {
         Manifest = manifest;
@@ -63,9 +65,15 @@ public sealed record VideoShaderPackage
         stage = new Lazy<FileVideoScaleStage?>(() =>
         {
             if (preloadedStage is not null)
+            {
+                track(preloadedStage);
                 return preloadedStage;
+            }
             if (FileVideoScaleStage.TryLoad(stagePath, out FileVideoScaleStage? loaded, out string error))
+            {
+                track(loaded!);
                 return loaded;
+            }
             AppLog.Warning(
                 "Video.ShaderPackage",
                 $"Could not compile shader package {manifest.Id}: {error}");
@@ -93,8 +101,6 @@ public sealed record VideoShaderPackage
     public int PassCount { get; }
 
     internal FileVideoScaleStage? ResolveStage() => stage.Value;
-
-    internal FileVideoScaleStage? LoadedStage => stage.IsValueCreated ? stage.Value : null;
 }
 
 /// <summary>
@@ -126,9 +132,12 @@ public sealed class VideoShaderPackageCatalog : IDisposable
     private readonly string packagesDirectory;
     private readonly string catalogPath;
     private readonly List<VideoShaderPackage> packages = [];
-    private readonly List<FileVideoScaleStage> retiredStages = [];
+    // Every compiled stage, kept until disposal because frames may still hold removed or replaced ones.
+    private readonly List<FileVideoScaleStage> stages = [];
     private readonly IVideoScaleStage automaticSelector;
-    private readonly Dictionary<string, IVideoScaleStage> manualSelectors = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, IVideoScaleStage> manualSelectors = new(StringComparer.Ordinal);
+    // Committed package order, read per frame without waiting for catalog writes or stage compilation.
+    private VideoShaderPackage[] published = [];
     private bool disposed;
 
     public VideoShaderPackageCatalog(string rootDirectory)
@@ -144,27 +153,9 @@ public sealed class VideoShaderPackageCatalog : IDisposable
 
     public event EventHandler? Changed;
 
-    public IReadOnlyList<VideoShaderPackage> Packages
-    {
-        get
-        {
-            lock (sync)
-                return packages.ToArray();
-        }
-    }
+    public IReadOnlyList<VideoShaderPackage> Packages => Volatile.Read(ref published);
 
     /// <summary>Validates package metadata, containment, license, and stage compilation in place.</summary>
-    public static bool TryValidatePackage(
-        string packageDirectory,
-        out VideoShaderPackageManifest? manifest,
-        out string error)
-    {
-        if (!TryValidatePackageCore(packageDirectory, out manifest, out FileVideoScaleStage? stage, out error))
-            return false;
-        stage!.Dispose();
-        return true;
-    }
-
     private static bool TryValidatePackageCore(
         string packageDirectory,
         out VideoShaderPackageManifest? manifest,
@@ -198,17 +189,12 @@ public sealed class VideoShaderPackageCatalog : IDisposable
         if (string.Equals(packageOverride, DisabledOverride, StringComparison.Ordinal))
             return null;
         if (string.IsNullOrEmpty(packageOverride))
-        {
-            lock (sync)
-                return packages.Count == 0 ? null : automaticSelector;
-        }
+            return Volatile.Read(ref published).Length == 0 ? null : automaticSelector;
 
-        lock (sync)
-        {
-            if (!manualSelectors.TryGetValue(packageOverride, out IVideoScaleStage? selector))
-                manualSelectors[packageOverride] = selector = new PackageSelector(this, packageOverride);
-            return selector;
-        }
+        return manualSelectors.GetOrAdd(
+            packageOverride,
+            static (id, catalog) => new PackageSelector(catalog, id),
+            this);
     }
 
     /// <summary>Imports one folder and returns the installed package after validation.</summary>
@@ -260,6 +246,7 @@ public sealed class VideoShaderPackageCatalog : IDisposable
                 packages.Insert(currentIndex, package);
                 throw;
             }
+            Publish();
         }
 
         NotifyChanged();
@@ -328,7 +315,7 @@ public sealed class VideoShaderPackageCatalog : IDisposable
 
             VideoShaderPackage package = packages[index];
             packages.RemoveAt(index);
-            manualSelectors.Remove(id);
+            manualSelectors.TryRemove(id, out _);
             directory = package.DirectoryPath;
             try
             {
@@ -339,8 +326,7 @@ public sealed class VideoShaderPackageCatalog : IDisposable
                 packages.Insert(index, package);
                 throw;
             }
-            if (package.LoadedStage is { } loadedStage)
-                retiredStages.Add(loadedStage);
+            Publish();
         }
 
         TryDeleteDirectory(directory);
@@ -398,8 +384,10 @@ public sealed class VideoShaderPackageCatalog : IDisposable
             unownedStage = null;
             lock (sync)
             {
+                if (disposed)
+                    throw new ObjectDisposedException(nameof(VideoShaderPackageCatalog));
                 int existingIndex = packages.FindIndex(package => package.Id == manifest.Id);
-                manualSelectors.Remove(manifest.Id);
+                manualSelectors.TryRemove(manifest.Id, out _);
                 VideoShaderPackage? existing = existingIndex >= 0 ? packages[existingIndex] : null;
                 if (existingIndex >= 0)
                 {
@@ -422,12 +410,9 @@ public sealed class VideoShaderPackageCatalog : IDisposable
                         packages[existingIndex] = existing!;
                     else
                         packages.Remove(installed);
-                    if (installed.LoadedStage is { } installedStage)
-                        retiredStages.Add(installedStage);
                     throw;
                 }
-                if (existing?.LoadedStage is { } existingStage)
-                    retiredStages.Add(existingStage);
+                Publish();
             }
 
             TryDeleteDirectory(backup);
@@ -474,9 +459,10 @@ public sealed class VideoShaderPackageCatalog : IDisposable
                     exception);
             }
         }
+        Publish();
     }
 
-    private static VideoShaderPackage LoadPackage(
+    private VideoShaderPackage LoadPackage(
         string directory,
         string expectedId,
         bool isEnabled,
@@ -498,6 +484,7 @@ public sealed class VideoShaderPackageCatalog : IDisposable
             passCount,
             isEnabled,
             maximumSourceResolution,
+            Track,
             preloadedStage);
     }
 
@@ -745,6 +732,21 @@ public sealed class VideoShaderPackageCatalog : IDisposable
         }
     }
 
+    private void Publish() => Volatile.Write(ref published, packages.ToArray());
+
+    private void Track(FileVideoScaleStage stage)
+    {
+        lock (stages)
+        {
+            if (!disposed)
+            {
+                stages.Add(stage);
+                return;
+            }
+        }
+        stage.Dispose();
+    }
+
     private void NotifyChanged()
     {
         try
@@ -764,41 +766,41 @@ public sealed class VideoShaderPackageCatalog : IDisposable
             if (disposed)
                 return;
             disposed = true;
-            foreach (VideoShaderPackage package in packages)
-                package.LoadedStage?.Dispose();
-            foreach (FileVideoScaleStage stage in retiredStages)
-                stage.Dispose();
+            lock (stages)
+            {
+                foreach (FileVideoScaleStage stage in stages)
+                    stage.Dispose();
+                stages.Clear();
+            }
             packages.Clear();
-            retiredStages.Clear();
             manualSelectors.Clear();
+            Publish();
         }
     }
 
     private IVideoScaleStage? ResolvePackage(string? packageId, in VideoScaleStageContext context)
     {
-        lock (sync)
+        VideoShaderPackage[] current = Volatile.Read(ref published);
+        if (packageId is not null)
         {
-            if (packageId is not null)
-            {
-                VideoShaderPackage? package = packages.FirstOrDefault(candidate => candidate.Id == packageId);
-                FileVideoScaleStage? stage = package?.ResolveStage();
-                return stage?.Supports(context) == true ? stage : null;
-            }
-
-            int sourceResolution = Math.Min(context.Scaling.SourceWidth, context.Scaling.SourceHeight);
-            foreach (VideoShaderPackage package in packages)
-            {
-                if (!package.IsEnabled ||
-                    (package.MaximumSourceResolution > 0 && sourceResolution > package.MaximumSourceResolution))
-                {
-                    continue;
-                }
-                FileVideoScaleStage? stage = package.ResolveStage();
-                if (stage?.ShouldRun(context) == true)
-                    return stage;
-            }
-            return null;
+            VideoShaderPackage? package = current.FirstOrDefault(candidate => candidate.Id == packageId);
+            FileVideoScaleStage? stage = package?.ResolveStage();
+            return stage?.Supports(context) == true ? stage : null;
         }
+
+        int sourceResolution = Math.Min(context.Scaling.SourceWidth, context.Scaling.SourceHeight);
+        foreach (VideoShaderPackage package in current)
+        {
+            if (!package.IsEnabled ||
+                (package.MaximumSourceResolution > 0 && sourceResolution > package.MaximumSourceResolution))
+            {
+                continue;
+            }
+            FileVideoScaleStage? stage = package.ResolveStage();
+            if (stage?.ShouldRun(context) == true)
+                return stage;
+        }
+        return null;
     }
 
     private sealed class PackageSelector(VideoShaderPackageCatalog catalog, string? packageId) : IVideoScaleStage

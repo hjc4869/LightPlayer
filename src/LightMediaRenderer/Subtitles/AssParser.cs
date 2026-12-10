@@ -34,6 +34,8 @@ internal static class AssParser
         var section = Section.None;
         string[]? styleFormat = null;
         string[]? eventFormat = null;
+        bool hasPlayResX = false;
+        bool hasPlayResY = false;
 
         while (reader.ReadLine() is { } rawLine)
         {
@@ -59,7 +61,7 @@ internal static class AssParser
             switch (section)
             {
                 case Section.ScriptInfo:
-                    ApplyScriptInfo(document.ScriptInfo, key, value);
+                    ApplyScriptInfo(document.ScriptInfo, key, value, ref hasPlayResX, ref hasPlayResY);
                     break;
 
                 case Section.Styles:
@@ -79,8 +81,21 @@ internal static class AssParser
             }
         }
 
+        CompletePlayRes(document.ScriptInfo, hasPlayResX, hasPlayResY);
         document.Finish();
         return document;
+    }
+
+    /// <summary>
+    /// Derives a missing <c>PlayRes</c> dimension from the other at 4:3, with 1280x1024 as the
+    /// exception, as VSFilter and libass do; only a script giving neither gets 384x288.
+    /// </summary>
+    private static void CompletePlayRes(AssScriptInfo info, bool hasX, bool hasY)
+    {
+        if (hasX && !hasY)
+            info.PlayResY = info.PlayResX == 1280 ? 1024 : (int)Math.Max(1, info.PlayResX * 3L / 4);
+        else if (hasY && !hasX)
+            info.PlayResX = info.PlayResY == 1024 ? 1280 : (int)Math.Min(int.MaxValue, info.PlayResY * 4L / 3);
     }
 
     private static Section IdentifySection(ReadOnlySpan<char> name)
@@ -100,27 +115,33 @@ internal static class AssParser
         return Section.None;
     }
 
-    private static void ApplyScriptInfo(AssScriptInfo info, ReadOnlySpan<char> key, string value)
+    private static void ApplyScriptInfo(
+        AssScriptInfo info,
+        ReadOnlySpan<char> key,
+        string value,
+        ref bool hasPlayResX,
+        ref bool hasPlayResY)
     {
         if (key.Equals("PlayResX", StringComparison.OrdinalIgnoreCase))
         {
             if (TryParseInt(value, out int x) && x > 0)
+            {
                 info.PlayResX = x;
+                hasPlayResX = true;
+            }
         }
         else if (key.Equals("PlayResY", StringComparison.OrdinalIgnoreCase))
         {
             if (TryParseInt(value, out int y) && y > 0)
+            {
                 info.PlayResY = y;
+                hasPlayResY = true;
+            }
         }
         else if (key.Equals("WrapStyle", StringComparison.OrdinalIgnoreCase))
         {
             if (TryParseInt(value, out int wrap))
                 info.WrapStyle = wrap;
-        }
-        else if (key.Equals("LayoutResX", StringComparison.OrdinalIgnoreCase))
-        {
-            if (TryParseInt(value, out int layoutX) && layoutX > 0)
-                info.LayoutResX = layoutX;
         }
         else if (key.Equals("LayoutResY", StringComparison.OrdinalIgnoreCase))
         {
@@ -145,6 +166,7 @@ internal static class AssParser
         string[] fields = SplitFields(row, format.Length);
         var style = new AssStyle();
         bool named = false;
+        int alphaLevel = 0;
 
         for (int i = 0; i < format.Length && i < fields.Length; i++)
         {
@@ -178,7 +200,19 @@ internal static class AssParser
                 case "marginr": style.MarginR = (int)ParseDouble(field, style.MarginR); break;
                 case "marginv": style.MarginV = (int)ParseDouble(field, style.MarginV); break;
                 case "encoding": style.Encoding = (int)ParseDouble(field, style.Encoding); break;
+                case "alphalevel": alphaLevel = (int)ParseDouble(field, alphaLevel); break;
             }
+        }
+
+        if (legacy)
+        {
+            // As in VSFilter and libass, SSA outlines in BackColour, AlphaLevel is the transparency
+            // of every other colour, and the back colour is always half transparent.
+            byte front = (byte)(255 - Math.Clamp(alphaLevel, 0, 255));
+            style.PrimaryColour = style.PrimaryColour.WithAlpha(front);
+            style.SecondaryColour = style.SecondaryColour.WithAlpha(front);
+            style.OutlineColour = style.BackColour.WithAlpha(front);
+            style.BackColour = style.BackColour.WithAlpha(255 - 0x80);
         }
 
         if (named && style.Name.Length > 0)
@@ -254,7 +288,7 @@ internal static class AssParser
     }
 
     /// <summary>SSA counts 1-3 along the bottom and adds 4 for top titles, 8 for mid titles.</summary>
-    private static int ConvertLegacyAlignment(int value)
+    internal static int ConvertLegacyAlignment(int value)
     {
         int horizontal = value & 0x3;
         if (horizontal is < 1 or > 3)

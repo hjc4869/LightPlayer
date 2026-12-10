@@ -20,6 +20,7 @@ public sealed class PlaybackQueueController : IDisposable
     private static readonly TimeSpan DefaultBufferTarget = TimeSpan.FromMilliseconds(750);
     private static readonly TimeSpan LoopDelay = TimeSpan.FromMilliseconds(15);
     private static readonly TimeSpan BackendErrorRepeatInterval = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RateChangeDrainMargin = TimeSpan.FromMilliseconds(500);
 
     private readonly Random random = new();
     private readonly ObservableCollection<PlaybackQueueItem> items = new();
@@ -60,13 +61,9 @@ public sealed class PlaybackQueueController : IDisposable
 
     public event EventHandler<PlaybackQueueTrackStartedEventArgs>? TrackStarted;
 
-    public event EventHandler<PlaybackQueueTrackEndedEventArgs>? TrackEnded;
-
     public event EventHandler<PlaybackQueueErrorEventArgs>? ErrorOccurred;
 
     public event EventHandler<string>? BackendError;
-
-    public event EventHandler<string>? Underrun;
 
     /// <summary>Raised when the audio backend adopts a volume set outside the app (e.g. the system mixer).</summary>
     public event EventHandler<float>? VolumeChanged;
@@ -382,19 +379,6 @@ public sealed class PlaybackQueueController : IDisposable
         return true;
     }
 
-    public PlaybackMode CycleMode()
-    {
-        Mode = mode switch
-        {
-            PlaybackMode.Sequential => PlaybackMode.ListLoop,
-            PlaybackMode.ListLoop => PlaybackMode.SingleTrackLoop,
-            PlaybackMode.SingleTrackLoop => PlaybackMode.Random,
-            PlaybackMode.Random => PlaybackMode.Sequential,
-            _ => PlaybackMode.Sequential
-        };
-        return Mode;
-    }
-
     public bool RemoveAt(int index)
     {
         ThrowIfDisposed();
@@ -549,24 +533,6 @@ public sealed class PlaybackQueueController : IDisposable
                 }
             }
         }
-    }
-
-    public PlaybackQueueSnapshot CreateSnapshot()
-    {
-        return CreateSnapshot(Volume, sourcePosition);
-    }
-
-    public PlaybackQueueSnapshot CreateSnapshot(float snapshotVolume, TimeSpan position)
-    {
-        var orderedItems = sequentialBackup ?? items.ToList();
-        var current = Current;
-        var snapshotIndex = current is null ? -1 : orderedItems.IndexOf(current);
-        return new PlaybackQueueSnapshot(
-            orderedItems.ToArray(),
-            snapshotIndex,
-            mode,
-            snapshotVolume,
-            position);
     }
 
     public void Restore(PlaybackQueueSnapshot snapshot)
@@ -744,12 +710,13 @@ public sealed class PlaybackQueueController : IDisposable
         // Resolve the decode/output target live for this track: a fixed rate when "Always resample"
         // is on, otherwise the track's own native rate (a null target lets the decoder keep the
         // source rate). EnsureOutput then recreates the device only when this rate actually changes.
+        // Awaits keep the owner context: queue state is only read and changed there.
         var sourceFactory = PcmSourceFactory;
         var platform = sourceFactory is null
-            ? await mediaResolver.ResolvePlatformAsync(new MediaReference(item.SourceId, item.FilePath), cancellationToken).ConfigureAwait(false)
+            ? await mediaResolver.ResolvePlatformAsync(new MediaReference(item.SourceId, item.FilePath), cancellationToken)
             : null;
         using var stream = platform is not null
-            ? await platform.OpenMediaFileAsync(item.FilePath, cancellationToken).ConfigureAwait(false)
+            ? await platform.OpenMediaFileAsync(item.FilePath, cancellationToken)
             : null;
         var hasCueEnd = isCue && item.Duration > TimeSpan.Zero;
         var cueEndPosition = trackStart + item.Duration;
@@ -757,8 +724,9 @@ public sealed class PlaybackQueueController : IDisposable
             item, fileStartPosition, hasCueEnd ? cueEndPosition : null, AlwaysResample, PreferredSampleRate))
             ?? InProcessPcmPlaybackSource.ForStream(stream!, fileStartPosition, hasCueEnd ? cueEndPosition : null,
                 ResolveOutputSampleRate, audioSeparation);
-        await source.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await source.OpenAsync(cancellationToken);
         Volatile.Write(ref separationActive, source.UsesAudioSeparation);
+        await DrainBeforeRateChangeAsync(outputContext, source.Format, cancellationToken);
         ClearActiveTrackInitialization(initialization);
         var output = await EnsureOutputAsync(outputContext, source.Format, options.BufferTarget, cancellationToken);
         SetInitializing(false);
@@ -781,7 +749,7 @@ public sealed class PlaybackQueueController : IDisposable
         var durationLimit = options.DurationPerTrack ?? TimeSpan.MaxValue;
 
         AudioOutputReadResult CompleteOutput() =>
-            CanContinueAfterCurrent()
+            state.NextSourceExpected
                 ? AudioOutputReadResult.CompleteWithNextSource
                 : AudioOutputReadResult.Complete;
 
@@ -868,6 +836,11 @@ public sealed class PlaybackQueueController : IDisposable
                 }
 
                 output.Volume = Volume;
+                // The audio callback reads this decision instead of the queue it is made from.
+                lock (sourceGate)
+                {
+                    state.NextSourceExpected = CanContinueAfterCurrent();
+                }
 
                 if (!state.OutputStarted && !paused)
                 {
@@ -881,7 +854,11 @@ public sealed class PlaybackQueueController : IDisposable
                     {
                         UpdateRuntimeStatus(ToTrackRelative(source.Position), output.PlayedDuration, output.BufferedDuration);
                     }
-                    await Task.Delay(LoopDelay, cancellationToken);
+                    // Every way out of the pause arrives as a control command.
+                    if (!await controls.WaitToReadAsync(cancellationToken))
+                    {
+                        await Task.Delay(LoopDelay, cancellationToken);
+                    }
                     continue;
                 }
 
@@ -929,6 +906,24 @@ public sealed class PlaybackQueueController : IDisposable
         return CompleteTrack(summary, item, state, output, stopwatch.Elapsed, PlaybackTrackOutcome.Quit, keepOutputQueued: false);
     }
 
+    // A device recreated for a new rate would drop the previous track's queued tail, so it plays out first.
+    private static async Task DrainBeforeRateChangeAsync(
+        PlaybackOutputContext outputContext, AudioFormat format, CancellationToken cancellationToken)
+    {
+        if (outputContext is not { Output: { } output, Format: { } currentFormat } ||
+            currentFormat.SampleRate == format.SampleRate)
+        {
+            return;
+        }
+
+        var deadline = Environment.TickCount64 + (long)(output.BufferedDuration + RateChangeDrainMargin).TotalMilliseconds;
+        while (output.State == AudioOutputState.Playing && output.SourceExhausted && !output.IsDrained &&
+               Environment.TickCount64 < deadline)
+        {
+            await Task.Delay(LoopDelay, cancellationToken);
+        }
+    }
+
     private async Task<IAudioOutputDevice> EnsureOutputAsync(
         PlaybackOutputContext outputContext, AudioFormat format, TimeSpan bufferTarget, CancellationToken cancellationToken)
     {
@@ -957,7 +952,6 @@ public sealed class PlaybackQueueController : IDisposable
             static state => state.Controller.PublishBackendError(state.Error),
             (Controller: this, Error: error),
             preferLocal: false);
-        output.Underrun += (_, message) => Underrun?.Invoke(this, message);
         output.VolumeChanged += OnOutputVolumeChanged;
         outputContext.Output = output;
         outputContext.Format = format;
@@ -1019,7 +1013,6 @@ public sealed class PlaybackQueueController : IDisposable
             Console.WriteLine(
                 $"[Playback] NOTE: '{item.DisplayName}' ended before playback ever started (immediate skip to next track).");
         }
-        TrackEnded?.Invoke(this, new PlaybackQueueTrackEndedEventArgs(item, CurrentIndex, items.Count, ToTrackEndReason(outcome), state.DecodedBytes, state.FrameCount, state.DecodedDuration, played, elapsed, underrunCount));
         return outcome;
     }
 
@@ -1584,17 +1577,6 @@ public sealed class PlaybackQueueController : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
     }
 
-    private static PlaybackQueueTrackEndReason ToTrackEndReason(PlaybackTrackOutcome outcome)
-    {
-        return outcome switch
-        {
-            PlaybackTrackOutcome.TrackEnded => PlaybackQueueTrackEndReason.Ended,
-            PlaybackTrackOutcome.Quit => PlaybackQueueTrackEndReason.Stopped,
-            PlaybackTrackOutcome.Next or PlaybackTrackOutcome.Previous or PlaybackTrackOutcome.Restart => PlaybackQueueTrackEndReason.Skipped,
-            _ => PlaybackQueueTrackEndReason.Ended
-        };
-    }
-
     private sealed class TrackPlaybackState
     {
         public long DecodedBytes { get; set; }
@@ -1608,6 +1590,8 @@ public sealed class PlaybackQueueController : IDisposable
         public bool Started { get; set; }
 
         public bool OutputStarted { get; set; }
+
+        public bool NextSourceExpected { get; set; }
 
         public void ResetAfterSeek()
         {

@@ -7,6 +7,7 @@ using LightStudio.Logging;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -80,7 +81,7 @@ public class MediaIndexer
         var budget = new ScanWorkBudget(platform, cancellationToken);
         HasChanges = false;
         var exceptions = new ConcurrentBag<Tuple<string, Exception>>();
-        var excluded = PathExclusion.GetExcludedPath();
+        var excluded = PathExclusion.GetExcludedPath(platform);
         var discPlatform = platform as IVideoDiscPlatformIO;
         bool supportsDiscImages = discPlatform is not null &&
             (discPlatform.SupportsVideoDisc(VideoMediaKind.Dvd) ||
@@ -89,14 +90,22 @@ public class MediaIndexer
         // Everything already indexed, keyed by path. Entries are removed as they are seen on disk;
         // whatever is left at the end has been deleted or moved.
         var known = new Dictionary<string, DbVideoFile>(pathComparer);
-        foreach (var existing in await m_database.GetAllVideoFilesAsync().ConfigureAwait(false))
+        foreach (var existing in await m_database.GetAllVideoFilesAsync(cancellationToken).ConfigureAwait(false))
         {
             await budget.YieldAsync();
             known[existing.Path] = existing;
         }
 
+        foreach (var (path, stamps) in await m_database.GetVideoExternalAudioStampsAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (known.TryGetValue(path, out var existing))
+            {
+                existing.ExternalAudioStamps = stamps;
+            }
+        }
+
         var knownImages = new Dictionary<string, DbImageFile>(pathComparer);
-        foreach (var existing in await m_database.GetAllImageFilesAsync().ConfigureAwait(false))
+        foreach (var existing in await m_database.GetAllImageFilesAsync(cancellationToken).ConfigureAwait(false))
         {
             await budget.YieldAsync();
             knownImages[existing.Path] = existing;
@@ -130,6 +139,7 @@ public class MediaIndexer
         }
 
         var enumerationComplete = true;
+        var walk = new FolderWalkSet(pathComparer);
         foreach (var root in folders)
         {
             if (cancellationToken.IsCancellationRequested) break;
@@ -141,13 +151,18 @@ public class MediaIndexer
                 try
                 {
                     await budget.YieldAsync();
+                    if (!await walk.TryEnterAsync(current, parent, cancellationToken).ConfigureAwait(false))
+                    {
+                        continue;
+                    }
+
                     string[] directories = await platform
                         .ListFoldersFullNameInPathAsync(current, cancellationToken).ConfigureAwait(false);
                     var files = await platform
                         .ListFilesFullNameInPathAsync(current, cancellationToken).ConfigureAwait(false);
 
                     VideoDiscStructureInfo disc = await VideoDiscStructure
-                        .DetectAsync(platform, current, directories)
+                        .DetectAsync(platform, current, directories, cancellationToken)
                         .ConfigureAwait(false);
                     if (disc is not null)
                     {
@@ -162,7 +177,7 @@ public class MediaIndexer
                         }
 
                         VideoDiscMeasurement measurement = await VideoDiscStructure
-                            .MeasureAsync(platform, current)
+                            .MeasureAsync(platform, current, cancellationToken)
                             .ConfigureAwait(false);
                         DateTimeOffset lastModified = measurement.LastModified > DateTimeOffset.MinValue
                             ? measurement.LastModified
@@ -186,6 +201,9 @@ public class MediaIndexer
                         stack.Push((directory, current));
                     }
 
+                    var audioSidecars = SidecarCandidates(files, ExternalAudioFormats);
+                    var subtitleSidecars = SidecarCandidates(files, ExternalSubtitleFormats);
+                    var audioStamps = audioSidecars.Length == 0 ? null : SidecarStamps(files, ExternalAudioFormats);
                     foreach (var file in files)
                     {
                         await budget.YieldAsync();
@@ -198,6 +216,7 @@ public class MediaIndexer
                             continue;
                         }
 
+                        var externalAudio = isImage ? null : MediaContainerFormats.FindSidecars(file.Name, audioSidecars, ExternalAudioFormats);
                         await candidateChannel.Writer.WriteAsync(new MediaCandidate(
                             file.Path,
                             file.Name,
@@ -206,10 +225,11 @@ public class MediaIndexer
                             current,
                             root,
                             VideoMediaKind.File,
-                            isImage ? null : await FindSidecarsAsync(file, files, ExternalAudioFormats, budget).ConfigureAwait(false),
-                            isImage ? null : await FindSidecarsAsync(file, files, ExternalSubtitleFormats, budget).ConfigureAwait(false),
+                            externalAudio,
+                            isImage ? null : MediaContainerFormats.FindSidecars(file.Name, subtitleSidecars, ExternalSubtitleFormats),
                             isImage,
-                            file.CreatedUtc), cancellationToken).ConfigureAwait(false);
+                            file.CreatedUtc,
+                            JoinStamps(externalAudio, audioStamps)), cancellationToken).ConfigureAwait(false);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -243,43 +263,10 @@ public class MediaIndexer
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var total = await m_database.CountVideoFilesAsync().ConfigureAwait(false);
-        ImageIndexedCount = await m_database.CountImageFilesAsync().ConfigureAwait(false);
+        var total = await m_database.CountVideoFilesAsync(cancellationToken).ConfigureAwait(false);
+        ImageIndexedCount = await m_database.CountImageFilesAsync(cancellationToken).ConfigureAwait(false);
         m_scannedCount = 0;
         return new Tuple<int, List<Tuple<string, Exception>>>(total, exceptions.ToList());
-    }
-
-    /// <summary>
-    /// Matches <c>video-name.&lt;anything&gt;.&lt;ext&gt;</c> and bare <c>video-name.&lt;ext&gt;</c>
-    /// beside the video, which is the convention for language-tagged sidecar tracks
-    /// (for example, <c>show.mkv</c> with <c>show.ja.ass</c>, <c>show.srt</c>, or <c>show.ja.mka</c>).
-    /// </summary>
-    private static async Task<List<string>> FindSidecarsAsync(
-        IFile video, IReadOnlyList<IFile> siblings, IReadOnlySet<string> extensions, ScanWorkBudget budget)
-    {
-        var stem = Path.GetFileNameWithoutExtension(video.Name);
-        if (string.IsNullOrEmpty(stem))
-        {
-            return null;
-        }
-
-        var prefix = stem + ".";
-        List<string> matches = null;
-        foreach (var sibling in siblings)
-        {
-            await budget.YieldAsync();
-            if (ReferenceEquals(sibling, video) ||
-                !sibling.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
-                !extensions.Contains(Path.GetExtension(sibling.Name)))
-            {
-                continue;
-            }
-
-            (matches ??= new List<string>()).Add(sibling.Path);
-        }
-
-        matches?.Sort(StringComparer.OrdinalIgnoreCase);
-        return matches;
     }
 
     private async Task ProbeWorkerAsync(
@@ -318,13 +305,26 @@ public class MediaIndexer
                 var audioPaths = DbVideoFile.JoinPaths(candidate.ExternalAudio);
                 var subtitlePaths = DbVideoFile.JoinPaths(candidate.ExternalSubtitles);
                 DateTimeOffset lastModified = candidate.LastModified;
-                DbVideoAudioStream[] sidecarAudioStreams = await ProbeSidecarAudioStreamsAsync(
-                    candidate.ExternalAudio,
-                    exceptions, cancellationToken).ConfigureAwait(false);
+                known.TryGetValue(candidate.Path, out var existing);
+                string audioStamps = candidate.ExternalAudioStamps;
+                DbVideoAudioStream[] sidecarAudioStreams;
+                if (audioStamps is not null && existing?.ExternalAudioStamps == audioStamps &&
+                    existing.ExternalAudioPaths == audioPaths)
+                {
+                    sidecarAudioStreams = [.. existing.AudioStreams.Where(stream => stream.SourcePath is not null)];
+                }
+                else
+                {
+                    (sidecarAudioStreams, bool complete) = await ProbeSidecarAudioStreamsAsync(
+                        candidate.ExternalAudio,
+                        exceptions, cancellationToken).ConfigureAwait(false);
+                    audioStamps = complete ? audioStamps : null;
+                }
+
                 bool isDisc = candidate.MediaKind != VideoMediaKind.File ||
                     MediaContainerFormats.DiscImage.Contains(Path.GetExtension(candidate.Path));
 
-                if (known.TryGetValue(candidate.Path, out var existing) &&
+                if (existing is not null &&
                     existing.FileLastModifiedDate >= lastModified &&
                     (!isDisc ||
                         (existing.MediaKind != VideoMediaKind.File &&
@@ -332,18 +332,26 @@ public class MediaIndexer
                                 existing.MediaKind == candidate.MediaKind) &&
                             existing.FileSize == candidate.FileSize)))
                 {
-                    // Content is unchanged, but a sidecar may have appeared or gone away since the
-                    // last scan, or its own stream table may have changed.
+                    // Content is unchanged, but its library root or a sidecar may have changed since
+                    // the last scan, or a sidecar's own stream table may have changed.
                     DbVideoAudioStream[] audioStreams =
                     [
                         .. existing.AudioStreams.Where(stream => stream.SourcePath is null),
                         .. sidecarAudioStreams,
                     ];
                     if (existing.ExternalAudioPaths != audioPaths ||
+                        existing.ExternalAudioStamps != audioStamps ||
                         existing.ExternalSubtitlePaths != subtitlePaths ||
-                        !AudioStreamsEqual(existing.AudioStreams, audioStreams))
+                        !AudioStreamsEqual(existing.AudioStreams, audioStreams) ||
+                        existing.FolderPath != candidate.FolderPath ||
+                        existing.LibraryRoot != candidate.LibraryRoot ||
+                        existing.FileName != candidate.FileName)
                     {
+                        existing.FolderPath = candidate.FolderPath;
+                        existing.LibraryRoot = candidate.LibraryRoot;
+                        existing.FileName = candidate.FileName;
                         existing.ExternalAudioPaths = audioPaths;
+                        existing.ExternalAudioStamps = audioStamps;
                         existing.ExternalSubtitlePaths = subtitlePaths;
                         existing.AudioStreams = audioStreams;
                         await output.WriteAsync((existing, null), cancellationToken).ConfigureAwait(false);
@@ -394,6 +402,7 @@ public class MediaIndexer
                             ? CalculateBitRate(fileSize, probe.Duration)
                             : 0,
                     ExternalAudioPaths = audioPaths,
+                    ExternalAudioStamps = audioStamps,
                     ExternalSubtitlePaths = subtitlePaths,
                     DatabaseItemAddedDate = existing?.DatabaseItemAddedDate ?? DateTimeOffset.UtcNow,
                     FileLastModifiedDate = lastModified,
@@ -464,17 +473,18 @@ public class MediaIndexer
         await output.WriteAsync((null, image), cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<DbVideoAudioStream[]> ProbeSidecarAudioStreamsAsync(
+    private async Task<(DbVideoAudioStream[] Streams, bool Complete)> ProbeSidecarAudioStreamsAsync(
         IReadOnlyList<string> paths,
         ConcurrentBag<Tuple<string, Exception>> exceptions,
         CancellationToken cancellationToken)
     {
         if (paths is null || paths.Count == 0)
         {
-            return [];
+            return ([], true);
         }
 
         var result = new List<DbVideoAudioStream>();
+        var complete = true;
         foreach (string path in paths)
         {
             try
@@ -490,14 +500,16 @@ public class MediaIndexer
             catch (Exception ex) when (FileAccessErrors.IsAccessDenied(ex))
             {
                 AppLog.Warning("Library.Scan", $"Skipping inaccessible sidecar audio {path}.", ex);
+                complete = false;
             }
             catch (Exception ex)
             {
                 exceptions.Add(new Tuple<string, Exception>(path, ex));
+                complete = false;
             }
         }
 
-        return result.ToArray();
+        return (result.ToArray(), complete);
     }
 
     private static DbVideoAudioStream ToDatabaseAudioStream(AudioStreamProbeInfo stream, string sourcePath) => new()
@@ -650,10 +662,52 @@ public class MediaIndexer
         string FolderPath,
         string LibraryRoot,
         VideoMediaKind MediaKind,
-        List<string> ExternalAudio,
-        List<string> ExternalSubtitles,
+        IReadOnlyList<string> ExternalAudio,
+        IReadOnlyList<string> ExternalSubtitles,
         bool IsImage = false,
-        DateTimeOffset? CreatedUtc = null);
+        DateTimeOffset? CreatedUtc = null,
+        string ExternalAudioStamps = null);
+
+    private static (string Name, string Path)[] SidecarCandidates(IFile[] files, IReadOnlySet<string> formats) =>
+        [.. files.Where(file => formats.Contains(Path.GetExtension(file.Name))).Select(file => (file.Name, file.Path))];
+
+    private static Dictionary<string, string> SidecarStamps(IFile[] files, IReadOnlySet<string> formats)
+    {
+        var stamps = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var file in files)
+        {
+            if (formats.Contains(Path.GetExtension(file.Name)))
+            {
+                stamps[file.Path] = file.LastModifiedUtc > DateTime.UnixEpoch
+                    ? string.Create(CultureInfo.InvariantCulture, $"{file.LastModifiedUtc.Ticks}:{file.SizeInBytes}")
+                    : null;
+            }
+        }
+
+        return stamps;
+    }
+
+    /// <summary>Joins the stamps of the given sidecars, or returns null when one has no known modification time.</summary>
+    private static string JoinStamps(IReadOnlyList<string> paths, Dictionary<string, string> stamps)
+    {
+        if (paths is null || paths.Count == 0)
+        {
+            return null;
+        }
+
+        var parts = new string[paths.Count];
+        for (var index = 0; index < paths.Count; index++)
+        {
+            if (!stamps.TryGetValue(paths[index], out var stamp) || stamp is null)
+            {
+                return null;
+            }
+
+            parts[index] = stamp;
+        }
+
+        return string.Join('\n', parts);
+    }
 
     private static string LeafName(string path)
     {

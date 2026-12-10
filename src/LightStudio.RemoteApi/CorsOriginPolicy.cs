@@ -34,7 +34,7 @@ public sealed class CorsOriginPolicy
     /// <summary>
     /// Reads a written list of origins. Entries are separated by commas, semicolons or whitespace,
     /// and each is either a full origin (<c>https://lmp.hjc.im</c>), a bare host name that matches
-    /// any scheme (<c>lmp.hjc.im</c>), or <c>*</c> for every origin.
+    /// it over HTTP or HTTPS (<c>lmp.hjc.im</c>), or <c>*</c> for every origin.
     /// </summary>
     public static IReadOnlyList<string> Split(string? text) =>
         string.IsNullOrWhiteSpace(text)
@@ -93,8 +93,9 @@ public sealed class CorsOriginPolicy
 
         return allowAny ||
             origins.Contains(Origin(parsed)) ||
-            hosts.Contains(parsed.Host.ToLowerInvariant()) ||
-            hosts.Contains($"{parsed.Host.ToLowerInvariant()}:{parsed.Port}");
+            (parsed.Scheme is "http" or "https" &&
+                (hosts.Contains(parsed.Host.ToLowerInvariant()) ||
+                    hosts.Contains($"{parsed.Host.ToLowerInvariant()}:{parsed.Port}")));
     }
 
     /// <summary>Scheme, host and non-default port, which is all an Origin header ever carries.</summary>

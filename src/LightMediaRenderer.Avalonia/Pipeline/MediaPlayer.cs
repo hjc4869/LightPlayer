@@ -73,6 +73,9 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
     public event EventHandler<BitmapSubtitleDocument?>? BitmapSubtitlesChanged;
     public event EventHandler? ChaptersChanged;
 
+    /// <summary>Raised, off the UI thread, when the audio output adopts a volume set outside the player (e.g. the system mixer).</summary>
+    public event EventHandler<float>? VolumeChanged;
+
     public MediaInfo? Info => session?.Info;
     public TimeSpan Duration => Info?.Duration ?? TimeSpan.Zero;
     public bool HasVideo => session?.HasVideo == true;
@@ -177,10 +180,6 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
     public Task OpenOwnedAsync(Func<IMediaSourceProvider> createProvider) =>
         OpenAsync(new MediaDecodeSession(options, createProvider));
 
-    public void Open(string path) => Observe(OpenAsync(path));
-    public void Open(Func<Stream> openStream, string? name = null) => Observe(OpenAsync(openStream, name));
-    public void Open(IMediaSourceProvider provider) => Observe(OpenAsync(provider));
-
     public Task OpenAsync(IMediaDecodeSession opened, CancellationToken cancellationToken = default) => dispatcher.InvokeAsync(async () =>
     {
         ArgumentNullException.ThrowIfNull(opened);
@@ -271,24 +270,30 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
             await device.DisposeAsync();
             throw new OperationCanceledException(token);
         }
-        audioRenderer = new AudioRenderer(opened.AudioFrames, device, clock, statistics, () => opened.Serial, options.AudioDeviceBuffer)
+        audioRenderer = new AudioRenderer(opened.AudioFrames, device, clock, () => opened.Serial, options.AudioDeviceBuffer)
         {
             Volume = requestedVolume,
         };
         audioRenderer.EndOfStream += OnAudioEnded;
         audioRenderer.DeviceFailed += OnDeviceFailed;
         audioRenderer.ClockChanged += OnAudioClockChanged;
+        audioRenderer.VolumeChanged += OnAudioVolumeChanged;
         audioRenderer.Start();
     }
 
     public void Play() => Observe(PlayAsync());
     public Task PlayAsync() => dispatcher.InvokeAsync(async () =>
     {
-        if (session is null || session.IsFaulted || state == PlaybackState.Opening)
+        IMediaDecodeSession? current = session;
+        if (current is null || current.IsFaulted || state == PlaybackState.Opening)
             return;
         playing = true;
         if (state == PlaybackState.EndOfStream)
+        {
             await SeekCoreAsync(TimeSpan.Zero);
+            if (!playing || disposed || !ReferenceEquals(session, current) || current.IsFaulted)
+                return;
+        }
         SetState(PlaybackState.Playing);
         await ResumePlaybackAsync();
     });
@@ -382,6 +387,9 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
         if (audioRenderer is { } audio)
         {
             await audio.HoldAsync();
+            // A close that started meanwhile stops and disposes this renderer's device.
+            if (!ReferenceEquals(session, owner) || cancellation?.IsCancellationRequested != false)
+                return;
             await audio.FlushDeviceAsync();
         }
     });
@@ -593,6 +601,9 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
         session = null;
         cancellation?.Cancel();
         closing?.CancelPendingOperations();
+        // Seeks and track changes already admitted end, cancelled, before their session and outputs go.
+        await seekGate.WaitAsync();
+        seekGate.Release();
         if (videoScheduler is { } video)
         {
             video.EndOfStream -= OnVideoEnded;
@@ -605,6 +616,7 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
             audio.EndOfStream -= OnAudioEnded;
             audio.ClockChanged -= OnAudioClockChanged;
             audio.DeviceFailed -= OnDeviceFailed;
+            audio.VolumeChanged -= OnAudioVolumeChanged;
             await audio.StopAsync();
             await audio.Device.DisposeAsync();
             audioRenderer = null;
@@ -695,6 +707,14 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
     }
     private void OnDeviceFailed(object? sender, string message) => ErrorOccurred?.Invoke(this, message);
     private void OnAudioClockChanged(object? sender, EventArgs args) => videoScheduler?.NotifyClockChanged();
+
+    // The output already plays at this level, so it becomes the requested volume without being sent back.
+    private void OnAudioVolumeChanged(object? sender, float level)
+    {
+        requestedVolume = level;
+        VolumeChanged?.Invoke(this, level);
+    }
+
     private void OnVideoEnded(object? sender, EventArgs args) { videoEnded = true; CheckFinished(); }
     private void OnAudioEnded(object? sender, EventArgs args) { audioEnded = true; CheckFinished(); }
 

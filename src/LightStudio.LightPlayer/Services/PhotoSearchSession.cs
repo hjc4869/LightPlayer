@@ -79,9 +79,11 @@ public sealed class PhotoSearchSession
 
     private async Task LoadNamesAsync(SourceState source, CancellationToken cancellationToken)
     {
+        var connected = false;
         try
         {
             var services = await source.Source.EnsureConnectedAsync(cancellationToken).ConfigureAwait(false);
+            connected = true;
             source.Service = services.PhotoSearch;
             source.Finished = source.Service is null;
             if (services.VideoLibraryQuery is not IMediaLibraryQueryService media)
@@ -104,6 +106,8 @@ public sealed class PhotoSearchSession
         {
             AppLog.Warning("PhotoSearch", $"Photo name search failed for {source.Source.DisplayName}.", exception);
             source.Error = exception.Message;
+            // A source that could not be reached is not asked again for its semantic matches.
+            source.Finished |= !connected;
         }
     }
 
@@ -119,26 +123,30 @@ public sealed class PhotoSearchSession
                 source.Finished = true;
                 return;
             }
-            var page = await source.Service.SearchAsync(query, 100, source.Cursor, cancellationToken).ConfigureAwait(false);
-            source.RestartRequired = page.RestartRequired;
-            source.Finished = !page.IsAvailable || page.RestartRequired || page.NextCursor is null;
-            if (!page.IsAvailable || page.RestartRequired)
-                return;
-            if (page.Items.Count > 100 || page.Items.Any(item => !double.IsFinite(item.Score)) || page.TotalCount < 0 ||
-                page.NextCursor is not null && page.NextCursor == source.Cursor)
-                throw new InvalidOperationException("The photo source returned an invalid search page.");
-            source.Cursor = page.NextCursor;
-            source.PendingCount = page.TotalCount - source.ReadCount - page.Items.Count;
-            source.ReadCount += page.Items.Count;
-            foreach (var item in page.Items)
+            // Pages that only repeat photos already listed are skipped until one adds something.
+            while (source.Items.Count == 0 && !source.Finished)
             {
-                if (!source.SeenPaths.Add(item.Path))
-                    continue;
-                source.Items.Enqueue(item);
-                source.ListedCount++;
+                var page = await source.Service.SearchAsync(query, 100, source.Cursor, cancellationToken).ConfigureAwait(false);
+                source.RestartRequired = page.RestartRequired;
+                source.Finished = !page.IsAvailable || page.RestartRequired || page.NextCursor is null;
+                if (!page.IsAvailable || page.RestartRequired)
+                    return;
+                if (page.Items.Count > 100 || page.Items.Any(item => !double.IsFinite(item.Score)) || page.TotalCount < 0 ||
+                    page.NextCursor is not null && page.NextCursor == source.Cursor)
+                    throw new InvalidOperationException("The photo source returned an invalid search page.");
+                source.Cursor = page.NextCursor;
+                source.PendingCount = page.TotalCount is { } total
+                    ? Math.Max(0, total - source.ReadCount - page.Items.Count)
+                    : null;
+                source.ReadCount += page.Items.Count;
+                foreach (var item in page.Items)
+                {
+                    if (!source.SeenPaths.Add(item.Path))
+                        continue;
+                    source.Items.Enqueue(item);
+                    source.ListedCount++;
+                }
             }
-            if (source.Items.Count == 0 && !source.Finished)
-                await FillAsync(source, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

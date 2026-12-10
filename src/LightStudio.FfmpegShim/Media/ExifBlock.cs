@@ -301,6 +301,27 @@ internal static class ExifBlock
     private static bool IsTiff(ReadOnlySpan<byte> block) =>
         block.Length >= 8 && (block[0] == 0x49 || block[0] == 0x4D) && block[0] == block[1];
 
+    /// <summary>Whether the file is a JPEG XL container, which opens with its signature box.</summary>
+    internal static bool IsJpegXl(ReadOnlySpan<byte> header) =>
+        header.Length >= 12 && BoxType(header[4..]) == BoxType("JXL "u8);
+
+    internal static bool IsJpegXl(Stream stream)
+    {
+        if (!stream.CanSeek)
+            return false;
+        long origin = stream.Position;
+        try
+        {
+            stream.Position = 0;
+            Span<byte> header = stackalloc byte[12];
+            return stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false) == header.Length && IsJpegXl(header);
+        }
+        finally
+        {
+            stream.Position = origin;
+        }
+    }
+
     /// <summary>Whether the file opens with a box, which is the only thing worth walking for.</summary>
     private static bool IsIsoBaseMedia(ReadOnlySpan<byte> header)
     {
@@ -333,6 +354,11 @@ internal static class ExifBlock
                 break;
 
             byte marker = file[offset + 1];
+            if (marker == 0xFF)
+            {
+                offset++;
+                continue;
+            }
 
             // Standalone markers carry no length, and SOS is followed by entropy-coded data that
             // is not segmented at all, so there is nothing left to walk.
@@ -636,6 +662,8 @@ internal static class ExifBlock
 
         ReadOnlySpan<byte> itemInfo = default;
         ReadOnlySpan<byte> itemLocation = default;
+        ReadOnlySpan<byte> primary = default;
+        ReadOnlySpan<byte> references = default;
         int cursor = 0;
         while (TryReadBox(children, ref cursor, out uint type, out ReadOnlySpan<byte> payload))
         {
@@ -643,14 +671,24 @@ internal static class ExifBlock
                 itemInfo = payload;
             else if (type == BoxType("iloc"u8))
                 itemLocation = payload;
+            else if (type == BoxType("pitm"u8))
+                primary = payload;
+            else if (type == BoxType("iref"u8))
+                references = payload;
         }
 
-        return TryFindExifItemId(itemInfo, out uint itemId) &&
+        uint primaryId = primary.Length >= 6 && primary[0] == 0 ? BinaryPrimitives.ReadUInt16BigEndian(primary[4..])
+            : primary.Length >= 8 ? BinaryPrimitives.ReadUInt32BigEndian(primary[4..]) : 0;
+        return TryFindExifItemId(itemInfo, references, primaryId, out uint itemId) &&
                TryLocateItem(itemLocation, itemId, out construction, out offset, out length);
     }
 
-    /// <summary>The id of the item declared to hold an EXIF block, out of the item information box.</summary>
-    private static bool TryFindExifItemId(ReadOnlySpan<byte> itemInfo, out uint itemId)
+    /// <summary>
+    /// The id of the item declared to hold an EXIF block, out of the item information box: the one
+    /// describing the primary item, or the first when none does.
+    /// </summary>
+    private static bool TryFindExifItemId(ReadOnlySpan<byte> itemInfo, ReadOnlySpan<byte> references,
+        uint primaryId, out uint itemId)
     {
         itemId = 0;
         if (itemInfo.Length < 6)
@@ -663,6 +701,7 @@ internal static class ExifBlock
 
         ReadOnlySpan<byte> entries = itemInfo[position..];
         int offset = 0;
+        bool found = false;
         while (TryReadBox(entries, ref offset, out uint type, out ReadOnlySpan<byte> entry))
         {
             if (type != BoxType("infe"u8) || entry.Length < 12)
@@ -685,13 +724,42 @@ internal static class ExifBlock
 
             if (BinaryPrimitives.ReadUInt32BigEndian(entry[cursor..]) == BoxType("Exif"u8))
             {
-                itemId = id;
-                return true;
+                bool describesPrimary = Describes(references, id, primaryId);
+                if (!found || describesPrimary)
+                    itemId = id;
+                if (describesPrimary)
+                    return true;
+                found = true;
             }
         }
 
+        return found;
+    }
+
+    /// <summary>Whether the item reference box has a <c>cdsc</c> reference from one item to another.</summary>
+    private static bool Describes(ReadOnlySpan<byte> references, uint from, uint to)
+    {
+        if (references.Length < 4)
+            return false;
+        int idSize = references[0] == 0 ? 2 : 4;
+        ReadOnlySpan<byte> entries = references[4..];
+        int offset = 0;
+        while (TryReadBox(entries, ref offset, out uint type, out ReadOnlySpan<byte> entry))
+        {
+            if (type != BoxType("cdsc"u8) || entry.Length < idSize + 2 || ReadItemId(entry, idSize) != from)
+                continue;
+            int count = BinaryPrimitives.ReadUInt16BigEndian(entry[idSize..]);
+            for (int index = 0, cursor = idSize + 2; index < count && cursor <= entry.Length - idSize; index++, cursor += idSize)
+            {
+                if (ReadItemId(entry[cursor..], idSize) == to)
+                    return true;
+            }
+        }
         return false;
     }
+
+    private static uint ReadItemId(ReadOnlySpan<byte> data, int size) =>
+        size == 2 ? BinaryPrimitives.ReadUInt16BigEndian(data) : BinaryPrimitives.ReadUInt32BigEndian(data);
 
     /// <summary>
     /// Where the item's bytes were put. Only the first extent is followed: an EXIF block is never

@@ -62,6 +62,7 @@ public partial class NowPlayingSheet : UserControl
     private int? sheetPointerId;
     private PointerType sheetPointerType;
     private Point sheetPressPosition;
+    private int? pagerPointerId;
     private bool pagerPressed;
     private bool pagerDragging;
     private double pagerPressX;
@@ -201,6 +202,12 @@ public partial class NowPlayingSheet : UserControl
 
     private void OnCardPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        // Another finger neither takes over nor drops a drag in progress.
+        if (sheet.IsDragging && sheetPointerId != e.Pointer.Id)
+        {
+            return;
+        }
+
         sheet.Abandon();
         sheetPointerId = null;
 
@@ -436,8 +443,12 @@ public partial class NowPlayingSheet : UserControl
 
     private void OnPagerPointerPressed(object? sender, PointerPressedEventArgs e)
     {
+        if (pagerDragging)
+        {
+            return;
+        }
+
         pagerPressed = false;
-        pagerDragging = false;
 
         if (sheet.Progress < 0.98d || e.Pointer.Type != PointerType.Touch)
         {
@@ -445,6 +456,7 @@ public partial class NowPlayingSheet : UserControl
         }
 
         var point = e.GetPosition(PagerHost);
+        pagerPointerId = e.Pointer.Id;
         pagerPressed = true;
         pagerPressX = point.X;
         pagerPressY = point.Y;
@@ -452,7 +464,7 @@ public partial class NowPlayingSheet : UserControl
 
     private void OnPagerPointerMoved(object? sender, PointerEventArgs e)
     {
-        if (!pagerPressed)
+        if (!pagerPressed || pagerPointerId != e.Pointer.Id)
         {
             return;
         }
@@ -490,6 +502,11 @@ public partial class NowPlayingSheet : UserControl
 
     private void OnPagerPointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        if (pagerPointerId != e.Pointer.Id)
+        {
+            return;
+        }
+
         if (!pagerDragging)
         {
             pagerPressed = false;
@@ -523,7 +540,7 @@ public partial class NowPlayingSheet : UserControl
 
     private void OnPagerPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
     {
-        if (!pagerPressed && !pagerDragging)
+        if (pagerPointerId != e.Pointer.Id || (!pagerPressed && !pagerDragging))
         {
             return;
         }

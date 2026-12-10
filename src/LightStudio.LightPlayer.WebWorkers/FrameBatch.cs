@@ -58,7 +58,6 @@ internal static class FrameRegistry
 {
     private static readonly ConcurrentDictionary<int, (VideoFrame? Video, AudioFrame? Audio, GCHandle Pin)> frames = [];
     private static int nextId;
-    internal static int Count => frames.Count;
 
     public static int Add(VideoFrame frame) => Add((frame, null, default));
 
@@ -109,7 +108,6 @@ internal sealed class FrameBatch
     private readonly ArrayBufferWriter<byte> buffer = new(4096);
     private readonly Utf8JsonWriter writer;
     private readonly List<string> notifications = [];
-    private int frames;
 
     public FrameBatch()
     {
@@ -117,11 +115,8 @@ internal sealed class FrameBatch
         Begin();
     }
 
-    public bool IsEmpty => frames == 0 && notifications.Count == 0;
-
     public void Add<T>(int decoder, T item) where T : class, IMediaQueueItem
     {
-        frames++;
         writer.WriteStartObject();
         writer.WriteNumber("output", decoder);
         writer.WriteNumber("serial", item.Serial);
@@ -202,7 +197,6 @@ internal sealed class FrameBatch
         buffer.ResetWrittenCount();
         writer.Reset(buffer);
         notifications.Clear();
-        frames = 0;
         writer.WriteStartObject();
         writer.WriteStartArray("frames");
     }

@@ -42,7 +42,7 @@ public sealed record Sourced<T>(LibrarySourceId SourceId, T Value);
 
 public static class MediaReferenceUri
 {
-    private const string Scheme = "lightplayer";
+    internal const string Scheme = "lightplayer";
     private const string Host = "library";
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 

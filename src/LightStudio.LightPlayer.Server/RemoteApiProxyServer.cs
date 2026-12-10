@@ -6,13 +6,13 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.WebSockets;
-using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Remote;
 using LightStudio.Logging;
+using LightStudio.RemoteApi;
+using static LightStudio.RemoteApi.HttpListenerHosting;
 
 namespace LightStudio.LightPlayer.Server;
 
@@ -22,11 +22,16 @@ internal sealed class RemoteApiProxyServer : IDisposable
     public const string ForwardTargetHeader = "X-LightPlayer-Forward-To";
     public const string ForwardedResponseHeader = "X-LightPlayer-Forwarded";
 
-    private const string KeepAliveWindow = "timeout=10";
     private const int MaximumProbeResponseBytes = 16 * 1024;
+
+    /// <summary>Most validated targets remembered at once; past it, the one closest to expiring is dropped.</summary>
+    private const int MaximumWhitelistedTargets = 64;
 
     private static readonly TimeSpan ForwardTargetProbeTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ForwardTargetWhitelistLifetime = TimeSpan.FromMinutes(5);
+
+    /// <summary>How long a relayed closing handshake may wait for the other end to answer it.</summary>
+    private static readonly TimeSpan SocketCloseTimeout = TimeSpan.FromSeconds(5);
 
     private static readonly HashSet<string> HopByHopHeaders = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -44,8 +49,8 @@ internal sealed class RemoteApiProxyServer : IDisposable
     private readonly HttpListener listener = new();
     private readonly HttpClient httpClient;
     private readonly CancellationTokenSource shutdown = new();
-    private readonly object requestTasksLock = new();
-    private readonly HashSet<Task> requestTasks = [];
+    private readonly HttpListenerRequestLoop requestLoop = new();
+    private readonly RemoteApiRequestSlots requestSlots = new();
     private readonly object targetValidationLock = new();
     private readonly Dictionary<ForwardTargetKey, DateTimeOffset> targetWhitelist = [];
     private readonly Dictionary<ForwardTargetKey, Task> targetValidationTasks = [];
@@ -82,46 +87,10 @@ internal sealed class RemoteApiProxyServer : IDisposable
         AppLog.Information(
             "RemoteApi.Proxy",
             $"Listening on {string.Join(", ", listener.Prefixes)}; staticFiles={staticFilesPath ?? "none"}.");
-        listenTask = ListenAsync(shutdown.Token);
-    }
-
-    private async Task ListenAsync(CancellationToken cancellationToken)
-    {
-        try
-        {
-            while (!cancellationToken.IsCancellationRequested)
-            {
-                var context = await listener.GetContextAsync().ConfigureAwait(false);
-                var requestTask = Task.Run(
-                    () => HandleRequestSafelyAsync(context, cancellationToken),
-                    CancellationToken.None);
-                lock (requestTasksLock)
-                {
-                    requestTasks.Add(requestTask);
-                }
-
-                _ = requestTask.ContinueWith(
-                    completed =>
-                    {
-                        lock (requestTasksLock)
-                        {
-                            requestTasks.Remove(completed);
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (HttpListenerException) when (cancellationToken.IsCancellationRequested || !listener.IsListening)
-        {
-        }
-        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
+        listenTask = requestLoop.RunAsync(
+            listener,
+            context => HandleRequestSafelyAsync(context, shutdown.Token),
+            shutdown.Token);
     }
 
     private async Task HandleRequestSafelyAsync(
@@ -146,8 +115,7 @@ internal sealed class RemoteApiProxyServer : IDisposable
             elapsed.Stop();
             AppLog.Information(
                 "RemoteApi.ProxyRequest",
-                $"#{requestId} <-- status={ResponseStatus(context.Response)} " +
-                $"bytes={ResponseLength(context.Response)} elapsedMs={elapsed.Elapsed.TotalMilliseconds:F1}.");
+                $"#{requestId} <-- {DescribeResponse(context.Response, elapsed.Elapsed)}");
         }
     }
 
@@ -157,6 +125,7 @@ internal sealed class RemoteApiProxyServer : IDisposable
         CancellationToken cancellationToken)
     {
         var hijacked = false;
+        SemaphoreSlim? slots = null;
         try
         {
             var path = context.Request.Url?.AbsolutePath.TrimEnd('/') ?? string.Empty;
@@ -167,9 +136,23 @@ internal sealed class RemoteApiProxyServer : IDisposable
 
             if (context.Request.IsWebSocketRequest && IsApiPath(path))
             {
+                // As on the server, a socket that cannot have a slot is refused before the upgrade.
+                if (!await requestSlots.PacketStreams.WaitAsync(TimeSpan.Zero, cancellationToken).ConfigureAwait(false))
+                {
+                    throw new ProxyRequestException(
+                        HttpStatusCode.ServiceUnavailable,
+                        "too_many_streams",
+                        "This proxy is already relaying as many streams as it can.");
+                }
+
+                slots = requestSlots.PacketStreams;
                 hijacked = await ForwardWebSocketAsync(context, requestId, cancellationToken).ConfigureAwait(false);
                 return;
             }
+
+            var waiting = requestSlots.For(context.Request);
+            await waiting.WaitAsync(cancellationToken).ConfigureAwait(false);
+            slots = waiting;
 
             context.Response.Headers["Connection"] = "keep-alive";
             context.Response.Headers["Keep-Alive"] = KeepAliveWindow;
@@ -187,7 +170,13 @@ internal sealed class RemoteApiProxyServer : IDisposable
             }
             else
             {
-                await WriteStaticFileAsync(context, path, cancellationToken).ConfigureAwait(false);
+                await StaticFileHost.WriteAsync(
+                    context,
+                    staticFilesPath,
+                    path,
+                    "This proxy does not have a browser client to serve.",
+                    (status, code, message) => new ProxyRequestException(status, code, message),
+                    cancellationToken).ConfigureAwait(false);
             }
         }
         catch (ProxyRequestException ex)
@@ -229,6 +218,8 @@ internal sealed class RemoteApiProxyServer : IDisposable
             {
                 TryClose(context.Response);
             }
+
+            slots?.Release();
         }
     }
 
@@ -301,12 +292,17 @@ internal sealed class RemoteApiProxyServer : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// Copies one direction of the relay. A close is passed on rather than ending the relay, so the
+    /// other direction carries the answer back and both ends complete their closing handshakes.
+    /// </summary>
     private static async Task CopyMessagesAsync(
         WebSocket source,
         WebSocket destination,
         CancellationTokenSource bridge)
     {
         var buffer = new byte[64 * 1024];
+        var closed = false;
         try
         {
             while (!bridge.IsCancellationRequested)
@@ -316,6 +312,13 @@ internal sealed class RemoteApiProxyServer : IDisposable
                     .ConfigureAwait(false);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
+                    bridge.CancelAfter(SocketCloseTimeout);
+                    var status = result.CloseStatus ?? WebSocketCloseStatus.Empty;
+                    await destination.CloseOutputAsync(
+                        status,
+                        status == WebSocketCloseStatus.Empty ? null : result.CloseStatusDescription,
+                        bridge.Token).ConfigureAwait(false);
+                    closed = true;
                     return;
                 }
 
@@ -328,7 +331,10 @@ internal sealed class RemoteApiProxyServer : IDisposable
         }
         finally
         {
-            bridge.Cancel();
+            if (!closed)
+            {
+                bridge.Cancel();
+            }
         }
     }
 
@@ -396,22 +402,6 @@ internal sealed class RemoteApiProxyServer : IDisposable
         }
     }
 
-    private static void AppendVary(HttpListenerResponse response, string headerName)
-    {
-        var existing = response.Headers["Vary"];
-        if (string.IsNullOrWhiteSpace(existing))
-        {
-            response.Headers["Vary"] = headerName;
-            return;
-        }
-
-        if (!existing.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Contains(headerName, StringComparer.OrdinalIgnoreCase))
-        {
-            response.Headers["Vary"] = existing + ", " + headerName;
-        }
-    }
-
     private async Task EnsureTargetWhitelistedAsync(Uri targetOrigin, CancellationToken cancellationToken)
     {
         var key = ForwardTargetKey.FromUri(targetOrigin);
@@ -469,15 +459,23 @@ internal sealed class RemoteApiProxyServer : IDisposable
             }
 
             var info = await ReadProbeResponseAsync(response.Content, probeTimeout.Token).ConfigureAwait(false);
+            // Another relay or a host without the API has no library to forward to.
             if (info is null ||
                 !string.Equals(info.Name, "LightPlayer", StringComparison.Ordinal) ||
-                !string.Equals(info.ApiVersion, "1", StringComparison.Ordinal))
+                !string.Equals(info.ApiVersion, "1", StringComparison.Ordinal) ||
+                info.ProxyOnly ||
+                !info.ApiImplemented)
             {
                 throw InvalidForwardTarget();
             }
 
             lock (targetValidationLock)
             {
+                if (targetWhitelist.Count >= MaximumWhitelistedTargets && !targetWhitelist.ContainsKey(key))
+                {
+                    targetWhitelist.Remove(targetWhitelist.MinBy(entry => entry.Value).Key);
+                }
+
                 targetWhitelist[key] = DateTimeOffset.UtcNow.Add(ForwardTargetWhitelistLifetime);
             }
         }
@@ -571,10 +569,12 @@ internal sealed class RemoteApiProxyServer : IDisposable
 
     private static void CopyRequestHeaders(HttpListenerRequest source, HttpRequestMessage destination)
     {
+        var nominated = ConnectionOptions(source.Headers.GetValues("Connection"));
         foreach (var name in source.Headers.AllKeys)
         {
             if (name is null ||
                 HopByHopHeaders.Contains(name) ||
+                nominated.Contains(name) ||
                 string.Equals(name, "Host", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, ForwardTargetHeader, StringComparison.OrdinalIgnoreCase))
             {
@@ -596,9 +596,11 @@ internal sealed class RemoteApiProxyServer : IDisposable
 
     private static void CopyResponseHeaders(HttpResponseMessage source, HttpListenerResponse destination)
     {
+        var nominated = ConnectionOptions(source.Headers.Connection);
         foreach (var header in source.Headers.Concat(source.Content.Headers))
         {
             if (HopByHopHeaders.Contains(header.Key) ||
+                nominated.Contains(header.Key) ||
                 string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(header.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))
             {
@@ -617,112 +619,17 @@ internal sealed class RemoteApiProxyServer : IDisposable
         }
     }
 
-    private async Task WriteStaticFileAsync(
-        HttpListenerContext context,
-        string requestPath,
-        CancellationToken cancellationToken)
+    /// <summary>Header names a <c>Connection</c> header marks as meant for this hop only.</summary>
+    private static HashSet<string> ConnectionOptions(IEnumerable<string>? values)
     {
-        if (requestPath == "/versions")
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var value in values ?? [])
         {
-            context.Response.Headers["Cache-Control"] = "no-store";
+            names.UnionWith(value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
         }
 
-        if (context.Request.HttpMethod is not ("GET" or "HEAD"))
-        {
-            throw new ProxyRequestException(
-                HttpStatusCode.MethodNotAllowed,
-                "method_not_allowed",
-                "Static files support GET and HEAD only.");
-        }
-
-        if (staticFilesPath is null || !Directory.Exists(staticFilesPath))
-        {
-            throw new ProxyRequestException(
-                HttpStatusCode.NotFound,
-                "web_client_unavailable",
-                "This proxy does not have a browser client to serve.");
-        }
-
-        var decodedPath = Uri.UnescapeDataString(requestPath);
-        var relativePath = decodedPath is "/" or "/diag" ? "index.html" : decodedPath.TrimStart('/');
-        var fullPath = Path.GetFullPath(Path.Combine(
-            staticFilesPath,
-            relativePath.Replace('/', Path.DirectorySeparatorChar)));
-        var rootPrefix = staticFilesPath.EndsWith(Path.DirectorySeparatorChar)
-            ? staticFilesPath
-            : staticFilesPath + Path.DirectorySeparatorChar;
-        if (!fullPath.StartsWith(rootPrefix, PathComparison()) || !File.Exists(fullPath))
-        {
-            throw new ProxyRequestException(HttpStatusCode.NotFound, "not_found", "Static file not found.");
-        }
-
-        var contentPath = fullPath;
-        string? contentEncoding = null;
-        var acceptedEncodings = context.Request.Headers["Accept-Encoding"] ?? string.Empty;
-        if (acceptedEncodings.Contains("br", StringComparison.OrdinalIgnoreCase) && File.Exists(fullPath + ".br"))
-        {
-            contentPath = fullPath + ".br";
-            contentEncoding = "br";
-        }
-        else if (acceptedEncodings.Contains("gzip", StringComparison.OrdinalIgnoreCase) && File.Exists(fullPath + ".gz"))
-        {
-            contentPath = fullPath + ".gz";
-            contentEncoding = "gzip";
-        }
-
-        var file = new FileInfo(contentPath);
-        var etag = $"\"{file.Length:x}-{file.LastWriteTimeUtc.Ticks:x}\"";
-        context.Response.ContentType = StaticContentType(fullPath);
-        context.Response.ContentLength64 = file.Length;
-        context.Response.Headers["ETag"] = etag;
-        context.Response.Headers["Cross-Origin-Opener-Policy"] = "same-origin";
-        context.Response.Headers["Cross-Origin-Embedder-Policy"] = "require-corp";
-        context.Response.Headers["Cross-Origin-Resource-Policy"] = "same-origin";
-        context.Response.Headers["Service-Worker-Allowed"] = "/";
-        context.Response.Headers["Cache-Control"] = StaticCacheControl(fullPath);
-        if (contentEncoding is not null)
-        {
-            context.Response.Headers["Content-Encoding"] = contentEncoding;
-            context.Response.Headers["Vary"] = "Accept-Encoding";
-        }
-
-        if (relativePath != "versions" && string.Equals(context.Request.Headers["If-None-Match"], etag, StringComparison.Ordinal))
-        {
-            context.Response.StatusCode = (int)HttpStatusCode.NotModified;
-            context.Response.ContentLength64 = 0;
-            return;
-        }
-
-        if (context.Request.HttpMethod == "HEAD")
-        {
-            return;
-        }
-
-        await using var stream = File.OpenRead(contentPath);
-        await stream.CopyToAsync(context.Response.OutputStream, cancellationToken).ConfigureAwait(false);
+        return names;
     }
-
-    private static async Task WriteProblemAsync(
-        HttpListenerContext context,
-        HttpStatusCode status,
-        string code,
-        string detail)
-    {
-        if (!context.Response.OutputStream.CanWrite)
-        {
-            return;
-        }
-
-        var problem = new ProxyProblem(code, status.ToString(), (int)status, detail);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(problem, ProxyJsonContext.Default.ProxyProblem);
-        context.Response.StatusCode = (int)status;
-        context.Response.ContentType = "application/problem+json; charset=utf-8";
-        context.Response.ContentLength64 = bytes.LongLength;
-        await context.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
-    }
-
-    private static bool IsApiPath(string path) =>
-        path == "/api/v1" || path.StartsWith("/api/v1/", StringComparison.Ordinal);
 
     /// <summary>
     /// Whether this is the browser client asking what its own origin is, rather than a call meant
@@ -754,159 +661,6 @@ internal sealed class RemoteApiProxyServer : IDisposable
         (int)status >= 200 &&
         status is not (HttpStatusCode.NoContent or HttpStatusCode.NotModified);
 
-    private static StringComparison PathComparison() =>
-        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-
-    private static string StaticCacheControl(string path) =>
-        Path.GetFileName(path) == "versions" ? "no-store" :
-        path.Contains($"{Path.DirectorySeparatorChar}_framework{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
-        && HasContentFingerprint(path)
-            ? "public, max-age=31536000, immutable"
-            : "no-cache";
-
-    private static bool HasContentFingerprint(string path)
-    {
-        var fileName = Path.GetFileName(path).AsSpan();
-        var extensionSeparator = fileName.LastIndexOf('.');
-        if (extensionSeparator < 0)
-        {
-            return false;
-        }
-
-        var name = fileName[..extensionSeparator];
-        var fingerprintSeparator = name.LastIndexOf('.');
-        var fingerprint = name[(fingerprintSeparator + 1)..];
-        if (fingerprintSeparator < 0 || fingerprint.Length != 10)
-        {
-            return false;
-        }
-
-        foreach (var character in fingerprint)
-        {
-            if (character is not (>= 'a' and <= 'z') and not (>= '0' and <= '9'))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private static string StaticContentType(string path) => Path.GetExtension(path).ToLowerInvariant() switch
-    {
-        "" when Path.GetFileName(path) == "versions" => "application/json; charset=utf-8",
-        ".html" => "text/html; charset=utf-8",
-        ".js" or ".mjs" => "text/javascript; charset=utf-8",
-        ".css" => "text/css; charset=utf-8",
-        ".json" or ".map" => "application/json; charset=utf-8",
-        ".webmanifest" => "application/manifest+json; charset=utf-8",
-        ".wasm" => "application/wasm",
-        ".dat" or ".pdb" => "application/octet-stream",
-        ".png" => "image/png",
-        ".jpg" or ".jpeg" => "image/jpeg",
-        ".webp" => "image/webp",
-        ".svg" => "image/svg+xml",
-        ".ico" => "image/x-icon",
-        ".woff" => "font/woff",
-        ".woff2" => "font/woff2",
-        _ => "application/octet-stream",
-    };
-
-    private static string DescribeRequest(HttpListenerRequest request)
-    {
-        string target = DescribeRequestTarget(request);
-        return $"{request.HttpMethod} {target} HTTP/{request.ProtocolVersion} " +
-            $"remote={request.RemoteEndPoint?.ToString() ?? "unknown"} " +
-            $"contentType={request.ContentType ?? "none"} contentLength={request.ContentLength64} " +
-            $"range={request.Headers["Range"] ?? "none"} origin={request.Headers["Origin"] ?? "none"} " +
-            $"userAgent={request.UserAgent ?? "none"} websocket={request.IsWebSocketRequest}.";
-    }
-
-    private static string DescribeRequestTarget(HttpListenerRequest request)
-    {
-        string path = request.Url?.AbsolutePath ?? request.RawUrl?.Split('?', 2)[0] ?? "/";
-        if (request.QueryString.Count == 0)
-        {
-            return path;
-        }
-
-        var target = new StringBuilder(path).Append('?');
-        bool first = true;
-        foreach (string? name in request.QueryString.AllKeys)
-        {
-            string displayName = name ?? "unnamed";
-            string[] values = request.QueryString.GetValues(name) ?? [string.Empty];
-            foreach (string value in values)
-            {
-                if (!first)
-                {
-                    target.Append('&');
-                }
-
-                first = false;
-                target.Append(Uri.EscapeDataString(displayName)).Append('=');
-                target.Append(IsSensitiveQueryName(displayName)
-                    ? "<redacted>"
-                    : Uri.EscapeDataString(value.Length <= 512 ? value : value[..512] + "..."));
-            }
-        }
-
-        return target.ToString();
-    }
-
-    private static bool IsSensitiveQueryName(string name)
-    {
-        string normalized = name.Replace("-", string.Empty, StringComparison.Ordinal)
-            .Replace("_", string.Empty, StringComparison.Ordinal)
-            .ToLowerInvariant();
-        return normalized.Contains("password", StringComparison.Ordinal) ||
-            normalized.Contains("passwd", StringComparison.Ordinal) ||
-            normalized.Contains("token", StringComparison.Ordinal) ||
-            normalized.Contains("secret", StringComparison.Ordinal) ||
-            normalized.Contains("credential", StringComparison.Ordinal) ||
-            normalized.Contains("authorization", StringComparison.Ordinal) ||
-            normalized.Contains("signature", StringComparison.Ordinal) ||
-            normalized.Contains("username", StringComparison.Ordinal) ||
-            normalized is "user" or "login" or "key" or "apikey" or "accesskey" or "code" or "cursor";
-    }
-
-    private static int ResponseStatus(HttpListenerResponse response)
-    {
-        try
-        {
-            return response.StatusCode;
-        }
-        catch (ObjectDisposedException)
-        {
-            return 0;
-        }
-    }
-
-    private static long ResponseLength(HttpListenerResponse response)
-    {
-        try
-        {
-            return response.ContentLength64;
-        }
-        catch (ObjectDisposedException)
-        {
-            return -1;
-        }
-    }
-
-    private static void TryClose(HttpListenerResponse response)
-    {
-        try
-        {
-            response.Close();
-        }
-        catch
-        {
-        }
-    }
-
     public void Dispose()
     {
         if (disposed)
@@ -926,21 +680,16 @@ internal sealed class RemoteApiProxyServer : IDisposable
         {
         }
 
-        Task[] requests;
-        lock (requestTasksLock)
-        {
-            requests = requestTasks.ToArray();
-        }
-
         try
         {
-            Task.WhenAll(requests).GetAwaiter().GetResult();
+            requestLoop.WhenIdleAsync().GetAwaiter().GetResult();
         }
         catch (OperationCanceledException)
         {
         }
 
         httpClient.Dispose();
+        requestSlots.Dispose();
         shutdown.Dispose();
     }
 
@@ -964,9 +713,3 @@ internal sealed class RemoteApiProxyServer : IDisposable
             value.Port);
     }
 }
-
-internal sealed record ProxyProblem(string Code, string Title, int Status, string Detail);
-
-[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
-[JsonSerializable(typeof(ProxyProblem))]
-internal sealed partial class ProxyJsonContext : JsonSerializerContext;

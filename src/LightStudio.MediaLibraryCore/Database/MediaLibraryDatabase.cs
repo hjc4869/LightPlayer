@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -39,6 +40,9 @@ public sealed class MediaLibraryDatabase : IAsyncDisposable
         "Comments, Grouping, Genre, TrackNumber, AlbumArtist, Performer, Composer, " +
         "Date, Album, Artist, Title, Path, DatabaseItemAddedDate, FileLastModifiedDate, StartTime, " +
         AlbumGroupExpression + " AS AlbumGroupingKey";
+
+    private const string TrackOrder =
+        "lightplayer_leading_int(DiscNumber), lightplayer_leading_int(TrackNumber), DiscNumber, TrackNumber, Id";
 
     private const string VideoFileColumns =
         "Id, Path, FolderPath, LibraryRoot, FileName, Title, Duration, Width, Height, FrameRate, " +
@@ -149,7 +153,9 @@ CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_BrowseArtist"" ON ""MediaFiles"" (COA
 CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_BrowseGenre"" ON ""MediaFiles"" (COALESCE(""Genre"", '') COLLATE LIGHTPLAYER_NOCASE, lightplayer_track_title(""Title"", ""Path"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_BrowseYear"" ON ""MediaFiles"" (lightplayer_leading_int(""Date""), lightplayer_track_title(""Title"", ""Path"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_BrowseDateAdded"" ON ""MediaFiles"" (lightplayer_utc_ticks(""DatabaseItemAddedDate""), lightplayer_track_title(""Title"", ""Path"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
+CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_BrowseDuration"" ON ""MediaFiles"" (lightplayer_duration_ticks(""Duration""), lightplayer_track_title(""Title"", ""Path"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_Shuffle"" ON ""MediaFiles"" (lightplayer_shuffle_key(""Id""), ""Id"");
+CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_ArtworkArtist"" ON ""MediaFiles"" (COALESCE(""AlbumArtist"", ""Artist"") COLLATE LIGHTPLAYER_NOCASE);
 CREATE TABLE IF NOT EXISTS ""VideoFiles"" (
     ""Id"" INTEGER NOT NULL CONSTRAINT ""PK_VideoFiles"" PRIMARY KEY AUTOINCREMENT,
     ""Path"" TEXT NOT NULL,
@@ -171,12 +177,14 @@ CREATE TABLE IF NOT EXISTS ""VideoFiles"" (
     ""ExternalAudioPaths"" TEXT NULL,
     ""ExternalSubtitlePaths"" TEXT NULL,
     ""DatabaseItemAddedDate"" TEXT NOT NULL,
-    ""FileLastModifiedDate"" TEXT NOT NULL
+    ""FileLastModifiedDate"" TEXT NOT NULL,
+    ""ExternalAudioStamps"" TEXT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ""IX_VideoFiles_Path"" ON ""VideoFiles"" (""Path"");
 CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_FolderPath"" ON ""VideoFiles"" (""FolderPath"", ""FileName"");
 CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_BrowseName"" ON ""VideoFiles"" (lightplayer_video_title(""Title"", ""FileName"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_FolderBrowseName"" ON ""VideoFiles"" (""FolderPath"", lightplayer_video_title(""Title"", ""FileName"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
+CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_DateAdded"" ON ""VideoFiles"" (lightplayer_utc_ticks(""DatabaseItemAddedDate""), ""Id"");
 CREATE TABLE IF NOT EXISTS ""ImageFiles"" (
     ""Id"" INTEGER NOT NULL CONSTRAINT ""PK_ImageFiles"" PRIMARY KEY AUTOINCREMENT,
     ""Path"" TEXT NOT NULL,
@@ -201,10 +209,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS ""IX_ImageFiles_Path"" ON ""ImageFiles"" (""Pa
 CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_FolderPath"" ON ""ImageFiles"" (""FolderPath"", ""FileName"");
 CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""FileName"" COLLATE LIGHTPLAYER_NOCASE, ""FileName"" COLLATE BINARY, ""Id"");");
         await cmd.ExecuteNonQueryAsync(cancellationToken: cancellationToken);
-        await EnsureVideoDiscColumnsAsync(cancellationToken: cancellationToken);
+        await EnsureVideoColumnsAsync(cancellationToken: cancellationToken);
     }
 
-    private async Task EnsureVideoDiscColumnsAsync(CancellationToken cancellationToken = default)
+    private async Task EnsureVideoColumnsAsync(CancellationToken cancellationToken = default)
     {
         var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         await using (var info = CreateCommand("PRAGMA table_info(\"VideoFiles\");"))
@@ -228,6 +236,13 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
             await using var addDiscTitle = CreateCommand(
                             "ALTER TABLE VideoFiles ADD COLUMN DiscTitle INTEGER NOT NULL DEFAULT 0;");
             await addDiscTitle.ExecuteNonQueryAsync(cancellationToken: cancellationToken);
+        }
+
+        if (!columns.Contains("ExternalAudioStamps"))
+        {
+            await using var addAudioStamps = CreateCommand(
+                            "ALTER TABLE VideoFiles ADD COLUMN ExternalAudioStamps TEXT NULL;");
+            await addAudioStamps.ExecuteNonQueryAsync(cancellationToken: cancellationToken);
         }
     }
 
@@ -448,19 +463,6 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         return new PagedResult<DbMediaFile>(files.ToArray(), nextCursor, totalCount);
     }
 
-    /// <summary>
-    /// Loads the first <paramref name="limit"/> media files ordered by artist,
-    /// album, disc, then track number (SQL <c>ORDER BY</c> + <c>LIMIT</c>).
-    /// </summary>
-    public async Task<List<DbMediaFile>> GetMediaFilesPreviewAsync(int limit, CancellationToken cancellationToken = default)
-    {
-        await using var cmd = CreateCommand(
-                    $"SELECT {MediaFileColumns} FROM MediaFiles " +
-                    "ORDER BY Artist, Album, DiscNumber, TrackNumber LIMIT $limit;");
-        cmd.Parameters.AddWithValue("$limit", limit);
-        return await ReadMediaFilesAsync(cmd, cancellationToken: cancellationToken);
-    }
-
     /// <summary>Finds a media file by primary key, or <see langword="null"/> if absent.</summary>
     public async Task<DbMediaFile> GetMediaFileByIdAsync(int id, CancellationToken cancellationToken = default)
     {
@@ -479,8 +481,25 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         return await reader.ReadAsync(cancellationToken: cancellationToken) ? ReadMediaFile(reader) : null;
     }
 
+    /// <summary>Returns whether a media file with the given path is indexed.</summary>
+    public async Task<bool> MediaFileExistsAsync(string path, CancellationToken cancellationToken = default)
+    {
+        await using var cmd = CreateCommand("SELECT EXISTS(SELECT 1 FROM MediaFiles WHERE Path = $path);");
+        cmd.Parameters.AddWithValue("$path", string.IsNullOrEmpty(path) ? DBNull.Value : path);
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(cancellationToken: cancellationToken), CultureInfo.InvariantCulture) != 0;
+    }
+
+    /// <summary>Finds the media file indexed last with the given path, or <see langword="null"/>.</summary>
+    public async Task<DbMediaFile> GetLastMediaFileByPathAsync(string path, CancellationToken cancellationToken = default)
+    {
+        await using var cmd = CreateCommand($"SELECT {MediaFileColumns} FROM MediaFiles WHERE Path = $path ORDER BY Id DESC LIMIT 1;");
+        cmd.Parameters.AddWithValue("$path", string.IsNullOrEmpty(path) ? DBNull.Value : path);
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken: cancellationToken);
+        return await reader.ReadAsync(cancellationToken: cancellationToken) ? ReadMediaFile(reader) : null;
+    }
+
     /// <summary>
-    /// Returns the tracks of an album ordered textually by disc then track number.
+    /// Returns the tracks of an album ordered numerically by disc then track number.
     /// A null artist matches a null album artist.
     /// </summary>
     public async Task<List<DbMediaFile>> GetMediaFilesByAlbumAsync(string albumName, string artistName, string albumGroupingKey = null, CancellationToken cancellationToken = default)
@@ -489,7 +508,7 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
                     $"SELECT {MediaFileColumns} FROM MediaFiles " +
                     "WHERE Album IS $album AND AlbumArtist IS $artist " +
                     (albumGroupingKey is null ? string.Empty : $" AND ({AlbumGroupExpression}) IS $albumGroup ") +
-                    "ORDER BY DiscNumber, TrackNumber;");
+                    "ORDER BY " + TrackOrder + ";");
         cmd.Parameters.AddWithValue("$album", string.IsNullOrEmpty(albumName) ? DBNull.Value : albumName);
         cmd.Parameters.AddWithValue("$artist", string.IsNullOrEmpty(artistName) ? DBNull.Value : artistName);
         if (albumGroupingKey is not null)
@@ -501,30 +520,35 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
 
     /// <summary>
     /// Returns every track credited to the artist (as track artist or album
-    /// artist), ordered by album, disc, then track number.
+    /// artist), ordered by album, then numerically by disc and track number.
     /// </summary>
     public async Task<List<DbMediaFile>> GetMediaFilesByArtistAsync(string artistName, CancellationToken cancellationToken = default)
     {
         await using var cmd = CreateCommand(
                     $"SELECT {MediaFileColumns} FROM MediaFiles " +
                     "WHERE Artist IS $artist OR AlbumArtist IS $artist " +
-                    "ORDER BY Album, DiscNumber, TrackNumber;");
+                    "ORDER BY Album, " + TrackOrder + ";");
         cmd.Parameters.AddWithValue("$artist", string.IsNullOrEmpty(artistName) ? DBNull.Value : artistName);
         return await ReadMediaFilesAsync(cmd, cancellationToken: cancellationToken);
     }
 
     /// <summary>
-    /// Searches media files whose title, artist, album artist, or album contains
-    /// <paramref name="likePattern"/> (a SQL <c>LIKE</c> pattern, e.g. <c>%foo%</c>).
+    /// Searches media files whose title, artist, album artist, or album matches the backslash-escaped
+    /// SQL <c>LIKE</c> pattern <paramref name="likePattern"/>.
     /// </summary>
     public async Task<List<DbMediaFile>> SearchMediaFilesAsync(string likePattern, CancellationToken cancellationToken = default)
     {
         await using var cmd = CreateCommand(
                     $"SELECT {MediaFileColumns} FROM MediaFiles " +
-                    "WHERE Title LIKE $kw OR Artist LIKE $kw OR AlbumArtist LIKE $kw OR Album LIKE $kw;");
+                    "WHERE Title LIKE $kw ESCAPE '\\' OR Artist LIKE $kw ESCAPE '\\' OR " +
+                    "AlbumArtist LIKE $kw ESCAPE '\\' OR Album LIKE $kw ESCAPE '\\';");
         cmd.Parameters.AddWithValue("$kw", likePattern);
         return await ReadMediaFilesAsync(cmd, cancellationToken: cancellationToken);
     }
+
+    /// <summary>Returns a backslash-escaped <c>LIKE</c> pattern matching <paramref name="text"/> literally anywhere.</summary>
+    internal static string ContainsPattern(string text) =>
+        "%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
 
     #endregion
 
@@ -604,29 +628,11 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
     }
 
     /// <summary>
-    /// Returns the albums whose title, display artist, or genre matches the SQL
-    /// <c>LIKE</c> pattern (e.g. <c>%foo%</c>). Filtering is performed in SQL over
-    /// the grouped projection.
+    /// Returns the albums whose title, display artist, or genre matches the backslash-escaped SQL
+    /// <c>LIKE</c> pattern. Filtering is performed in SQL over the grouped projection.
     /// </summary>
     public async Task<List<MediaLibraryAlbum>> SearchAlbumsAsync(string likePattern, CancellationToken cancellationToken = default)
         => await QueryAlbumsAsync(albumArtist: null, albumTitle: null, searchLike: likePattern, cancellationToken: cancellationToken);
-
-    /// <summary>
-    /// Returns the album key (album title and album artist) stored for the track at
-    /// <paramref name="path"/>, or <see langword="null"/> when the path is unknown.
-    /// </summary>
-    public async Task<(string Album, string AlbumArtist)?> GetAlbumKeyByPathAsync(string path, CancellationToken cancellationToken = default)
-    {
-        await using var cmd = CreateCommand("SELECT Album, AlbumArtist FROM MediaFiles WHERE Path = $path LIMIT 1;");
-        cmd.Parameters.AddWithValue("$path", string.IsNullOrEmpty(path) ? DBNull.Value : path);
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken: cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken: cancellationToken))
-        {
-            return null;
-        }
-
-        return (GetNullableString(reader, 0), GetNullableString(reader, 1));
-    }
 
     private async Task<List<MediaLibraryAlbum>> QueryAlbumsAsync(
         string albumArtist,
@@ -658,7 +664,7 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
 
         string sql = !string.IsNullOrEmpty(searchLike)
                         ? "SELECT Title, ArtistForQuery, FileCount, Artist, Date, Genre, FirstFileInAlbum, DatabaseItemAddedDate, AlbumGroupingKey FROM (" +
-              grouping + ") WHERE Title LIKE $kw OR Artist LIKE $kw OR Genre LIKE $kw;"
+              grouping + ") WHERE Title LIKE $kw ESCAPE '\\' OR Artist LIKE $kw ESCAPE '\\' OR Genre LIKE $kw ESCAPE '\\';"
             : grouping + ";";
         await
                 using var cmd = CreateCommand(sql);
@@ -732,14 +738,14 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
                 MediaFilePagingJsonContext.Default.ArtistPageCursor);
         }
 
+        var artworkPaths = await GetArtistArtworkPathsAsync(artists, cancellationToken: cancellationToken);
         var values = new MediaLibraryArtistBrowseItem[artists.Count];
         for (var index = 0; index < artists.Count; index++)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             values[index] = new MediaLibraryArtistBrowseItem
             {
                 Artist = artists[index],
-                ArtworkPaths = await GetArtistArtworkPathsAsync(artists[index].Name, cancellationToken: cancellationToken),
+                ArtworkPaths = artworkPaths[index],
             };
         }
 
@@ -763,10 +769,7 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         return artists.Count > 0 ? artists[0] : null;
     }
 
-    /// <summary>
-    /// Returns the artists whose name matches the SQL <c>LIKE</c> pattern (e.g.
-    /// <c>%foo%</c>).
-    /// </summary>
+    /// <summary>Returns the artists whose name matches the backslash-escaped SQL <c>LIKE</c> pattern.</summary>
     public async Task<List<MediaLibraryArtist>> SearchArtistsAsync(string likePattern, CancellationToken cancellationToken = default)
         => await QueryArtistsAsync(name: null, searchLike: likePattern, cancellationToken: cancellationToken);
 
@@ -781,7 +784,7 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         }
         if (!string.IsNullOrEmpty(searchLike))
         {
-            sql.Append(" AND Name LIKE $kw");
+            sql.Append(" AND Name LIKE $kw ESCAPE '\\'");
         }
         sql.Append(';');
         await
@@ -883,6 +886,21 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         return await ReadVideoFilesAsync(cmd, cancellationToken: cancellationToken);
     }
 
+    /// <summary>Loads the recorded audio sidecar stamps of every video that has them.</summary>
+    public async Task<List<(string Path, string Stamps)>> GetVideoExternalAudioStampsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var cmd = CreateCommand(
+                    "SELECT Path, ExternalAudioStamps FROM VideoFiles WHERE ExternalAudioStamps IS NOT NULL;");
+        var stamps = new List<(string Path, string Stamps)>();
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken: cancellationToken);
+        while (await reader.ReadAsync(cancellationToken: cancellationToken))
+        {
+            stamps.Add((reader.GetString(0), reader.GetString(1)));
+        }
+
+        return stamps;
+    }
+
     /// <summary>Loads one keyset page of videos ordered by display name.</summary>
     public async Task<PagedResult<DbVideoFile>> GetVideoFilesPageAsync(
         PageRequest request,
@@ -956,13 +974,13 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
     }
 
     /// <summary>
-    /// Searches videos whose title tag or file name contains <paramref name="likePattern"/> (a SQL
-    /// <c>LIKE</c> pattern, e.g. <c>%foo%</c>).
+    /// Searches videos whose title tag or file name matches the backslash-escaped SQL <c>LIKE</c>
+    /// pattern <paramref name="likePattern"/>.
     /// </summary>
     public async Task<List<DbVideoFile>> SearchVideoFilesAsync(string likePattern, CancellationToken cancellationToken = default)
     {
         await using var cmd = CreateCommand(
-                    $"SELECT {VideoFileColumns} FROM VideoFiles WHERE Title LIKE $kw OR FileName LIKE $kw " +
+                    $"SELECT {VideoFileColumns} FROM VideoFiles WHERE Title LIKE $kw ESCAPE '\\' OR FileName LIKE $kw ESCAPE '\\' " +
                     "ORDER BY lightplayer_video_title(Title, FileName) COLLATE LIGHTPLAYER_NOCASE, Id;");
         cmd.Parameters.AddWithValue("$kw", likePattern);
         return await ReadVideoFilesAsync(cmd, cancellationToken: cancellationToken);
@@ -976,6 +994,26 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         cmd.Parameters.AddWithValue("$path", string.IsNullOrEmpty(path) ? DBNull.Value : path);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken: cancellationToken);
         return await reader.ReadAsync(cancellationToken: cancellationToken) ? ReadVideoFile(reader) : null;
+    }
+
+    /// <summary>
+    /// Finds the first video, in folder then file name order, that lists <paramref name="path"/> as a
+    /// sidecar audio or subtitle file, or <see langword="null"/>.
+    /// </summary>
+    public async Task<DbVideoFile> GetVideoFileBySidecarPathAsync(string path, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return null;
+        }
+
+        await using var cmd = CreateCommand(
+                    $"SELECT {VideoFileColumns} FROM VideoFiles WHERE Path <> '' AND " +
+                    "(instr(ExternalAudioPaths, $path) > 0 OR instr(ExternalSubtitlePaths, $path) > 0) " +
+                    "ORDER BY FolderPath, FileName, Id;");
+        cmd.Parameters.AddWithValue("$path", path);
+        return (await ReadVideoFilesAsync(cmd, cancellationToken: cancellationToken)).FirstOrDefault(video =>
+            video.ExternalAudioList.Contains(path) || video.ExternalSubtitleList.Contains(path));
     }
 
     /// <summary>
@@ -1016,10 +1054,10 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
                     "INSERT INTO VideoFiles (" +
                     "Path, FolderPath, LibraryRoot, FileName, Title, Duration, Width, Height, FrameRate, " +
                     "VideoCodec, FileSize, BitRate, VideoStreamIndex, MediaKind, DiscTitle, AudioStreams, " +
-                    "ExternalAudioPaths, ExternalSubtitlePaths, DatabaseItemAddedDate, FileLastModifiedDate) VALUES (" +
+                    "ExternalAudioPaths, ExternalSubtitlePaths, DatabaseItemAddedDate, FileLastModifiedDate, ExternalAudioStamps) VALUES (" +
                     "$path, $folder, $root, $fileName, $title, $duration, $width, $height, $frameRate, " +
                     "$videoCodec, $fileSize, $bitRate, $videoStreamIndex, $mediaKind, $discTitle, $audioStreams, " +
-                    "$audioPaths, $subtitlePaths, $addedDate, $modifiedDate) " +
+                    "$audioPaths, $subtitlePaths, $addedDate, $modifiedDate, $audioStamps) " +
                     "ON CONFLICT(Path) DO UPDATE SET " +
                     "FolderPath = excluded.FolderPath, LibraryRoot = excluded.LibraryRoot, " +
                     "FileName = excluded.FileName, Title = excluded.Title, Duration = excluded.Duration, " +
@@ -1028,7 +1066,7 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
                     "BitRate = excluded.BitRate, VideoStreamIndex = excluded.VideoStreamIndex, " +
                     "MediaKind = excluded.MediaKind, DiscTitle = excluded.DiscTitle, AudioStreams = excluded.AudioStreams, " +
                     "ExternalAudioPaths = excluded.ExternalAudioPaths, ExternalSubtitlePaths = excluded.ExternalSubtitlePaths, " +
-                    "FileLastModifiedDate = excluded.FileLastModifiedDate; " +
+                    "FileLastModifiedDate = excluded.FileLastModifiedDate, ExternalAudioStamps = excluded.ExternalAudioStamps; " +
                     "SELECT Id FROM VideoFiles WHERE Path = $path;");
         AddNullableString(cmd, "$path", file.Path);
         AddNullableString(cmd, "$folder", file.FolderPath);
@@ -1050,6 +1088,7 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         AddNullableString(cmd, "$subtitlePaths", file.ExternalSubtitlePaths);
         cmd.Parameters.AddWithValue("$addedDate", FormatDateTimeOffset(file.DatabaseItemAddedDate));
         cmd.Parameters.AddWithValue("$modifiedDate", FormatDateTimeOffset(file.FileLastModifiedDate));
+        AddNullableString(cmd, "$audioStamps", file.ExternalAudioStamps);
 
         file.Id = Convert.ToInt32(await cmd.ExecuteScalarAsync(cancellationToken: cancellationToken), CultureInfo.InvariantCulture);
     }
@@ -1466,28 +1505,61 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         DatabaseItemAddedDate = ParseDateTimeOffset(reader.GetString(4)),
     };
 
-    private async Task<string[]> GetArtistArtworkPathsAsync(string artist, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Returns up to twelve album artwork candidates for each artist in one query. An album matches
+    /// an artist through its album artist, or through the track artist when it has none.
+    /// </summary>
+    private async Task<string[][]> GetArtistArtworkPathsAsync(IReadOnlyList<MediaLibraryArtist> artists, CancellationToken cancellationToken = default)
     {
-        await using var cmd = CreateCommand(
-                    "SELECT MIN(Path) FROM MediaFiles WHERE Album IS NOT NULL AND " +
-                    "(AlbumArtist = $artist COLLATE LIGHTPLAYER_NOCASE OR " +
-                    "(AlbumArtist IS NULL AND Artist = $artist COLLATE LIGHTPLAYER_NOCASE)) " +
-                    AlbumGroupBySql + " " +
-                    "ORDER BY lightplayer_leading_int(MIN(Date)) DESC, " +
-                    "Album COLLATE LIGHTPLAYER_NOCASE, AlbumArtist COLLATE LIGHTPLAYER_NOCASE LIMIT 12;");
-        cmd.Parameters.AddWithValue("$artist", artist);
-        var paths = new List<string>(12);
-        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken: cancellationToken);
-        while (await reader.ReadAsync(cancellationToken: cancellationToken))
+        var result = new string[artists.Count][];
+        if (artists.Count == 0)
         {
-            var path = GetNullableString(reader, 0);
-            if (!string.IsNullOrEmpty(path))
+            return result;
+        }
+
+        var sql = new StringBuilder("WITH ArtistNames(Ordinal, Name) AS (VALUES ");
+        for (var index = 0; index < artists.Count; index++)
+        {
+            sql.Append(index == 0 ? "(" : ", (").Append(index).Append(", $artist").Append(index).Append(')');
+        }
+        // Albums equal under case-insensitive comparison keep a fixed order: binary album name descending.
+        sql.Append(") SELECT ArtistNames.Ordinal, MIN(Path), ").Append(AlbumGroupExpression).Append(" AS AlbumGroupingKey ")
+            .Append("FROM ArtistNames JOIN MediaFiles ON Album IS NOT NULL AND ")
+            .Append("COALESCE(AlbumArtist, Artist) = ArtistNames.Name COLLATE LIGHTPLAYER_NOCASE ")
+            .Append("GROUP BY ArtistNames.Ordinal, Album, AlbumArtist, AlbumGroupingKey ")
+            .Append("ORDER BY ArtistNames.Ordinal, lightplayer_leading_int(MIN(Date)) DESC, ")
+            .Append("Album COLLATE LIGHTPLAYER_NOCASE, AlbumArtist COLLATE LIGHTPLAYER_NOCASE, Album DESC, AlbumArtist, AlbumGroupingKey;");
+        await using var cmd = CreateCommand(sql.ToString());
+        for (var index = 0; index < artists.Count; index++)
+        {
+            cmd.Parameters.AddWithValue("$artist" + index.ToString(CultureInfo.InvariantCulture), artists[index].Name);
+        }
+
+        var paths = new List<string>[artists.Count];
+        var albumCounts = new int[artists.Count];
+        await using (var reader = await cmd.ExecuteReaderAsync(cancellationToken: cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken: cancellationToken))
             {
-                paths.Add(path);
+                var ordinal = reader.GetInt32(0);
+                if (albumCounts[ordinal]++ >= 12)
+                {
+                    continue;
+                }
+
+                var path = GetNullableString(reader, 1);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    (paths[ordinal] ??= new List<string>(12)).Add(path);
+                }
             }
         }
 
-        return paths.ToArray();
+        for (var index = 0; index < result.Length; index++)
+        {
+            result[index] = paths[index]?.ToArray() ?? [];
+        }
+        return result;
     }
 
     private static List<MediaFileOrderKey> AlbumPageOrder(

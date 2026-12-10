@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Models;
@@ -35,7 +37,9 @@ internal static class LocalMediaFile
             .ResolvePlatformAsync(media, cancellationToken)
             .ConfigureAwait(true);
 
-        string folder = Path.Combine(PlatformServices.CachePath, CacheFolderName);
+        // Each item gets its own folder so same-named files from different folders or servers never
+        // overwrite a copy another app may still be reading.
+        string folder = Path.Combine(PlatformServices.CachePath, CacheFolderName, ItemFolderName(media));
         Directory.CreateDirectory(folder);
         string destination = Path.Combine(folder, SafeName(media.Path));
 
@@ -47,6 +51,9 @@ internal static class LocalMediaFile
 
         return destination;
     }
+
+    private static string ItemFolderName(MediaReference media) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{media.SourceId.Value}\n{media.Path}")));
 
     /// <summary>
     /// A file name the cache folder can hold, built from the remote path's leaf. Anything that

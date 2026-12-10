@@ -79,15 +79,24 @@ public static class SubtitleLoader
     {
         ArgumentNullException.ThrowIfNull(text);
 
-        if (text.Contains("[Script Info]", StringComparison.OrdinalIgnoreCase) ||
-            text.Contains("[V4", StringComparison.OrdinalIgnoreCase) ||
-            text.Contains("Dialogue:", StringComparison.OrdinalIgnoreCase))
+        // Markers count only where a line starts, and the first one decides: a SubRip cue may quote
+        // a "Dialogue:" row, but only after its own timing line.
+        bool dialogue = false;
+        foreach (ReadOnlySpan<char> raw in text.AsSpan().EnumerateLines())
         {
-            return SubtitleFormat.Ass;
+            ReadOnlySpan<char> line = raw.TrimStart(" \t\uFEFF");
+            if (line.StartsWith("[Script Info]", StringComparison.OrdinalIgnoreCase) ||
+                line.StartsWith("[V4", StringComparison.OrdinalIgnoreCase))
+                return SubtitleFormat.Ass;
+
+            if (line.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase))
+                dialogue = true;
+            else if (!dialogue && SrtParser.TryParseTiming(line, out _, out _))
+                return SubtitleFormat.SubRip;
         }
 
-        if (text.Contains("-->", StringComparison.Ordinal))
-            return SubtitleFormat.SubRip;
+        if (dialogue)
+            return SubtitleFormat.Ass;
 
         return path is not null && Path.GetExtension(path).Equals(".srt", StringComparison.OrdinalIgnoreCase)
             ? SubtitleFormat.SubRip

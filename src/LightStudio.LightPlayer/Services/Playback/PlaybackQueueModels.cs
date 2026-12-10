@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using LightStudio.LightPlayer.Models;
 using LightStudio.MediaLibraryCore.IO;
 
@@ -19,13 +20,6 @@ public enum PlaybackQueuePlaybackState
     Stopped,
     Playing,
     Paused
-}
-
-public enum PlaybackQueueTrackEndReason
-{
-    Ended,
-    Skipped,
-    Stopped
 }
 
 /// <summary>
@@ -58,6 +52,11 @@ public sealed record PlaybackQueueItem(string FilePath)
 
     public string DisplayName =>
         string.IsNullOrWhiteSpace(Title) ? MediaIdentityNames.Title(FilePath) : Title!;
+
+    // Each queue entry is distinct, so a track queued twice keeps its own position.
+    public bool Equals(PlaybackQueueItem? other) => ReferenceEquals(this, other);
+
+    public override int GetHashCode() => RuntimeHelpers.GetHashCode(this);
 }
 
 public sealed record PlaybackQueueStatus(
@@ -89,18 +88,6 @@ public sealed record PlaybackQueueTrackStartedEventArgs(
     TimeSpan Duration,
     PlaybackMode Mode,
     float Volume);
-
-public sealed record PlaybackQueueTrackEndedEventArgs(
-    PlaybackQueueItem Item,
-    int Index,
-    int Count,
-    PlaybackQueueTrackEndReason Reason,
-    long DecodedBytes,
-    int FrameCount,
-    TimeSpan DecodedDuration,
-    TimeSpan PlayedDuration,
-    TimeSpan Elapsed,
-    int UnderrunCount);
 
 public sealed record PlaybackQueueErrorEventArgs(string FilePath, string Message);
 

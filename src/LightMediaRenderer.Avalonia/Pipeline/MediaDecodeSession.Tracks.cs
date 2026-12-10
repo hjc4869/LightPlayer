@@ -352,20 +352,30 @@ public sealed partial class MediaDecodeSession
     /// <summary>Runs work outside the command order that the session waits for when it closes.</summary>
     private Task<T> RunAuxiliaryAsync<T>(Func<CancellationToken, Task<T>> operation)
     {
+        // Registered before it starts, so a close that has already begun still waits for it.
+        var start = new TaskCompletionSource();
+        Task<T> task;
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             if (demuxer is null)
                 throw new InvalidOperationException("No media is open.");
+
+            task = RunAfterAsync(start.Task, operation);
+            lock (auxiliaryOperations)
+            {
+                auxiliaryOperations.RemoveAll(completed => completed.IsCompleted);
+                auxiliaryOperations.Add(task);
+            }
         }
 
-        Task<T> task = operation(lifetime.Token);
-        lock (auxiliaryOperations)
-        {
-            auxiliaryOperations.RemoveAll(completed => completed.IsCompleted);
-            auxiliaryOperations.Add(task);
-        }
-
+        start.SetResult();
         return task;
+    }
+
+    private async Task<T> RunAfterAsync<T>(Task start, Func<CancellationToken, Task<T>> operation)
+    {
+        await start.ConfigureAwait(false);
+        return await operation(lifetime.Token).ConfigureAwait(false);
     }
 }

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using LightStudio.LightPlayer.Models;
+using LightStudio.MediaLibraryCore.Tools;
 
 namespace LightStudio.LocalServices;
 
@@ -46,7 +47,7 @@ public static class M3uPlaylistFormat
 
             var mediaItem = MediaReferenceUri.TryParse(line, out var parsed)
                 ? parsed
-                : new MediaItemKey(MediaReference.Local(ResolvePath(baseDirectory, line)), null);
+                : new MediaItemKey(MediaReference.Local(PathUtils.ResolveRelativeTo(baseDirectory, line)), null);
             var resolvedPath = mediaItem.Media.Path;
             var title = string.IsNullOrWhiteSpace(pendingTitle)
                 ? Path.GetFileNameWithoutExtension(resolvedPath)
@@ -87,8 +88,8 @@ public static class M3uPlaylistFormat
             builder.Append(ExtInfPrefix)
                    .Append(seconds.ToString(CultureInfo.InvariantCulture))
                    .Append(',')
-                   .AppendLine(label);
-            builder.AppendLine(item.SourceId == LibrarySourceId.Local
+                   .AppendLine(label.ReplaceLineEndings(" "));
+            builder.AppendLine(item.SourceId == LibrarySourceId.Local && item.StartTimeMs is null
                 ? item.FilePath
                 : MediaReferenceUri.Format(item.Media, item.StartTimeMs));
         }
@@ -103,13 +104,20 @@ public static class M3uPlaylistFormat
         duration = TimeSpan.Zero;
 
         var payload = line[ExtInfPrefix.Length..];
-        var commaIndex = payload.IndexOf(',');
+        var commaIndex = IndexOfUnquotedComma(payload);
         if (commaIndex < 0)
         {
             return;
         }
 
+        // The duration may be followed by key="value" attributes.
         var durationText = payload[..commaIndex].Trim();
+        var attributesIndex = durationText.IndexOfAny([' ', '\t']);
+        if (attributesIndex >= 0)
+        {
+            durationText = durationText[..attributesIndex];
+        }
+
         if (double.TryParse(durationText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds > 0)
         {
             duration = TimeSpan.FromSeconds(seconds);
@@ -128,21 +136,21 @@ public static class M3uPlaylistFormat
         }
     }
 
-    private static string ResolvePath(string? baseDirectory, string entry)
+    private static int IndexOfUnquotedComma(string text)
     {
-        if (Path.IsPathRooted(entry) || string.IsNullOrEmpty(baseDirectory))
+        var quoted = false;
+        for (var i = 0; i < text.Length; i++)
         {
-            return entry;
+            if (text[i] == '"')
+            {
+                quoted = !quoted;
+            }
+            else if (text[i] == ',' && !quoted)
+            {
+                return i;
+            }
         }
 
-        try
-        {
-            return Path.GetFullPath(Path.Combine(baseDirectory, entry));
-        }
-        catch (ArgumentException)
-        {
-            return entry;
-        }
+        return text.IndexOf(',');
     }
-
 }

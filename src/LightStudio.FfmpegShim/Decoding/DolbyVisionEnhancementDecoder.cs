@@ -9,13 +9,22 @@ using static LightStudio.FfmpegShim.Ffmpeg;
 
 namespace LightStudio.FfmpegShim.Decoding;
 
-/// <summary>Extracts and decodes the HEVC enhancement layer embedded in Profile 7 packets.</summary>
+/// <summary>
+/// Extracts and decodes the HEVC enhancement layer embedded in Profile 7 packets. Decoding pauses
+/// at the first frame that leaves the residual unused, keeping the extracted packets from the latest
+/// random-access point at or before the last frame taken, and replays them once a frame uses it.
+/// </summary>
 internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
 {
+    private const long MaxRetainedBytes = 32L * 1024 * 1024;
+
     private readonly record struct DecodedFrame(long Timestamp, VideoFrame Frame);
+    private readonly record struct RetainedPacket(IntPtr Handle, bool RandomAccess);
 
     private readonly VideoFramePool pool;
     private readonly Queue<DecodedFrame> decoded = new();
+    private readonly List<(int Offset, int Length)> payloads = new();
+    private readonly List<RetainedPacket> retained = new();
     private readonly int inputNalLengthSize;
     private int outputNalLengthSize;
     private AVCodecContext* codec;
@@ -24,6 +33,10 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
     private AVBSFContext* splitter;
     private bool waitingForKeyFrame = true;
     private bool firstFrameReported;
+    private bool retaining;
+    private bool residualUsed;
+    private long retainedBytes;
+    private long delivered = AV_NOPTS_VALUE;
 
     public DolbyVisionEnhancementDecoder(CodecParameters source, VideoDecoderOptions options)
     {
@@ -135,7 +148,7 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
                 FfmpegError.ThrowIfError(av_bsf_send_packet(splitter, null), "av_bsf_send_packet (dovi_split)");
                 DrainSplitter();
             }
-            SendPacket(null);
+            Submit(null);
             Drain();
             return;
         }
@@ -172,15 +185,45 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
         }
 
         av_packet_unref(packet);
-        if (!TryExtract(source, packet, inputNalLengthSize, outputNalLengthSize))
+        if (!TryExtract(source, packet, inputNalLengthSize, outputNalLengthSize, payloads))
             return;
 
-        SendPacket(packet);
+        Submit(packet);
         av_packet_unref(packet);
         Drain();
     }
 
+    /// <summary>Pauses or resumes decoding for the frame at <paramref name="timestamp"/>.</summary>
+    public void Prepare(long timestamp, bool residual)
+    {
+        if (codec == null)
+            return;
+
+        if (residual || timestamp == AV_NOPTS_VALUE)
+        {
+            residualUsed = true;
+            if (retaining)
+                Resume();
+        }
+        else if (!residualUsed)
+        {
+            retaining = true;
+        }
+    }
+
     public VideoFrame Take(long timestamp)
+    {
+        VideoFrame result = Dequeue(timestamp);
+        if (!retaining)
+            return result;
+
+        result?.Release();
+        delivered = timestamp;
+        Trim();
+        return null;
+    }
+
+    private VideoFrame Dequeue(long timestamp)
     {
         Drain();
         while (decoded.Count > 0)
@@ -213,6 +256,98 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
         waitingForKeyFrame = true;
         while (decoded.Count > 0)
             decoded.Dequeue().Frame.Release();
+        ReleaseRetained();
+        delivered = AV_NOPTS_VALUE;
+    }
+
+    private void Submit(AVPacket* value)
+    {
+        if (!retaining)
+        {
+            SendPacket(value);
+            return;
+        }
+
+        AVPacket* copy = null;
+        bool randomAccess = false;
+        if (value != null)
+        {
+            copy = av_packet_alloc();
+            if (copy == null)
+                throw new FfmpegException("av_packet_alloc returned null", 0);
+            av_packet_move_ref(copy, value);
+            retainedBytes += copy->size;
+            randomAccess = ContainsRandomAccessPicture(copy, outputNalLengthSize);
+        }
+
+        retained.Add(new RetainedPacket((IntPtr)copy, randomAccess));
+        if (retainedBytes > MaxRetainedBytes)
+        {
+            residualUsed = true;
+            Resume();
+        }
+    }
+
+    /// <summary>
+    /// Restarts the decoder at the latest kept random-access point no later than the last frame
+    /// taken; every later frame decodes from it alone.
+    /// </summary>
+    private void Trim()
+    {
+        if (delivered == AV_NOPTS_VALUE)
+            return;
+
+        for (int index = retained.Count - 1; index > 0; index--)
+        {
+            RetainedPacket item = retained[index];
+            AVPacket* value = (AVPacket*)item.Handle;
+            if (!item.RandomAccess || value->pts == AV_NOPTS_VALUE || value->pts > delivered)
+                continue;
+
+            avcodec_flush_buffers(codec);
+            while (decoded.Count > 0)
+                decoded.Dequeue().Frame.Release();
+            for (int stale = 0; stale < index; stale++)
+                Free(retained[stale].Handle);
+            retained.RemoveRange(0, index);
+            return;
+        }
+    }
+
+    private void Resume()
+    {
+        retaining = false;
+        try
+        {
+            foreach (RetainedPacket item in retained)
+            {
+                SendPacket((AVPacket*)item.Handle);
+                Drain();
+                while (delivered != AV_NOPTS_VALUE && decoded.Count > 0 &&
+                       decoded.Peek().Timestamp != AV_NOPTS_VALUE && decoded.Peek().Timestamp <= delivered)
+                    decoded.Dequeue().Frame.Release();
+            }
+        }
+        finally
+        {
+            ReleaseRetained();
+        }
+    }
+
+    private void ReleaseRetained()
+    {
+        foreach (RetainedPacket item in retained)
+            Free(item.Handle);
+        retained.Clear();
+    }
+
+    private void Free(IntPtr handle)
+    {
+        AVPacket* value = (AVPacket*)handle;
+        if (value == null)
+            return;
+        retainedBytes -= value->size;
+        av_packet_free(&value);
     }
 
     private void SendPacket(AVPacket* value)
@@ -243,7 +378,7 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
                     continue;
                 waitingForKeyFrame = false;
             }
-            SendPacket(packet);
+            Submit(packet);
         }
     }
 
@@ -331,42 +466,41 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
         AVPacket* source,
         AVPacket* destination,
         int inputNalLengthSize,
-        int outputNalLengthSize)
+        int outputNalLengthSize,
+        List<(int Offset, int Length)> payloads)
     {
         if (source == null || destination == null || source->data == null || source->size <= 0)
             return false;
 
         ReadOnlySpan<byte> input = new(source->data, source->size);
-        var payloads = new List<ReadOnlyMemory<byte>>();
-        byte[] copy = input.ToArray();
-        ReadOnlySpan<byte> stable = copy;
+        payloads.Clear();
         if (inputNalLengthSize > 0)
         {
             int offset = 0;
-            while (offset + inputNalLengthSize <= stable.Length)
+            while (offset + inputNalLengthSize <= input.Length)
             {
-                int length = ReadLength(stable.Slice(offset, inputNalLengthSize));
+                int length = ReadLength(input.Slice(offset, inputNalLengthSize));
                 offset += inputNalLengthSize;
-                if (length <= 0 || length > stable.Length - offset)
+                if (length <= 0 || length > input.Length - offset)
                     return false;
-                AddEnhancementPayload(copy, offset, length, payloads);
+                AddEnhancementPayload(input, offset, length, payloads);
                 offset += length;
             }
 
-            if (offset != stable.Length)
+            if (offset != input.Length)
                 return false;
         }
         else
         {
             int search = 0;
-            while (FindStartCode(stable, search, out _, out int payloadStart))
+            while (FindStartCode(input, search, out _, out int payloadStart))
             {
                 int nextSearch = payloadStart;
-                bool hasNext = FindStartCode(stable, nextSearch, out int nextPrefix, out _);
-                int payloadEnd = hasNext ? nextPrefix : stable.Length;
-                while (payloadEnd > payloadStart && stable[payloadEnd - 1] == 0)
+                bool hasNext = FindStartCode(input, nextSearch, out int nextPrefix, out _);
+                int payloadEnd = hasNext ? nextPrefix : input.Length;
+                while (payloadEnd > payloadStart && input[payloadEnd - 1] == 0)
                     payloadEnd--;
-                AddEnhancementPayload(copy, payloadStart, payloadEnd - payloadStart, payloads);
+                AddEnhancementPayload(input, payloadStart, payloadEnd - payloadStart, payloads);
                 if (!hasNext)
                     break;
                 search = nextPrefix;
@@ -378,14 +512,14 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
 
         int prefixSize = outputNalLengthSize > 0 ? outputNalLengthSize : 4;
         int outputSize = 0;
-        foreach (ReadOnlyMemory<byte> payload in payloads)
-            outputSize = checked(outputSize + prefixSize + payload.Length);
+        foreach ((int _, int length) in payloads)
+            outputSize = checked(outputSize + prefixSize + length);
 
         FfmpegError.ThrowIfError(av_new_packet(destination, outputSize), "av_new_packet");
         FfmpegError.ThrowIfError(av_packet_copy_props(destination, source), "av_packet_copy_props");
         Span<byte> output = new(destination->data, outputSize);
         int write = 0;
-        foreach (ReadOnlyMemory<byte> payload in payloads)
+        foreach ((int offset, int length) in payloads)
         {
             if (outputNalLengthSize == 0)
             {
@@ -394,25 +528,25 @@ internal sealed unsafe partial class DolbyVisionEnhancementDecoder : IDisposable
             }
             else
             {
-                WriteLength(output.Slice(write, outputNalLengthSize), payload.Length);
+                WriteLength(output.Slice(write, outputNalLengthSize), length);
             }
             write += prefixSize;
-            payload.Span.CopyTo(output.Slice(write));
-            write += payload.Length;
+            input.Slice(offset, length).CopyTo(output.Slice(write));
+            write += length;
         }
 
         return true;
     }
 
     private static void AddEnhancementPayload(
-        byte[] packet,
+        ReadOnlySpan<byte> packet,
         int offset,
         int length,
-        List<ReadOnlyMemory<byte>> payloads)
+        List<(int Offset, int Length)> payloads)
     {
         if (length <= 2 || ((packet[offset] >> 1) & 0x3f) != 63)
             return;
-        payloads.Add(packet.AsMemory(offset + 2, length - 2));
+        payloads.Add((offset + 2, length - 2));
     }
 
     private static int NalLengthSize(ReadOnlySpan<byte> extradata) =>

@@ -107,6 +107,20 @@
         return list;
     }
 
+    // Whether the frame has a connected video, without walking shadow trees.
+    function any() {
+        if (lightVideos.length) {
+            return true;
+        }
+        for (const video of shadowVideos) {
+            if (video.isConnected) {
+                return true;
+            }
+            shadowVideos.delete(video);
+        }
+        return false;
+    }
+
     // The media requests the background observed for this frame.
     function frameRecords() {
         if (records && performance.now() - recordsTime < recordsMaxAgeMs) {
@@ -187,5 +201,5 @@
         records = null;
     }
 
-    globalThis.LightPlayerVideos = Object.freeze({ all, idOf, findById, collectFromPath, classify, invalidateRecords, markTakeover });
+    globalThis.LightPlayerVideos = Object.freeze({ all, any, idOf, findById, collectFromPath, classify, invalidateRecords, markTakeover });
 })();

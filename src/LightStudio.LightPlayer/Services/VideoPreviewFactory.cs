@@ -36,8 +36,9 @@ public static class VideoPreviewFactory
         {
             probe = VideoProbe.Probe(stream, withPreview, PreviewMaxDimension, leaveOpen, retainPreviewFrame: true);
         }
-        catch (Exception)
+        catch (Exception exception)
         {
+            AppLog.Warning("Preview", "Could not probe a video.", exception);
             return null;
         }
 
@@ -123,8 +124,9 @@ public static class VideoPreviewFactory
         {
             return MapAudioStreams(VideoProbe.ProbeAudioStreams(stream, leaveOpen));
         }
-        catch (Exception)
+        catch (Exception exception)
         {
+            AppLog.Warning("Preview", "Could not read the audio streams of a video.", exception);
             return Array.Empty<AudioStreamProbeInfo>();
         }
     }
@@ -165,8 +167,9 @@ public static class VideoPreviewFactory
                 handle.Free();
             }
         }
-        catch (Exception)
+        catch (Exception exception)
         {
+            AppLog.Warning("Preview", "Could not encode a preview as JPEG.", exception);
             return null;
         }
     }

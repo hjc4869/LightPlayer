@@ -49,6 +49,7 @@ public sealed class AlbumsPageViewModel : GridItemsPageViewModelBase
         var page = await libraryQuery.GetAlbumsPageAsync(
             new AlbumPageRequest(ToAlbumSort(SortField), Ascending, Cursor: cursor),
             cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         ApplyUnifiedMetadata(page);
         foreach (var removal in page.VisibilityRemovals ?? [])
         {

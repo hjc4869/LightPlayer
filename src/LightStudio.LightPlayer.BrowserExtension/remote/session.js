@@ -99,6 +99,24 @@
       });
     }
 
+    // The source of an adopted element state starts where the other sink stopped.
+    openAdopted(state, time) {
+      this.opened = true;
+      this.lastTimeline = null;
+      this.send({
+        type: 'open',
+        kind: 'source',
+        title: this.title,
+        pageUrl: this.pageUrl,
+        startTime: time,
+        paused: state.paused,
+        rate: state.playbackRate,
+        volume: state.volume,
+        muted: state.muted,
+        live: this.live,
+      });
+    }
+
     receive(message) {
       if (this.closed || !message || typeof message !== 'object') return;
       try {

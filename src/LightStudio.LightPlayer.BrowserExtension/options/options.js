@@ -1,12 +1,14 @@
-// Options page: port, pairing state, pair and forget. Pairing runs in this page, which stays open
-// while the user confirms the code in the application.
+// Options page: port, pairing state, pair and forget, and the sites kept ready to switch without a
+// reload. Pairing runs in this page, which stays open while the user confirms the code in the
+// application.
 (() => {
     const api = globalThis.browser ?? globalThis.chrome;
     const settings = globalThis.LightPlayerSettings;
     const page = globalThis.LightPlayerPage;
 
     const elements = Object.fromEntries(
-        ['status', 'start', 'progress', 'pairing-state', 'pairing-code', 'code', 'pairing-result', 'pair', 'cancel', 'forget', 'forget-hint', 'port', 'port-error', 'access', 'grant']
+        ['status', 'start', 'progress', 'pairing-state', 'pairing-code', 'code', 'pairing-result', 'pair', 'cancel', 'forget', 'forget-hint', 'port', 'port-error',
+            'ready-sites', 'ready-empty', 'ready-form', 'ready-site', 'ready-error', 'ready-reset', 'access', 'grant']
             .map((id) => [id, document.getElementById(id)]));
 
     let pairingSocket = null;
@@ -53,6 +55,50 @@
         elements.forget.hidden = !paired || pairing;
         elements['forget-hint'].hidden = !paired;
         elements['pairing-code'].hidden = !pairing;
+    }
+
+    async function renderSites() {
+        const sites = await settings.loadReadySites();
+        elements['ready-sites'].replaceChildren(...sites.map((site, index) => {
+            const name = document.createElement('span');
+            name.id = `ready-site-${index}`;
+            name.textContent = site;
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'link';
+            remove.textContent = page.text('optionsReadySitesRemove');
+            remove.setAttribute('aria-describedby', name.id);
+            remove.addEventListener('click', () => updateSites((current) => current.filter((item) => item !== site))
+                .catch((error) => console.error('Light Media Center: removing a site failed', error)));
+            const item = document.createElement('li');
+            item.append(name, remove);
+            return item;
+        }));
+        elements['ready-sites'].hidden = sites.length === 0;
+        elements['ready-empty'].hidden = sites.length > 0;
+        const defaults = settings.defaultReadySites;
+        elements['ready-reset'].disabled = sites.length === defaults.length && sites.every((site, index) => site === defaults[index]);
+    }
+
+    async function updateSites(change) {
+        await settings.saveReadySites(change(await settings.loadReadySites()));
+        await renderSites();
+    }
+
+    async function addSite() {
+        const site = settings.normalizeSite(elements['ready-site'].value);
+        elements['ready-error'].hidden = !!site;
+        if (!site) {
+            return;
+        }
+        await updateSites((current) => (current.includes(site) ? current : [...current, site]));
+        elements['ready-site'].value = '';
+    }
+
+    async function resetSites() {
+        await settings.resetReadySites();
+        elements['ready-error'].hidden = true;
+        await renderSites();
     }
 
     async function renderAccess() {
@@ -147,14 +193,26 @@
     elements.cancel.addEventListener('click', cancel);
     elements.forget.addEventListener('click', () => forget().catch((error) => console.error('Light Media Center: forgetting the pairing failed', error)));
     elements.port.addEventListener('change', () => savePort().catch((error) => console.error('Light Media Center: saving the port failed', error)));
+    elements['ready-form'].addEventListener('submit', (event) => {
+        event.preventDefault();
+        addSite().catch((error) => console.error('Light Media Center: adding a site failed', error));
+    });
+    elements['ready-site'].addEventListener('input', () => {
+        elements['ready-error'].hidden = true;
+    });
+    elements['ready-reset'].addEventListener('click', () => resetSites().catch((error) => console.error('Light Media Center: restoring the sites failed', error)));
     elements.grant.addEventListener('click', () => page.requestSiteAccess().then(renderAccess, (error) => console.error('Light Media Center: requesting site access failed', error)));
     api.storage.onChanged.addListener((changes, area) => {
         if (area === 'local' && (changes[settings.keys.token] || changes[settings.keys.pairing])) {
             render();
         }
+        if (area === 'local' && changes[settings.keys.readySites]) {
+            renderSites().catch((error) => console.error('Light Media Center: showing the sites failed', error));
+        }
     });
     Promise.all([render(), api.tabs.getCurrent().then((tab) => {
         ownTab = tab?.id ?? null;
     })]).then(() => status.refresh()).catch((error) => console.error('Light Media Center: showing the settings failed', error));
+    renderSites().catch((error) => console.error('Light Media Center: showing the sites failed', error));
     renderAccess().catch((error) => console.error('Light Media Center: checking site access failed', error));
 })();

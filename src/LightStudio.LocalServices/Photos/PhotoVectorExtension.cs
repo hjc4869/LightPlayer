@@ -56,7 +56,10 @@ public static class PhotoVectorExtension
                 : OperatingSystem.IsMacOS() ? "vec0.dylib" : "vec0.so";
             var path = Path.Combine(NativeLibraryDirectory ?? AppContext.BaseDirectory, name);
             if (!File.Exists(path))
-                path = Path.Combine(AppContext.BaseDirectory, "runtimes", RuntimeInformation.RuntimeIdentifier, "native", name);
+                path = RuntimeAssetPath(RuntimeInformation.RuntimeIdentifier, name);
+            // Distribution-built runtimes report their own identifier, such as ubuntu.24.04-x64.
+            if (!File.Exists(path) && OperatingSystem.IsLinux())
+                path = RuntimeAssetPath($"linux-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}", name);
             if (!File.Exists(path))
                 throw new FileNotFoundException("The sqlite-vec native library is unavailable.", path);
             if (OperatingSystem.IsWindows() && SQLitePCL.raw.GetNativeLibraryName() == "winsqlite3")
@@ -69,6 +72,9 @@ public static class PhotoVectorExtension
         command.CommandText = "SELECT vec_version()";
         _ = command.ExecuteScalar();
     }
+
+    private static string RuntimeAssetPath(string runtimeIdentifier, string name) =>
+        Path.Combine(AppContext.BaseDirectory, "runtimes", runtimeIdentifier, "native", name);
 
     internal static unsafe void LoadWithHostApi(SqliteConnection connection, string hostLibrary, string extensionPath)
     {

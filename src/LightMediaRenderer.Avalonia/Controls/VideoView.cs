@@ -40,6 +40,9 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
 {
     private const double ScRgbNitsPerUnit = 80;
 
+    // Well inside the range of a TimeSpan, which a corrupt timestamp can exceed.
+    private const double MaximumFrameSeconds = 1e11;
+
     public static readonly StyledProperty<MediaPlayer?> PlayerProperty =
         AvaloniaProperty.Register<VideoView, MediaPlayer?>(nameof(Player));
 
@@ -556,13 +559,14 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         if (!VideoFrameCapabilities.IsExternalTextureCurrent(frame))
             return;
 
+        TimeSpan time = Math.Abs(frame.Pts) <= MaximumFrameSeconds ? TimeSpan.FromSeconds(frame.Pts) : TimeSpan.Zero;
         VideoFrame? previous;
         VideoDeinterlaceHistory? previousHistory = null;
         lock (frameSync)
         {
             previous = currentFrame;
             currentFrame = frame.AddRef();
-            currentFrameTime = TimeSpan.FromSeconds(frame.Pts);
+            currentFrameTime = time;
             frameSequence++;
             if (!frame.FieldOrder.IsInterlaced())
             {
@@ -998,11 +1002,7 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
     }
 
     /// <summary>Primes this view's graphics context before it becomes the player's sink.</summary>
-    public void PrepareRenderTarget()
-    {
-        RenderThreadScheduler.RenderPassVisual = this;
-        InvalidateVisual();
-    }
+    public void PrepareRenderTarget() => InvalidateVisual();
 
     private void OnPlayerChanged(AvaloniaPropertyChangedEventArgs e)
     {
@@ -1025,7 +1025,6 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         if (e.NewValue is MediaPlayer next)
         {
             next.VideoSink = this;
-            RenderThreadScheduler.RenderPassVisual = this;
             next.AudioTracksChanged += OnPlayerAudioTracksChanged;
             next.AudioTrackChanged += OnPlayerAudioTrackChanged;
             next.SubtitleTracksChanged += OnPlayerSubtitleTracksChanged;

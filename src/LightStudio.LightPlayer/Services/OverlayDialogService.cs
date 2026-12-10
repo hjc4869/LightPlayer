@@ -61,7 +61,7 @@ internal sealed class OverlayDialogService : IDialogService
             return Task.CompletedTask;
         }
 
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "2.2.0.0";
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "2.2.1.0";
         var body = new StackPanel { Spacing = 12 };
         body.Children.Add(CenteredText(Strings.Resources.About_ProductName, 22, FontWeight.SemiBold));
         body.Children.Add(CenteredSecondary(string.Format(Strings.Resources.About_VersionFormat, version, BuildInfo.SourceVersion), 13, wrap: true));
@@ -89,11 +89,11 @@ internal sealed class OverlayDialogService : IDialogService
         {
             var reset = new Button { Content = Strings.Resources.About_ResetIndexDatabase };
             reset.Click += async (_, _) =>
-            {
-                if (Application.Current is not App app)
-                    throw new InvalidOperationException("The application is not initialized.");
-                await AppErrorReporter.GuardAsync(app.ResetIndexDatabaseAsync, Strings.Resources.About_ResetIndexDatabase);
-            };
+                await AppErrorReporter.GuardAsync(
+                    () => Application.Current is App app
+                        ? app.ResetIndexDatabaseAsync()
+                        : throw new InvalidOperationException("The application is not initialized."),
+                    Strings.Resources.About_ResetIndexDatabase);
             buttons.Children.Add(reset);
         }
         var close = new Button { Content = Strings.Resources.Common_Close, IsDefault = true };
@@ -187,7 +187,7 @@ internal sealed class OverlayDialogService : IDialogService
         {
             if (ActiveTopLevel?.Launcher is { } launcher)
             {
-                await launcher.LaunchUriAsync(new Uri(GitHubProjectUrl));
+                await AppErrorReporter.GuardAsync(() => launcher.LaunchUriAsync(new Uri(GitHubProjectUrl)));
             }
         };
         return link;
@@ -219,7 +219,7 @@ internal sealed class OverlayDialogService : IDialogService
             if (ActiveTopLevel?.Launcher is { } launcher &&
                 PlatformServices.WebHostAddress is { Length: > 0 } host)
             {
-                await launcher.LaunchUriAsync(new Uri($"{host.TrimEnd('/')}/diag"));
+                await AppErrorReporter.GuardAsync(() => launcher.LaunchUriAsync(new Uri($"{host.TrimEnd('/')}/diag")));
             }
         };
         return button;
@@ -255,7 +255,7 @@ internal sealed class OverlayDialogService : IDialogService
         string fallbackTitle,
         IClientMediaResolver mediaResolver)
     {
-        if (Host is null)
+        if (Host is not { } host)
         {
             return;
         }
@@ -282,8 +282,23 @@ internal sealed class OverlayDialogService : IDialogService
         };
         var overlayTask = ShowInfoAsync(header, body, out var headerText);
 
-        var (rows, fileName) = await MediaPropertiesBuilder
-            .BuildAsync(media, mediaResolver).ConfigureAwait(true);
+        IReadOnlyList<MediaPropertyItem> rows;
+        string fileName;
+        try
+        {
+            (rows, fileName) = await MediaPropertiesBuilder
+                .BuildAsync(media, mediaResolver).ConfigureAwait(true);
+        }
+        catch
+        {
+            // The overlay task completes once this card is dismissed or replaced.
+            if (!overlayTask.IsCompleted)
+            {
+                host.CloseOverlay();
+            }
+
+            throw;
+        }
         if (!string.IsNullOrWhiteSpace(fileName))
         {
             header = fileName;
@@ -437,6 +452,7 @@ internal sealed class OverlayDialogService : IDialogService
     public async Task<LyricEditResult?> ShowLyricSearchAsync(
         string title,
         string artist,
+        MediaReference? media,
         ILyricsService lyrics,
         IReadOnlyList<ExternalLrcInfo> initialCandidates)
     {
@@ -445,7 +461,7 @@ internal sealed class OverlayDialogService : IDialogService
             return null;
         }
 
-        var viewModel = new LyricSearchDialogViewModel(lyrics, title, artist, initialCandidates)
+        var viewModel = new LyricSearchDialogViewModel(lyrics, title, artist, media, initialCandidates)
         {
             LyricContentPicker = PickLyricContentAsync,
         };

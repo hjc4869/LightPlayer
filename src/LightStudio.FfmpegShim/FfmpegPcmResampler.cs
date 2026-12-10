@@ -10,6 +10,7 @@ public sealed unsafe partial class FfmpegPcmResampler : IDisposable
     private readonly int inputRate;
     private readonly int outputRate;
     private SwrContext* context;
+    private int[] converted = [];
     private bool disposed;
 
     public FfmpegPcmResampler(int inputRate, int outputRate)
@@ -29,25 +30,30 @@ public sealed unsafe partial class FfmpegPcmResampler : IDisposable
         var frames = stereoSamples.Length / 2;
         var capacity = checked((int)av_rescale_rnd(swr_get_delay(context, inputRate) + frames,
             outputRate, inputRate, AVRounding.AV_ROUND_UP) + 32);
-        var data = new byte[checked(capacity * 2 * sizeof(int))];
-        int produced;
+        if (converted.Length < checked(capacity * 2))
+            converted = new int[capacity * 2];
+        byte[] data;
         fixed (float* source = stereoSamples)
-        fixed (byte* destination = data)
+        fixed (int* samples = converted)
         {
             byte** inputs = stackalloc byte*[1];
             inputs[0] = (byte*)source;
             byte** outputs = stackalloc byte*[1];
-            outputs[0] = destination;
-            produced = swr_convert(context, outputs, capacity, frames == 0 ? null : inputs, frames);
+            outputs[0] = (byte*)samples;
+            int produced = swr_convert(context, outputs, capacity, frames == 0 ? null : inputs, frames);
             FfmpegError.ThrowIfError(produced, "swr_convert");
-            for (var index = 0; index < produced * 2; index++)
+            data = new byte[produced * 6];
+            var bytes = (byte*)samples;
+            fixed (byte* destination = data)
             {
-                destination[index * 3] = destination[index * 4 + 1];
-                destination[index * 3 + 1] = destination[index * 4 + 2];
-                destination[index * 3 + 2] = destination[index * 4 + 3];
+                for (var index = 0; index < produced * 2; index++)
+                {
+                    destination[index * 3] = bytes[index * 4 + 1];
+                    destination[index * 3 + 1] = bytes[index * 4 + 2];
+                    destination[index * 3 + 2] = bytes[index * 4 + 3];
+                }
             }
         }
-        Array.Resize(ref data, produced * 6);
         return data;
     }
 

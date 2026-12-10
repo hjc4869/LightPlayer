@@ -247,6 +247,7 @@ internal sealed partial class StandaloneFileWindow : Window
             }
             else
             {
+                var savedVolume = Task.Run(ReadSavedVolume, cancellation.Token);
                 var videos = new List<Sourced<DbVideoFile>>();
                 foreach (var sibling in siblings.Where(candidate =>
                     MediaContainerFormats.Video.Contains(Path.GetExtension(candidate)) ||
@@ -295,6 +296,8 @@ internal sealed partial class StandaloneFileWindow : Window
                 if (!videos.Contains(selected))
                     videos.Insert(0, selected);
                 playback = new PlaybackController(mediaResolver: resolver);
+                if (await savedVolume is { } volume)
+                    playback.SetVolume(volume);
                 var model = new VideoPlayerPageViewModel(settings, playback, new SessionVideoStates(),
                     dialogs, null, resolver, SetFullScreen, _ => { },
                     keepOn => PlatformServices.KeepScreenOnRequested?.Invoke(keepOn),
@@ -319,6 +322,22 @@ internal sealed partial class StandaloneFileWindow : Window
             AppLog.Error("Desktop.Activation", $"Could not open {path}.", exception);
             if (!cancellation.IsCancellationRequested)
                 await dialogs.ShowWarningDetailsAsync(Path.GetFileName(path), exception.ToString());
+        }
+    }
+
+    // The main app owns its shell state: a viewer only reads the volume saved there, and keeps the
+    // default when there is none or it cannot be read rather than fail to open the video.
+    private static double? ReadSavedVolume()
+    {
+        try
+        {
+            var state = JsonShellStateStore.LoadSnapshot();
+            return state.PlaybackVolume ?? state.PlaybackQueue?.Volume;
+        }
+        catch (Exception exception)
+        {
+            AppLog.Warning("Desktop.Activation", "Could not read the saved playback volume.", exception);
+            return null;
         }
     }
 

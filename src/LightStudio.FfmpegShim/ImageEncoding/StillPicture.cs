@@ -112,7 +112,7 @@ public sealed unsafe class StillPicture : IDisposable
                 {
                     byte* sourceRow = source + (long)Math.Clamp(originY + y, 0, sourceHeight - 1) * sourceStride;
                     byte* targetRow = destination + (long)y * targetStride;
-                    int inside = Math.Clamp(sourceWidth - originX, 0, targetWidth);
+                    int inside = originX < 0 ? 0 : Math.Clamp(sourceWidth - originX, 0, targetWidth);
                     if (inside > 0)
                         Buffer.MemoryCopy(sourceRow + (long)originX * pixelBytes, targetRow, targetStride, (long)inside * pixelBytes);
                     for (int x = Math.Max(inside, 0); x < targetWidth; x++)

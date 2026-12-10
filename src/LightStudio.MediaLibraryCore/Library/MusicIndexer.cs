@@ -8,6 +8,7 @@ using LightStudio.Logging;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -70,17 +71,17 @@ public class MusicIndexer
         };
 
     public event EventHandler<int> IndexItemAdded;
-    public event EventHandler<DbMediaFile[]> NewItemAdded;
 
     public bool HasChanges { get; private set; }
 
     private async Task<int> UpdateDbAsync(
         ChannelReader<(string, MediaInfo, DateTimeOffset, ManagedAudioIndexCue)> infoReader,
         ChannelReader<DbMediaFile> removeReader,
+        ConcurrentDictionary<string, DbMediaFile> trackIdentifierDict,
         ConcurrentBag<Tuple<string, Exception>> exceptions,
         CancellationToken cancellationToken)
     {
-        var send = new List<DbMediaFile>(30);
+        var written = new HashSet<string>(pathComparer);
         try
         {
             while (await infoReader.WaitToReadAsync().ConfigureAwait(false))
@@ -88,6 +89,7 @@ public class MusicIndexer
                 var batch = new List<(string Path, MediaInfo Info, DateTimeOffset Date, ManagedAudioIndexCue Cue)>(30);
                 while (batch.Count < 30 && infoReader.TryRead(out var item))
                     batch.Add(item);
+                var added = 0;
                 await m_database.BeginTransactionAsync().ConfigureAwait(false);
                 foreach (var (path, info, date, cue) in batch)
                 {
@@ -102,8 +104,14 @@ public class MusicIndexer
                         if (string.IsNullOrWhiteSpace(info.Album)) info.Album = null;
                         if (string.IsNullOrWhiteSpace(info.Artist)) info.Artist = null;
                         if (string.IsNullOrWhiteSpace(info.AlbumArtist)) dbFile.AlbumArtist = null;
+                        var identifier = TrackIdentifier(dbFile);
+                        if (!written.Add(identifier))
+                            continue;
+                        // A changed track replaces its indexed row within the same transaction.
+                        if (trackIdentifierDict.TryRemove(identifier, out var replaced))
+                            await m_database.DeleteMediaFileAsync(replaced.Id).ConfigureAwait(false);
                         await m_database.InsertMediaFileAsync(dbFile).ConfigureAwait(false);
-                        send.Add(dbFile);
+                        added++;
                     }
                     catch (Exception ex)
                     {
@@ -111,12 +119,10 @@ public class MusicIndexer
                     }
                 }
                 await m_database.CommitTransactionAsync().ConfigureAwait(false);
-                if (send.Count > 0)
+                if (added > 0)
                 {
                     HasChanges = true;
-                    m_scannedCount += send.Count;
-                    NewItemAdded?.Invoke(this, send.ToArray());
-                    send.Clear();
+                    m_scannedCount += added;
                     IndexItemAdded?.Invoke(this, m_scannedCount);
                 }
             }
@@ -212,16 +218,9 @@ public class MusicIndexer
                             foreach (var track in idx.Indices)
                             {
                                 await budget.YieldAsync();
-                                if (track.StartTime + track.Duration > totalDuration)
+                                if (!FitCueTrack(track, totalDuration))
                                 {
                                     continue;
-                                }
-
-                                if (track.Duration == TimeSpan.Zero)
-                                {
-                                    track.TrackInfo.Duration
-                                        = track.Duration
-                                        = totalDuration - track.StartTime;
                                 }
 
                                 await infoChannel.WriteAsync((file.Path, track.TrackInfo, file.LastModifiedUtc, track), cancellationToken);
@@ -314,24 +313,31 @@ public class MusicIndexer
         var metadata = new List<MediaMetadata>();
         IndexItemAdded?.Invoke(this, m_scannedCount);
 
-        var excluded = PathExclusion.GetExcludedPath();
+        var excluded = PathExclusion.GetExcludedPath(platform);
+        var cueAudioPaths = new HashSet<string>(pathComparer);
 
         var trackIdentifierDict = new ConcurrentDictionary<string, DbMediaFile>(pathComparer);
+        var duplicateRows = new List<DbMediaFile>();
         var fileInfoDict = new Dictionary<string, FileTrackInfo>(pathComparer);
         foreach (var file in await m_database.GetAllMediaFilesAsync().ConfigureAwait(false))
         {
             await budget.YieldAsync();
             var id = TrackIdentifier(file);
-            trackIdentifierDict.TryAdd(id, file);
+            if (!trackIdentifierDict.TryAdd(id, file))
+            {
+                duplicateRows.Add(file);
+            }
             if (!fileInfoDict.TryGetValue(file.Path, out var fileItem))
             {
                 fileInfoDict.Add(file.Path, fileItem = new FileTrackInfo(file.Path, file.FileLastModifiedDate));
             }
             fileItem.TrackIdentifiers.Add(id);
         }
-        var dbTask = UpdateDbAsync(infoChannel, removeChannel, exceptions, cancellationToken);
+        var dbTask = UpdateDbAsync(infoChannel, removeChannel, trackIdentifierDict, exceptions, cancellationToken);
 
-        var s = new Stack<string>(folders);
+        var roots = folders.ToArray();
+        var s = new Stack<(string Path, string Parent)>(roots.Select(root => (root, (string)null)));
+        var walk = new FolderWalkSet(pathComparer);
         var workerCount = Math.Clamp(platform.OptimalIoThreadCount, 1, 8);
         List<Task> fileScanTasks = new();
         for (var i = 0; i < workerCount; i++)
@@ -351,15 +357,20 @@ public class MusicIndexer
         var enumerationComplete = true;
         while (s.Count != 0)
         {
-            current = s.Pop();
+            (current, var parent) = s.Pop();
             try
             {
                 await budget.YieldAsync();
+                if (!await walk.TryEnterAsync(current, parent, cancellationToken))
+                {
+                    continue;
+                }
+
                 var subDirectories = await platform.ListFoldersFullNameInPathAsync(current, cancellationToken);
                 foreach (var dir in subDirectories)
                 {
                     await budget.YieldAsync();
-                    s.Push(dir);
+                    s.Push((dir, current));
                 }
 
                 var fileList = (await platform.ListFilesFullNameInPathAsync(current, cancellationToken)).ToList();
@@ -369,74 +380,89 @@ public class MusicIndexer
                     try
                     {
                         await budget.YieldAsync();
-                        using var cueFile = await openMediaFileForScan(cue.Path);
-                        var idx = await CueFile.CreateFromStreamAsync(cueFile, cancellationToken);
+                        CueFile idx;
+                        using (var cueFile = await openMediaFileForScan(cue.Path))
+                        {
+                            idx = await CueFile.CreateFromStreamAsync(cueFile, cancellationToken);
+                        }
 
-                        if (string.IsNullOrWhiteSpace(idx.FileName) ||
-                            idx.Indices.Count == 0)
+                        var trackGroups = idx.Indices
+                            .Where(track => !string.IsNullOrWhiteSpace(track.FileName))
+                            .GroupBy(track => track.FileName)
+                            .ToList();
+                        if (trackGroups.Count == 0)
                         {
                             throw new Exception($"{Strings.Resources.CueInvalid}: {cue.Name}");
                         }
 
-                        var audioTrack = (from f
-                                          in fileList
-                                          where string.Compare(idx.FileName, f.Name, true) == 0
-                                          select f).FirstOrDefault();
-
-                        if (audioTrack == null)
+                        var missingFiles = new List<string>();
+                        foreach (var cueTracks in trackGroups)
                         {
-                            var referencedPath = await platform.ResolveFileRelativeToAsync(cue.Path, idx.FileName, cancellationToken);
-                            if (referencedPath is not null)
+                            var audioTrack = fileList.FirstOrDefault(
+                                f => string.Equals(cueTracks.Key, f.Name, StringComparison.OrdinalIgnoreCase));
+                            var audioPath = audioTrack?.Path;
+                            if (audioTrack == null)
                             {
-                                using var referencedFile = await openMediaFileForScan(referencedPath);
-                            }
-                            throw new Exception($"{Strings.Resources.AudioFileAccessFailure}: {idx.FileName}");
-                        }
-
-                        var audioTrackInfo = await platform.GetMediaInfoAsync(audioTrack.Path, cancellationToken);
-                        if (audioTrackInfo == null)
-                        {
-                            throw new Exception($"{Strings.Resources.AudioFileMetadataFailure}: {idx.FileName}");
-                        }
-
-                        var totalDuration = audioTrackInfo.Duration;
-                        foreach (var track in idx.Indices)
-                        {
-                            await budget.YieldAsync();
-                            if (track.StartTime + track.Duration > totalDuration)
-                            {
-                                continue;
-                            }
-
-                            if (track.Duration == TimeSpan.Zero)
-                            {
-                                track.TrackInfo.Duration
-                                    = track.Duration
-                                    = totalDuration - track.StartTime;
-                            }
-
-                            var fileIdentifier = TrackIdentifier(
-                                audioTrack.Path,
-                                (int)track.StartTime.TotalMilliseconds,
-                                track.Duration);
-                            if (trackIdentifierDict.TryGetValue(fileIdentifier, out DbMediaFile f))
-                            {
-                                if (cue.LastModifiedUtc > f.FileLastModifiedDate)
+                                audioPath = await platform.ResolveFileRelativeToAsync(cue.Path, cueTracks.Key, cancellationToken);
+                                if (audioPath is null || !roots.Any(root => audioPath.IsSubPathOf(root)))
                                 {
-                                    await infoChannel.Writer.WriteAsync((audioTrack.Path, track.TrackInfo, cue.LastModifiedUtc, track), cancellationToken);
+                                    missingFiles.Add(cueTracks.Key);
+                                    continue;
+                                }
+
+                                audioTrack = fileList.FirstOrDefault(f => pathComparer.Equals(f.Path, audioPath));
+                                if (audioTrack == null)
+                                {
+                                    cueAudioPaths.Add(audioPath);
+                                }
+                            }
+
+                            var audioTrackInfo = await platform.GetMediaInfoAsync(audioPath, cancellationToken);
+                            if (audioTrackInfo == null)
+                            {
+                                throw new Exception($"{Strings.Resources.AudioFileMetadataFailure}: {cueTracks.Key}");
+                            }
+
+                            var totalDuration = audioTrackInfo.Duration;
+                            foreach (var track in cueTracks)
+                            {
+                                await budget.YieldAsync();
+                                if (!FitCueTrack(track, totalDuration))
+                                {
+                                    continue;
+                                }
+
+                                var fileIdentifier = TrackIdentifier(
+                                    audioPath,
+                                    (int)track.StartTime.TotalMilliseconds,
+                                    track.Duration);
+                                if (trackIdentifierDict.TryGetValue(fileIdentifier, out DbMediaFile f))
+                                {
+                                    if (cue.LastModifiedUtc > f.FileLastModifiedDate)
+                                    {
+                                        await infoChannel.Writer.WriteAsync((audioPath, track.TrackInfo, cue.LastModifiedUtc, track), cancellationToken);
+                                    }
+                                    else
+                                    {
+                                        trackIdentifierDict.Remove(fileIdentifier, out _);
+                                    }
                                 }
                                 else
                                 {
-                                    trackIdentifierDict.Remove(fileIdentifier, out _);
+                                    await infoChannel.Writer.WriteAsync((audioPath, track.TrackInfo, cue.LastModifiedUtc, track), cancellationToken);
                                 }
                             }
-                            else
+
+                            if (audioTrack != null)
                             {
-                                await infoChannel.Writer.WriteAsync((audioTrack.Path, track.TrackInfo, cue.LastModifiedUtc, track), cancellationToken);
+                                fileList.Remove(audioTrack);
                             }
                         }
 
-                        fileList.Remove(audioTrack);
+                        if (missingFiles.Count > 0)
+                        {
+                            throw new Exception($"{Strings.Resources.AudioFileAccessFailure}: {string.Join(", ", missingFiles)}");
+                        }
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
@@ -457,7 +483,8 @@ public class MusicIndexer
                 foreach (var file in fileList)
                 {
                     await budget.YieldAsync();
-                    if (excluded.Any(path => file.Path.IsSubPathOf(path)) || !SupportedFormats.Contains(Path.GetExtension(file.Path)))
+                    if (excluded.Any(path => file.Path.IsSubPathOf(path)) || !SupportedFormats.Contains(Path.GetExtension(file.Path)) ||
+                        cueAudioPaths.Contains(file.Path))
                         continue;
                     await fileChannel.Writer.WriteAsync(file, cancellationToken);
                 }
@@ -490,6 +517,11 @@ public class MusicIndexer
             await removeChannel.Writer.WriteAsync(file.Value);
         }
 
+        foreach (var duplicate in duplicateRows)
+        {
+            await removeChannel.Writer.WriteAsync(duplicate);
+        }
+
         removeChannel.Writer.Complete();
         var scannedCount = -1;
         try
@@ -502,8 +534,28 @@ public class MusicIndexer
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        platform.SetConfigurationValue("LastAutoRefereshTime", (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds);
         return new Tuple<int, List<Tuple<string, Exception>>>(scannedCount, exceptions.ToList());
+    }
+
+    /// <summary>Fits a CUE track into its audio file, returning false when the track starts past the end.</summary>
+    private static bool FitCueTrack(ManagedAudioIndexCue track, TimeSpan totalDuration)
+    {
+        if (totalDuration <= TimeSpan.Zero)
+        {
+            return track.StartTime == TimeSpan.Zero || track.Duration > TimeSpan.Zero;
+        }
+
+        if (track.StartTime >= totalDuration)
+        {
+            return false;
+        }
+
+        if (track.Duration == TimeSpan.Zero || track.StartTime + track.Duration > totalDuration)
+        {
+            track.TrackInfo.Duration = track.Duration = totalDuration - track.StartTime;
+        }
+
+        return true;
     }
 
     private static StringComparer DefaultPathComparer() =>
@@ -517,9 +569,9 @@ public class MusicIndexer
 
     private string TrackIdentifier(string path, int? startTime, TimeSpan duration)
     {
-        var identityPath = caseSensitivePaths ? path : path.ToLower();
+        var identityPath = caseSensitivePaths ? path : path.ToLowerInvariant();
         return startTime.HasValue
-            ? $"{identityPath}|{startTime.Value}|{duration.TotalMilliseconds}"
+            ? string.Create(CultureInfo.InvariantCulture, $"{identityPath}|{startTime.Value}|{duration.TotalMilliseconds}")
             : identityPath;
     }
 }

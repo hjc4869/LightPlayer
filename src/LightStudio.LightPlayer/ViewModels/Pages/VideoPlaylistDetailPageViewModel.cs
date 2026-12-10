@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
@@ -105,7 +104,7 @@ public sealed partial class VideoPlaylistDetailPageViewModel : SelectionPageView
     protected override void OnHasShellBackButtonChanged(bool value) =>
         ShowBackButton = !PlatformServices.HostProvidesBackNavigation && !value;
 
-    public ObservableCollection<VideoTileModel> Rows { get; } = [];
+    public BulkObservableCollection<VideoTileModel> Rows { get; } = [];
 
     public IRelayCommand BackCommand { get; }
 
@@ -168,17 +167,18 @@ public sealed partial class VideoPlaylistDetailPageViewModel : SelectionPageView
         }
 
         ReleaseRows();
-        Rows.Clear();
         rowToItem.Clear();
         resolvedVideos.Clear();
+        var rows = new List<VideoTileModel>(resolved.Count);
         foreach (var (entry, video) in resolved)
         {
             resolvedVideos.Add(video);
             var row = CreateRow(video);
             rowToItem[row] = entry;
-            Rows.Add(row);
+            rows.Add(row);
         }
 
+        Rows.ReplaceAll(rows);
         UpdateState();
     }
 

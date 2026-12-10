@@ -86,7 +86,7 @@
             button.textContent = page.text('videoArm');
             button.addEventListener('click', () => act({ k: 'redirect', id: video.id }, video.frameId, true));
             item.append(button);
-        } else if (video.classification === 'file' || video.classification === 'manifest' || video.classification === 'takeover') {
+        } else if (['file', 'manifest', 'ready', 'takeover'].includes(video.classification)) {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'primary';
@@ -104,7 +104,8 @@
 
     async function renderTakeover() {
         const state = await api.runtime.sendMessage({ k: 'takeoverState', tabId });
-        elements.takeover.hidden = !state?.armed;
+        // A tab armed without a reload returns each video on its own.
+        elements.takeover.hidden = !state?.armed || state.ready === true;
     }
 
     // `reloads`: the action reloads the tab when it succeeds.

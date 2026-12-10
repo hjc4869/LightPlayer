@@ -641,6 +641,7 @@ public sealed class VideoFrame : IMediaQueueItem
 public sealed class VideoFramePool
 {
     private readonly ConcurrentBag<VideoFrame> idle = new();
+    private readonly object sync = new();
     private readonly int maxIdle;
     private readonly long maxIdleBytes;
     private long idleBytes;
@@ -677,14 +678,6 @@ public sealed class VideoFramePool
         return frame;
     }
 
-    /// <summary>Allocates a zero-sized frame used purely as an end-of-stream marker.</summary>
-    public VideoFrame RentEndOfStream()
-    {
-        VideoFrame frame = Take();
-        frame.Configure(0, 0, VideoPixelFormat.Bgra32, endOfStream: true);
-        return frame;
-    }
-
     private VideoFrame Take()
     {
         if (idle.TryTake(out var frame))
@@ -701,14 +694,17 @@ public sealed class VideoFramePool
         // picture when the decoder is disposed or swapped out. Without this they would join the bag
         // of a pool nobody will ever clear again and their buffers would never come back.
         int size = frame.BufferBytes;
-        if (closed || idle.Count >= maxIdle || Interlocked.Read(ref idleBytes) + size > maxIdleBytes)
+        lock (sync)
         {
-            frame.FreeBuffer();
-            return;
+            if (!closed && idle.Count < maxIdle && Interlocked.Read(ref idleBytes) + size <= maxIdleBytes)
+            {
+                Interlocked.Add(ref idleBytes, size);
+                idle.Add(frame);
+                return;
+            }
         }
 
-        Interlocked.Add(ref idleBytes, size);
-        idle.Add(frame);
+        frame.FreeBuffer();
     }
 
     /// <summary>
@@ -717,7 +713,8 @@ public sealed class VideoFramePool
     /// </summary>
     public void Clear()
     {
-        closed = true;
+        lock (sync)
+            closed = true;
         while (idle.TryTake(out var frame))
             frame.FreeBuffer();
         Interlocked.Exchange(ref idleBytes, 0);

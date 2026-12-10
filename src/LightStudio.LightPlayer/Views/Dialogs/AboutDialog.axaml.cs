@@ -17,7 +17,7 @@ public partial class AboutDialog : Window
     public AboutDialog()
     {
         InitializeComponent();
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "2.2.0.0";
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "2.2.1.0";
         VersionText.Text = string.Format(Strings.Resources.About_VersionFormat, version, BuildInfo.SourceVersion);
         LicenseText.Text = LicenseNotices.LoadCombinedText();
         GitHubLink.Click += OnGitHubLinkClick;
@@ -34,7 +34,7 @@ public partial class AboutDialog : Window
     {
         if (Launcher is { } launcher)
         {
-            await launcher.LaunchUriAsync(new Uri(GitHubProjectUrl));
+            await AppErrorReporter.GuardAsync(() => launcher.LaunchUriAsync(new Uri(GitHubProjectUrl)));
         }
     }
 
@@ -47,7 +47,7 @@ public partial class AboutDialog : Window
     {
         if (Launcher is { } launcher && PlatformServices.WebHostAddress is { Length: > 0 } host)
         {
-            await launcher.LaunchUriAsync(new Uri($"{host.TrimEnd('/')}/diag"));
+            await AppErrorReporter.GuardAsync(() => launcher.LaunchUriAsync(new Uri($"{host.TrimEnd('/')}/diag")));
         }
     }
 
@@ -55,9 +55,11 @@ public partial class AboutDialog : Window
 
     private async void OnResetIndexDatabaseClick(object? sender, RoutedEventArgs e)
     {
-        if (Application.Current is not App app)
-            throw new InvalidOperationException("The application is not initialized.");
         Close();
-        await AppErrorReporter.GuardAsync(app.ResetIndexDatabaseAsync, Strings.Resources.About_ResetIndexDatabase);
+        await AppErrorReporter.GuardAsync(
+            () => Application.Current is App app
+                ? app.ResetIndexDatabaseAsync()
+                : throw new InvalidOperationException("The application is not initialized."),
+            Strings.Resources.About_ResetIndexDatabase);
     }
 }

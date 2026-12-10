@@ -141,30 +141,34 @@ public sealed class PhotoFolderService
     /// The picture at <paramref name="path"/>, or null when it is no longer there to read. Used by
     /// lists that hold nothing but a path, such as the recently viewed folder. A remote picture is
     /// taken at its word: only its server can say whether it is still there, and the tile finds out
-    /// when it asks for a thumbnail.
+    /// when it asks for a thumbnail. A local file is read on the thread pool.
     /// </summary>
-    public PhotoFileReference? Describe(LibrarySourceId source, string? path)
+    public Task<PhotoFileReference?> DescribeAsync(LibrarySourceId source, string? path,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(path))
-            return null;
+            return Task.FromResult<PhotoFileReference?>(null);
 
         if (source != LibrarySourceId.Local)
-            return new PhotoFileReference(source, path, VideoFolderTree.LeafName(path), 0);
+            return Task.FromResult<PhotoFileReference?>(new PhotoFileReference(source, path, VideoFolderTree.LeafName(path), 0));
 
         if (!PlatformServices.SupportsLocalFileAccess)
-            return null;
+            return Task.FromResult<PhotoFileReference?>(null);
 
-        try
+        return Task.Run<PhotoFileReference?>(() =>
         {
-            var file = new FileInfo(path);
-            return file.Exists ? new PhotoFileReference(source, file.FullName, file.Name, file.Length,
-                file.LastWriteTimeUtc, file.CreationTimeUtc > DateTime.UnixEpoch ? file.CreationTimeUtc : null) : null;
-        }
-        catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return null;
-        }
+            try
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? new PhotoFileReference(source, file.FullName, file.Name, file.Length,
+                    file.LastWriteTimeUtc, file.CreationTimeUtc > DateTime.UnixEpoch ? file.CreationTimeUtc : null) : null;
+            }
+            catch (Exception exception) when (
+                exception is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                return null;
+            }
+        }, cancellationToken);
     }
 
     /// <summary>

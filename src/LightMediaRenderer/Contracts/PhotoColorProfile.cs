@@ -68,10 +68,10 @@ public sealed class PhotoColorProfile
 
     public static PhotoColorProfile? Create(SKColorSpace space, bool relativeHdr = false, bool hasAlpha = false)
     {
-        if (!space.GetNumericalTransferFunction(out SKColorSpaceTransferFn curve) ||
-            !space.ToColorSpaceXyz(out SKColorSpaceXyz gamut))
-            return null;
+        bool parametric = space.GetNumericalTransferFunction(out SKColorSpaceTransferFn curve);
         int transfer = curve.G == SKColorSpaceTransferFn.Pq.G ? 16 : curve.G == SKColorSpaceTransferFn.Hlg.G ? 18 : 0;
+        if (!parametric && transfer == 0 || !space.ToColorSpaceXyz(out SKColorSpaceXyz gamut))
+            return null;
         return new PhotoColorProfile([curve.G, curve.A, curve.B, curve.C, curve.D, curve.E, curve.F],
             SKColorSpaceXyz.Concat(SKColorSpaceXyz.Rec2020.Invert(), gamut).Values,
             transfer, relativeHdr && transfer is 16 or 18 ? 1f / 203 : 1, hasAlpha);

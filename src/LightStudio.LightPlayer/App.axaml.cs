@@ -203,11 +203,12 @@ public partial class App : Application
             return;
         }
 
-        bootstrapper = new AppBootstrapper();
+        bootstrapper ??= new AppBootstrapper();
         var mainWindow = bootstrapper.CreateMainWindow(startupActivationTargets);
         desktopLifetime.MainWindow = mainWindow;
         mainWindow.Show();
         previous?.Close();
+        (previous?.DataContext as ViewModels.InitialSetupViewModel)?.Dispose();
 
         if (initialScan)
         {
@@ -230,9 +231,11 @@ public partial class App : Application
             return;
         }
 
-        bootstrapper = new AppBootstrapper();
+        bootstrapper ??= new AppBootstrapper();
         var mainView = bootstrapper.CreateMainView(startupActivationTargets);
+        var setupViewModel = (viewHost.Content as Control)?.DataContext as ViewModels.InitialSetupViewModel;
         viewHost.Content = mainView;
+        setupViewModel?.Dispose();
         videoKeyboardShortcuts?.Attach(
             (mainView.DataContext as ViewModels.ShellViewModel)?.VideoSheet);
 

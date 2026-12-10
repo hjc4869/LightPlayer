@@ -23,6 +23,7 @@ namespace LightStudio.LocalServices;
 public sealed class JsonAppSettingsStore : IAppSettingsStore
 {
     private readonly string filePath;
+    private readonly QueuedFileWriter writer;
     private readonly bool persistChanges = true;
     private PersistedAppSettings settings;
 
@@ -35,6 +36,7 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         this.filePath = filePath;
+        writer = QueuedFileWriter.For(filePath, ownerOnly: true);
         settings = Load(filePath);
     }
 
@@ -532,12 +534,21 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
         ArgumentNullException.ThrowIfNull(value);
         value.Validate();
         settings.ToneMapping = value;
-        await Task.Run(() =>
+        if (persistChanges)
         {
-            var writable = new JsonAppSettingsStore(filePath);
-            writable.settings.ToneMapping = value;
-            writable.Save();
+            await writer.WriteAsync(Serialize(settings)).ConfigureAwait(false);
+            return;
+        }
+
+        // A snapshot rewrites only the tone mapping over the stored settings. The latest value wins
+        // even when overlapping updates reach the file out of order.
+        var json = await Task.Run(() =>
+        {
+            var stored = Load(filePath);
+            stored.ToneMapping = settings.ToneMapping;
+            return Serialize(stored);
         }).ConfigureAwait(false);
+        await writer.WriteAsync(json).ConfigureAwait(false);
     }
 
     public void SetHardwareDecoderConfiguration(string deviceType, HardwareDecoderConfiguration configuration)
@@ -1035,9 +1046,11 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
     {
         try
         {
-            if (File.Exists(path))
+            // A version still queued for writing is newer than the file.
+            var json = QueuedFileWriter.For(path, ownerOnly: true).Unwritten
+                ?? (File.Exists(path) ? File.ReadAllText(path) : null);
+            if (json is not null)
             {
-                var json = File.ReadAllText(path);
                 var loaded = JsonSerializer.Deserialize(json, AppSettingsJsonContext.Default.PersistedAppSettings);
                 if (loaded is not null)
                 {
@@ -1070,18 +1083,12 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
 
     private void Save()
     {
-        if (!persistChanges)
-            return;
-
-        var directory = Path.GetDirectoryName(filePath);
-        if (!string.IsNullOrEmpty(directory))
-        {
-            Directory.CreateDirectory(directory);
-        }
-
-        var json = JsonSerializer.Serialize(settings, AppSettingsJsonContext.Default.PersistedAppSettings);
-        File.WriteAllText(filePath, json);
+        if (persistChanges)
+            _ = writer.WriteAsync(Serialize(settings));
     }
+
+    private static string Serialize(PersistedAppSettings value) =>
+        JsonSerializer.Serialize(value, AppSettingsJsonContext.Default.PersistedAppSettings);
 
     private static StringComparer GetPathComparer() =>
         OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()

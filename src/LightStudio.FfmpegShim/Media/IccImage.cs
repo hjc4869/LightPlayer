@@ -6,6 +6,7 @@ using System.Threading;
 using LightMediaRenderer.Contracts;
 using LightMediaRenderer.Software;
 using LightStudio.FfmpegShim.Interop;
+using LightStudio.Logging;
 using LightStudio.NativeBindings.Types;
 using static LightStudio.FfmpegShim.Ffmpeg;
 
@@ -161,20 +162,9 @@ internal sealed unsafe partial class IccImage : IDisposable
             if (scaler == null)
                 throw new InvalidDataException("FFmpeg cannot convert this image to RGB for ICC processing.");
             AVColorSpace space = input->colorspace == AVColorSpace.AVCOL_SPC_UNSPECIFIED ? parameters->color_space : input->colorspace;
-            int coefficients = VideoFrameMetadata.MapColorSpace(space, input->height) switch
-            {
-                VideoColorSpace.Bt601 => 5,
-                VideoColorSpace.Bt2020 => 9,
-                _ => 1,
-            };
             AVColorRange range = input->color_range == AVColorRange.AVCOL_RANGE_UNSPECIFIED ? parameters->color_range : input->color_range;
-            int fullRange = range == AVColorRange.AVCOL_RANGE_JPEG ||
-                VideoFrameMetadata.IsFullRangeFormat((AVPixelFormat)input->format) ? 1 : 0;
-            // An RGB source round-trips through swscale's internal YUV, so both tables are the
-            // source's: a different output table would recolor it on the way back.
-            CheckFfmpeg(sws_setColorspaceDetails(scaler,
-                sws_getCoefficients(coefficients), fullRange,
-                sws_getCoefficients(coefficients), 1, 0, 1 << 16, 1 << 16), "configure RGB conversion");
+            CheckFfmpeg(VideoFrameMetadata.ConfigureScaler(scaler, (AVPixelFormat)input->format, space, range, input->height),
+                "configure RGB conversion");
 
             byte** sourceData = stackalloc byte*[4] { input->data[0], input->data[1], input->data[2], input->data[3] };
             int* sourceStrides = stackalloc int[4] { input->linesize[0], input->linesize[1], input->linesize[2], input->linesize[3] };
@@ -228,8 +218,15 @@ internal sealed unsafe partial class IccImage : IDisposable
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void OnError(IntPtr context, uint code, IntPtr message)
     {
-        var image = (IccImage)GCHandle.FromIntPtr(cmsGetContextUserData(context)).Target;
-        image.error = $"{code}: {Marshal.PtrToStringUTF8(message)}";
+        try
+        {
+            var image = (IccImage)GCHandle.FromIntPtr(cmsGetContextUserData(context)).Target;
+            image.error = $"{code}: {Marshal.PtrToStringUTF8(message)}";
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("FFmpeg.Photo", $"Could not record LittleCMS error {code}.", exception);
+        }
     }
 
     public void Dispose()

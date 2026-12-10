@@ -6,16 +6,25 @@ using LightStudio.MediaLibraryCore.Lyrics.RuntimeApi;
 
 namespace LightStudio.MediaLibraryCore.Lyrics;
 
+/// <summary>
+/// Converts script results. A null result is a script function that returned <c>undefined</c> and
+/// reads as no items.
+/// </summary>
 public static class JsDownloadSourceJson
 {
     public static IReadOnlyList<LyricSourceInfoItem> DeserializeSourceInfo(string json) =>
-        JsonSerializer.Deserialize(json, LyricsJsonContext.Default.LyricSourceInfoItemArray) ?? [];
+        json is null ? [] : JsonSerializer.Deserialize(json, LyricsJsonContext.Default.LyricSourceInfoItemArray) ?? [];
 
     public static string SerializeCandidate(ExternalLrcInfo candidate) =>
         JsonSerializer.Serialize(candidate, ExternalLrcInfoJsonContext.Default.ExternalLrcInfo);
 
     public static ExternalLrcInfo[] DeserializeLookup(string json, string sourceName)
     {
+        if (json is null)
+        {
+            return ExternalLrcInfo.EmptyArray;
+        }
+
         var results = JsonSerializer.Deserialize(json, ExternalLrcInfoJsonContext.Default.ExternalLrcInfoArray)
             ?? ExternalLrcInfo.EmptyArray;
         foreach (var result in results)
@@ -28,6 +37,11 @@ public static class JsDownloadSourceJson
 
     public static LyricDownload DeserializeDownload(string json)
     {
+        if (json is null)
+        {
+            return null;
+        }
+
         var download = JsonSerializer.Deserialize(json, LyricsJsonContext.Default.ScriptDownload);
         if (download is null || string.IsNullOrWhiteSpace(download.Content))
         {

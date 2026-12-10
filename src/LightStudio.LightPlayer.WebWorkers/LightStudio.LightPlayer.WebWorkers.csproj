@@ -53,14 +53,6 @@
     <Compile Include="..\LightStudio.LightPlayer\Services\PhotoThumbnailEncoder.cs" Link="Photos\PhotoThumbnailEncoder.cs" />
   </ItemGroup>
 
-  <Target Name="SelectWorkerImageCodec" BeforeTargets="PrepareForBuild"
-          Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(TargetFrameworkVersion)', '11.0'))">
-    <ItemGroup>
-      <NativeFileReference Remove="@(NativeFileReference)" Condition="'%(NativeFileReference.Filename)' == 'libSkiaSharp'" />
-      <NativeFileReference Include="$(SkiaSharpStaticLibraryPath)/5.0.6/mt,simd/libSkiaSharp.a" />
-    </ItemGroup>
-  </Target>
-
   <Import Project="../../build/WasmWorkerRuntime.targets" />
   <Import Project="../../build/WasmThreadIdentity.targets" />
   <Import Project="../../build/WasmThreadStart.targets" />

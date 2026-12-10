@@ -78,9 +78,6 @@ internal sealed class WebDavMultimediaPlatformIO : IMultiMediaPlatformIO, IMedia
         CancellationToken cancellationToken = default) =>
         client.OpenMediaStreamAsync(path, cancellationToken);
 
-    internal Task<Stream> OpenMediaFileForScanAsync(string path) =>
-        OpenMediaFileForScanAsync(path, CancellationToken.None);
-
     internal Task<Stream> OpenMediaFileForScanAsync(string path, CancellationToken cancellationToken) =>
         IsVideoPath(path)
             ? client.OpenMediaStreamAsync(path, cancellationToken, readAheadEnabled: false)
@@ -129,7 +126,8 @@ internal sealed class WebDavMultimediaPlatformIO : IMultiMediaPlatformIO, IMedia
         try
         {
             var directory = new Uri(source, ".");
-            var candidate = new Uri(directory, referencedFileName.Replace('\\', '/'));
+            var relative = string.Join('/', referencedFileName.Replace('\\', '/').Split('/').Select(Uri.EscapeDataString));
+            var candidate = new Uri(directory, relative);
             var entry = await client.GetEntryAsync(candidate.AbsoluteUri, cancellationToken).ConfigureAwait(false);
             return entry is { IsCollection: false } ? entry.Path : null;
         }
@@ -231,8 +229,7 @@ internal sealed class WebDavMultimediaPlatformIO : IMultiMediaPlatformIO, IMedia
         var bytes = imageCache is null
             ? await Fetch(cancellationToken).ConfigureAwait(false)
             : await imageCache
-                .GetAlbumArtAsync($"{client.EndpointIdentity}\n{mediaFilePath}", Fetch)
-                .WaitAsync(cancellationToken)
+                .GetAlbumArtAsync($"{client.EndpointIdentity}\n{mediaFilePath}", Fetch, cancellationToken)
                 .ConfigureAwait(false);
         return bytes.Length == 0 ? null : bytes;
     }

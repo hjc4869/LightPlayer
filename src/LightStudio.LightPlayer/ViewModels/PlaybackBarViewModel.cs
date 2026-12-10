@@ -21,7 +21,7 @@ namespace LightStudio.LightPlayer.ViewModels;
 /// binds to. All real playback (decode, output, seek, volume, transport) is
 /// delegated to the controller.
 /// </summary>
-public partial class PlaybackBarViewModel : ObservableObject, IArtworkSizeTarget
+public partial class PlaybackBarViewModel : ViewModelBase, IArtworkSizeTarget
 {
     /// <summary>Side of the bar's artwork in DIPs; the now-playing sheet reports its larger size.</summary>
     private const double ArtDisplaySize = 60;
@@ -40,7 +40,6 @@ public partial class PlaybackBarViewModel : ObservableObject, IArtworkSizeTarget
     private IImage? albumImage;
 
     [ObservableProperty]
-    [NotifyPropertyChangedFor(nameof(FavoriteIconKey))]
     private bool isFavorite;
 
     [ObservableProperty]
@@ -154,8 +153,6 @@ public partial class PlaybackBarViewModel : ObservableObject, IArtworkSizeTarget
     public bool IsMuted => Volume <= 0.0001d;
 
     public string VolumeIconKey => IsMuted ? "IconVolumeMute" : "IconVolumeHigh";
-
-    public string FavoriteIconKey => IsFavorite ? "IconHeartFilled" : "IconHeartOutline";
 
     public string ModeIconKey => Mode switch
     {

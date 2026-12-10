@@ -134,6 +134,7 @@ internal sealed unsafe partial class FfmpegNestedIO : IDisposable
 
         MediaResource encrypted = resolver.Open(url, range);
         Aes? aes = null;
+        ICryptoTransform? decryptor = null;
         CryptoStream? decrypted = null;
         try
         {
@@ -142,14 +143,16 @@ internal sealed unsafe partial class FfmpegNestedIO : IDisposable
             aes.Padding = PaddingMode.PKCS7;
             aes.Key = key;
             aes.IV = iv;
+            decryptor = aes.CreateDecryptor();
             decrypted = new CryptoStream(
                 encrypted.Stream,
-                aes.CreateDecryptor(),
+                decryptor,
                 CryptoStreamMode.Read,
                 leaveOpen: true);
             return new MediaResource(decrypted, encrypted.ResolvedUrl, () =>
             {
                 decrypted.Dispose();
+                decryptor.Dispose();
                 aes.Dispose();
                 encrypted.Dispose();
             });
@@ -157,6 +160,7 @@ internal sealed unsafe partial class FfmpegNestedIO : IDisposable
         catch
         {
             decrypted?.Dispose();
+            decryptor?.Dispose();
             aes?.Dispose();
             encrypted.Dispose();
             throw;
@@ -238,8 +242,18 @@ internal sealed unsafe partial class FfmpegNestedIO : IDisposable
         context == null ? null : From(context->opaque);
 
     [MonoPInvokeCallback(typeof(InterruptCallback))]
-    private static int IsInterrupted(void* opaque) =>
-        From(opaque) is { } owner && Volatile.Read(ref owner.interruptRequested) != 0 ? 1 : 0;
+    private static int IsInterrupted(void* opaque)
+    {
+        try
+        {
+            return From(opaque) is { } owner && Volatile.Read(ref owner.interruptRequested) != 0 ? 1 : 0;
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("FFmpeg.NestedIO", "Interrupt check failed; interrupting.", exception);
+            return 1;
+        }
+    }
 
     [MonoPInvokeCallback(typeof(IoOpenCallback))]
     private static int OpenChild(
@@ -247,11 +261,31 @@ internal sealed unsafe partial class FfmpegNestedIO : IDisposable
         AVIOContext** child,
         byte* url,
         int flags,
-        AVDictionary** options) =>
-        From(context)?.Open(Marshal.PtrToStringUTF8((nint)url) ?? string.Empty, flags, options, child)
-            ?? AVERROR_EXTERNAL;
+        AVDictionary** options)
+    {
+        try
+        {
+            return From(context)?.Open(Marshal.PtrToStringUTF8((nint)url) ?? string.Empty, flags, options, child)
+                ?? AVERROR_EXTERNAL;
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("FFmpeg.NestedIO", "Managed open callback failed.", exception);
+            return AVERROR_EXTERNAL;
+        }
+    }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-    private static int CloseChild(AVFormatContext* context, AVIOContext* child) =>
-        From(context)?.Close(child) ?? 0;
+    private static int CloseChild(AVFormatContext* context, AVIOContext* child)
+    {
+        try
+        {
+            return From(context)?.Close(child) ?? 0;
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("FFmpeg.NestedIO", "Managed close callback failed.", exception);
+            return AVERROR_EXTERNAL;
+        }
+    }
 }

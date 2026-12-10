@@ -25,8 +25,18 @@ namespace LightStudio.FfmpegShim
         public TimeSpan Duration { get; private set; }
         public IReadOnlyDictionary<string, string> AllProperties { get; private set; }
         internal unsafe FfmpegMediaInfo(long duration, AVDictionary* metadata)
-            : this(new TimeSpan(duration), new AVDictionaryWrapper(metadata))
+            : this(new TimeSpan(duration), ReadMetadata(metadata))
         {
+        }
+
+        private static unsafe Dictionary<string, string> ReadMetadata(AVDictionary* dictionary)
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            AVDictionaryEntry* entry = null;
+            while ((entry = Ffmpeg.av_dict_get(dictionary, string.Empty, entry, Ffmpeg.AV_DICT_IGNORE_SUFFIX)) != null)
+                result[Utils.NullTerminatedUTF8StringToString((sbyte*)entry->key)] =
+                    Utils.NullTerminatedUTF8StringToString((sbyte*)entry->value);
+            return result;
         }
 
         /// <summary>Describes media from tags read elsewhere. Lookups should ignore case, as FFmpeg's do.</summary>
@@ -58,6 +68,8 @@ namespace LightStudio.FfmpegShim
                 TrackNumber = track;
                 TotalTracks = null;
             }
+            // Vorbis comments state the totals in tags of their own.
+            TotalTracks ??= Get("tracktotal") ?? Get("totaltracks");
 
             var disc = Get("disc");
             if (disc==null)
@@ -76,6 +88,7 @@ namespace LightStudio.FfmpegShim
                 DiscNumber = disc;
                 TotalDiscs = null;
             }
+            TotalDiscs ??= Get("disctotal") ?? Get("totaldiscs");
 
             Genre = Get("genre");
             Performer = Get("performer");

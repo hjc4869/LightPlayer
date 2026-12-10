@@ -135,8 +135,8 @@ DOTNET_SDK_EXTENSION  := org.freedesktop.Sdk.Extension.dotnet$(DOTNET_SDK_VERSIO
 # package versions or the configured feeds change.
 FLATPAK_NUGET_SOURCES := $(FLATPAK_DIR)/nuget-sources.json
 FLATPAK_GENERATOR     := packaging/flatpak/nuget-sources.py
-CSPROJ_FILES          := $(shell find src tools/LightStudio.LightPlayer.Generators tools/NativeBindings -name '*.csproj')
-NUGET_INPUTS          := $(CSPROJ_FILES) Directory.Build.props Directory.Build.targets Directory.Packages.props build/GitHubNuGet.targets build/NativeBindings.Configuration.targets tools/NativeBindings/NativeBindings.props tools/NativeBindings/NativeBindings.Selection.targets tools/NativeBindings/NativeBindings.targets nuget.config
+CSPROJ_FILES          := $(shell find src tools/LightStudio.LightPlayer.Generators -name '*.csproj')
+NUGET_INPUTS          := $(CSPROJ_FILES) Directory.Build.props Directory.Build.targets Directory.Packages.props build/GitHubNuGet.targets build/NativeBindings.Configuration.targets nuget.config
 
 .PHONY: all build run videodemo osxapp macos-publish web web-cf web-run browser-build browser-run browser-media docker docker-run flatpak flatpak-deps flatpak-nuget-sources flatpak-install clean
 .PHONY: iosapp ios-deploy ios-sim ios-sim-deploy src browser-extension

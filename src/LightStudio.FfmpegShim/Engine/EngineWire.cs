@@ -498,13 +498,13 @@ public static class VideoFrameMetadataCodec
             Hdr10PlusProcessingWindow window = destination.Windows[index];
             reader.Floats(window.SceneMaximumLuminance);
             window.SceneAverageLuminance = reader.Float();
-            window.PercentileCount = reader.Int();
+            window.PercentileCount = Math.Clamp(reader.Int(), 0, Hdr10PlusProcessingWindow.MaximumPercentiles);
             reader.Bytes(window.Percentages);
             reader.Floats(window.PercentileLuminance);
             window.ToneMapping = reader.Int() != 0;
             window.KneeX = reader.Float();
             window.KneeY = reader.Float();
-            window.AnchorCount = reader.Int();
+            window.AnchorCount = Math.Clamp(reader.Int(), 0, Hdr10PlusProcessingWindow.MaximumAnchors);
             reader.Floats(window.Anchors);
         }
 

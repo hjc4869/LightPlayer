@@ -44,6 +44,9 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
     private long nextConnectionId;
     private int pairingPending;
 
+    /// <summary>Handshakes that hold a connection slot but have not become connections yet.</summary>
+    private int pendingConnections;
+
     public BrowserLinkController(IAppSettingsStore settingsStore, string appVersion)
     {
         this.settingsStore = settingsStore;
@@ -134,6 +137,18 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
         }
 
         return match;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="pairing"/> is still stored. A socket checks this after taking the
+    /// pairing, so a revocation either sees the socket's pairing or the socket sees the revocation.
+    /// </summary>
+    internal bool IsPaired(BrowserLinkPairing pairing)
+    {
+        lock (gate)
+        {
+            return pairings.Contains(pairing);
+        }
     }
 
     /// <summary>
@@ -286,6 +301,7 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
         accepted.NoDelay = true;
         var stream = new NetworkStream(accepted, ownsSocket: true);
         BrowserLinkRequest? request;
+        bool admitted = false;
         try
         {
             using var opening = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -311,8 +327,13 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
                                 : null;
             lock (gate)
             {
-                if (refusal is null && connections.Count >= MaximumConnections)
+                if (refusal is null && connections.Count + pendingConnections >= MaximumConnections)
                     refusal = HttpStatusCode.ServiceUnavailable;
+                else if (refusal is null)
+                {
+                    pendingConnections++;
+                    admitted = true;
+                }
             }
 
             if (refusal is { } status)
@@ -331,6 +352,14 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
         catch (Exception exception) when (exception is IOException or SocketException or OperationCanceledException)
         {
             AppLog.Debug(LogCategory, $"A handshake did not complete: {exception.Message}");
+            if (admitted)
+            {
+                lock (gate)
+                {
+                    pendingConnections--;
+                }
+            }
+
             await stream.DisposeAsync().ConfigureAwait(false);
             return;
         }
@@ -345,6 +374,7 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
         lock (gate)
         {
             connection = new BrowserLinkConnection(++nextConnectionId, socket, request.Header("Origin")!, this);
+            pendingConnections--;
             connections.Add(connection);
         }
 
@@ -370,7 +400,7 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
     /// </summary>
     private static bool IsExtensionOrigin(string? origin) =>
         Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri) &&
-        uri.Scheme is not ("http" or "https" or "file" or "ws" or "wss" or "data" or "blob" or "about");
+        uri.Scheme is "chrome-extension" or "moz-extension";
 
     private void StopListening()
     {

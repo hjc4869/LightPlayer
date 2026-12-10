@@ -28,7 +28,7 @@ public sealed class KeyValueAppSettingsStore(IKeyValueStore store) : IAppSetting
 {
     /// <summary>
     /// Folders this device indexes itself. Heads with no local library of their own simply never
-    /// add any; a remote session hides them behind <see cref="RemoteAppSettingsStore"/>.
+    /// add any.
     /// </summary>
     public IReadOnlyList<string> LibraryFolderPaths => ReadFolderPaths("settings.libraryFolders");
 
@@ -126,7 +126,15 @@ public sealed class KeyValueAppSettingsStore(IKeyValueStore store) : IAppSetting
             return [];
         }
 
-        return JsonSerializer.Deserialize(json, RemoteStateJsonContext.Default.ListCustomColorThemeRecord) ?? [];
+        try
+        {
+            return JsonSerializer.Deserialize(json, RemoteStateJsonContext.Default.ListCustomColorThemeRecord) ?? [];
+        }
+        catch (JsonException exception)
+        {
+            AppLog.Warning("Settings", "Invalid custom color themes; ignoring them.", exception);
+            return [];
+        }
     }
 
     private void StoreCustomThemes(List<CustomColorThemeRecord> themes) =>
@@ -358,9 +366,20 @@ public sealed class KeyValueAppSettingsStore(IKeyValueStore store) : IAppSetting
 
     public NativeLibrarySettings NativeLibrary
     {
-        get => store.Get("settings.nativeLibrary") is { } json
-            ? JsonSerializer.Deserialize(json, RemoteStateJsonContext.Default.NativeLibrarySettings) ?? new()
-            : new();
+        get
+        {
+            try
+            {
+                return store.Get("settings.nativeLibrary") is { } json
+                    ? JsonSerializer.Deserialize(json, RemoteStateJsonContext.Default.NativeLibrarySettings) ?? new()
+                    : new();
+            }
+            catch (JsonException exception)
+            {
+                AppLog.Warning("Settings", "Invalid native library settings; using defaults.", exception);
+                return new();
+            }
+        }
         set
         {
             ArgumentNullException.ThrowIfNull(value);
@@ -524,337 +543,9 @@ public sealed class KeyValueAppSettingsStore(IKeyValueStore store) : IAppSetting
 }
 
 /// <summary>
-/// Settings of a remote session: everything that describes this device (appearance, language,
-/// audio output) keeps using the head's own store, while the library folders are reported by the
-/// server and cannot be edited from here.
-/// </summary>
-public sealed class RemoteAppSettingsStore(
-    IAppSettingsStore inner,
-    IReadOnlyList<string> libraryFolderPaths,
-    IReadOnlyList<string> videoFolderPaths)
-    : IAppSettingsStore
-{
-    public IReadOnlyList<string> LibraryFolderPaths { get; } = libraryFolderPaths;
-
-    public IReadOnlyList<string> VideoFolderPaths { get; } = videoFolderPaths;
-
-    public NativeLibrarySettings NativeLibrary
-    {
-        get => inner.NativeLibrary;
-        set => inner.NativeLibrary = value;
-    }
-
-    public event EventHandler? NativeLibraryChanged
-    {
-        add => inner.NativeLibraryChanged += value;
-        remove => inner.NativeLibraryChanged -= value;
-    }
-
-    public void SetLibraryFolderPaths(IEnumerable<string> folderPaths) =>
-        throw new NotSupportedException("Library folders belong to the server. Change them in the app running on it.");
-
-    public void SetVideoFolderPaths(IEnumerable<string> folderPaths) =>
-        throw new NotSupportedException("Library folders belong to the server. Change them in the app running on it.");
-
-    /// <summary>Scanning is the server's job; a client never starts one at launch.</summary>
-    public bool ScanLibraryOnStartup
-    {
-        get => false;
-        set { }
-    }
-
-    public bool AutoScanLibrary
-    {
-        get => false;
-        set { }
-    }
-
-    public int AutoScanIntervalMinutes
-    {
-        get => 10;
-        set { }
-    }
-
-    public event EventHandler? LibraryScanSettingsChanged
-    {
-        add { }
-        remove { }
-    }
-
-    /// <summary>A client does not serve its own API, so the head's server settings stay hidden.</summary>
-    public RemoteApiSettings RemoteApiSettings => RemoteApiSettings.Disabled;
-
-    public void SetRemoteApiSettings(RemoteApiSettings settings)
-    {
-    }
-
-    /// <summary>Belongs to this device rather than to the session, so it stays in the head's store.</summary>
-    public BrowserLinkSettings BrowserLinkSettings => inner.BrowserLinkSettings;
-
-    public void SetBrowserLinkSettings(BrowserLinkSettings settings) => inner.SetBrowserLinkSettings(settings);
-
-    public event EventHandler? BrowserLinkSettingsChanged
-    {
-        add => inner.BrowserLinkSettingsChanged += value;
-        remove => inner.BrowserLinkSettingsChanged -= value;
-    }
-
-    /// <summary>Belongs to this device rather than to the session, so it stays in the head's store.</summary>
-    public RemoteTranscodeSettings RemoteTranscodeSettings => inner.RemoteTranscodeSettings;
-
-    public event EventHandler? RemoteTranscodeSettingsChanged
-    {
-        add => inner.RemoteTranscodeSettingsChanged += value;
-        remove => inner.RemoteTranscodeSettingsChanged -= value;
-    }
-
-    public void SetRemoteTranscodeSettings(RemoteTranscodeSettings settings) =>
-        inner.SetRemoteTranscodeSettings(settings);
-
-    public AppThemePreference ThemePreference
-    {
-        get => inner.ThemePreference;
-        set => inner.ThemePreference = value;
-    }
-
-    public string SelectedLightColorThemeId
-    {
-        get => inner.SelectedLightColorThemeId;
-        set => inner.SelectedLightColorThemeId = value;
-    }
-
-    public string SelectedDarkColorThemeId
-    {
-        get => inner.SelectedDarkColorThemeId;
-        set => inner.SelectedDarkColorThemeId = value;
-    }
-
-    public bool EnableMicaBackdrop
-    {
-        get => inner.EnableMicaBackdrop;
-        set => inner.EnableMicaBackdrop = value;
-    }
-
-    public BackdropStyle BackdropStyle
-    {
-        get => inner.BackdropStyle;
-        set => inner.BackdropStyle = value;
-    }
-
-    public bool EnableAppleChrome
-    {
-        get => inner.EnableAppleChrome;
-        set => inner.EnableAppleChrome = value;
-    }
-
-    public double LiquidGlassFrost
-    {
-        get => inner.LiquidGlassFrost;
-        set => inner.LiquidGlassFrost = value;
-    }
-
-    public IReadOnlyList<CustomColorThemeRecord> CustomColorThemes => inner.CustomColorThemes;
-
-    public void SaveCustomColorTheme(CustomColorThemeRecord record) => inner.SaveCustomColorTheme(record);
-
-    public void DeleteCustomColorTheme(string id) => inner.DeleteCustomColorTheme(id);
-
-    public AppRouteId DefaultRouteId
-    {
-        get => inner.DefaultRouteId;
-        set => inner.DefaultRouteId = value;
-    }
-
-    public bool RememberLastPage
-    {
-        get => inner.RememberLastPage;
-        set => inner.RememberLastPage = value;
-    }
-
-    public AppRouteId LastUsedRouteId
-    {
-        get => inner.LastUsedRouteId;
-        set => inner.LastUsedRouteId = value;
-    }
-
-    public int PreferredSampleRate
-    {
-        get => inner.PreferredSampleRate;
-        set => inner.PreferredSampleRate = value;
-    }
-
-    public bool AlwaysResample
-    {
-        get => inner.AlwaysResample;
-        set => inner.AlwaysResample = value;
-    }
-
-    public VideoScalingQuality PreferredVideoScaling
-    {
-        get => inner.PreferredVideoScaling;
-        set => inner.PreferredVideoScaling = value;
-    }
-
-    public VideoScalingQuality PreferredVideoDownscaling
-    {
-        get => inner.PreferredVideoDownscaling;
-        set => inner.PreferredVideoDownscaling = value;
-    }
-
-    public bool PreferHardwareVideoProcessing
-    {
-        get => inner.PreferHardwareVideoProcessing;
-        set => inner.PreferHardwareVideoProcessing = value;
-    }
-
-    public VideoDebandingQuality VideoDebanding
-    {
-        get => inner.VideoDebanding;
-        set => inner.VideoDebanding = value;
-    }
-
-    public bool EnableHdrPassthrough
-    {
-        get => inner.EnableHdrPassthrough;
-        set => inner.EnableHdrPassthrough = value;
-    }
-
-    public Bt709Interpretation VideoBt709Interpretation
-    {
-        get => inner.VideoBt709Interpretation;
-        set => inner.VideoBt709Interpretation = value;
-    }
-
-    public int DisplayPanelBitDepth
-    {
-        get => inner.DisplayPanelBitDepth;
-        set => inner.DisplayPanelBitDepth = value;
-    }
-
-    public TimeSpan VideoBufferDuration
-    {
-        get => inner.VideoBufferDuration;
-        set => inner.VideoBufferDuration = value;
-    }
-
-    public bool AutoPlayNextVideo
-    {
-        get => inner.AutoPlayNextVideo;
-        set => inner.AutoPlayNextVideo = value;
-    }
-
-    public int SubtitleFontSize
-    {
-        get => inner.SubtitleFontSize;
-        set => inner.SubtitleFontSize = value;
-    }
-
-    public string SubtitleFontFamily
-    {
-        get => inner.SubtitleFontFamily;
-        set => inner.SubtitleFontFamily = value;
-    }
-
-    public bool EnableHardwareDecoding
-    {
-        get => inner.EnableHardwareDecoding;
-        set => inner.EnableHardwareDecoding = value;
-    }
-
-    public string PreferredHardwareDecoder
-    {
-        get => inner.PreferredHardwareDecoder;
-        set => inner.PreferredHardwareDecoder = value;
-    }
-
-    public bool PreferPhotoDecodePerformance
-    {
-        get => inner.PreferPhotoDecodePerformance;
-        set => inner.PreferPhotoDecodePerformance = value;
-    }
-
-    public IReadOnlyDictionary<string, HardwareDecoderConfiguration> HardwareDecoderConfigurations =>
-        inner.HardwareDecoderConfigurations;
-
-    public ToneMappingSettings ToneMapping => inner.ToneMapping;
-
-    public Task SetToneMappingAsync(ToneMappingSettings settings) => inner.SetToneMappingAsync(settings);
-
-    public void SetHardwareDecoderConfiguration(string deviceType, HardwareDecoderConfiguration configuration) =>
-        inner.SetHardwareDecoderConfiguration(deviceType, configuration);
-
-    public string AudioOutputDeviceId
-    {
-        get => inner.AudioOutputDeviceId;
-        set => inner.AudioOutputDeviceId = value;
-    }
-
-    public IReadOnlyDictionary<string, string> AudioOutputOptions => inner.AudioOutputOptions;
-
-    public void SetAudioOutputOption(string key, string value) => inner.SetAudioOutputOption(key, value);
-
-    public string InterfaceLanguage
-    {
-        get => inner.InterfaceLanguage;
-        set => inner.InterfaceLanguage = value;
-    }
-
-    public WaylandMode WaylandMode
-    {
-        get => inner.WaylandMode;
-        set => inner.WaylandMode = value;
-    }
-
-    public bool EnableThirdPartyLyrics
-    {
-        get => inner.EnableThirdPartyLyrics;
-        set => inner.EnableThirdPartyLyrics = value;
-    }
-
-    public bool EnablePlaybackHistory
-    {
-        get => inner.EnablePlaybackHistory;
-        set => inner.EnablePlaybackHistory = value;
-    }
-
-    public AlbumGroupingMode AlbumGrouping
-    {
-        get => inner.AlbumGrouping;
-        set => inner.AlbumGrouping = value;
-    }
-
-    public event EventHandler? AlbumGroupingChanged
-    {
-        add => inner.AlbumGroupingChanged += value;
-        remove => inner.AlbumGroupingChanged -= value;
-    }
-
-    public bool InitialSetupCompleted
-    {
-        get => inner.InitialSetupCompleted;
-        set => inner.InitialSetupCompleted = value;
-    }
-
-    public LibraryViewSettings GetLibraryViewSettings(LibraryItemKind kind) => inner.GetLibraryViewSettings(kind);
-
-    public void SetLibraryViewSettings(LibraryItemKind kind, LibraryViewSettings settings) =>
-        inner.SetLibraryViewSettings(kind, settings);
-
-    public LibraryLayoutMode GetLibraryLayout(LibraryItemKind kind) => inner.GetLibraryLayout(kind);
-
-    public void SetLibraryLayout(LibraryItemKind kind, LibraryLayoutMode layout) => inner.SetLibraryLayout(kind, layout);
-
-    public LibraryItemPresentation VideoNarrowPresentation
-    {
-        get => inner.VideoNarrowPresentation;
-        set => inner.VideoNarrowPresentation = value;
-    }
-}
-
-/// <summary>
 /// Shell state of a remote session. The queue's contents name tracks of one particular library, so
-/// they are stored per server; the window's placement and the pane's visibility describe this
-/// device and stay in the head's own store.
+/// they are stored per server; the window's placement, the pane's visibility and the playback
+/// volume describe this device and stay in the head's own store.
 /// </summary>
 public sealed class RemoteShellStateStore(IShellStateStore device, IKeyValueStore serverState) : IShellStateStore
 {
@@ -894,10 +585,29 @@ public sealed class RemoteShellStateStore(IShellStateStore device, IKeyValueStor
         set => SetJson("shell.playbackQueue", value);
     }
 
+    public double? PlaybackVolume
+    {
+        get => device.PlaybackVolume;
+        set => device.PlaybackVolume = value;
+    }
+
     private T? GetJson<T>(string key)
     {
         var json = serverState.Get(key);
-        return string.IsNullOrEmpty(json) ? default : JsonSerializer.Deserialize(json, JsonTypeInfo<T>());
+        if (string.IsNullOrEmpty(json))
+        {
+            return default;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize(json, JsonTypeInfo<T>());
+        }
+        catch (JsonException exception)
+        {
+            AppLog.Warning("ShellState", $"Invalid shell state '{key}'; ignoring it.", exception);
+            return default;
+        }
     }
 
     private void SetJson<T>(string key, T? value)
@@ -940,6 +650,22 @@ public sealed class KeyValueShellStateStore(IKeyValueStore store) : IShellStateS
         set => SetJson("shell.playbackQueue", value);
     }
 
+    public double? PlaybackVolume
+    {
+        get => store.GetDouble("shell.playbackVolume", double.NaN) is var volume && !double.IsNaN(volume) ? volume : null;
+        set
+        {
+            if (value is { } volume)
+            {
+                store.SetDouble("shell.playbackVolume", volume);
+            }
+            else
+            {
+                store.Remove("shell.playbackVolume");
+            }
+        }
+    }
+
     public WindowPlacement? WindowPlacement
     {
         get => GetJson<WindowPlacement>("shell.windowPlacement");
@@ -961,7 +687,20 @@ public sealed class KeyValueShellStateStore(IKeyValueStore store) : IShellStateS
     private T? GetJson<T>(string key)
     {
         var json = store.Get(key);
-        return string.IsNullOrEmpty(json) ? default : JsonSerializer.Deserialize(json, JsonTypeInfo<T>());
+        if (string.IsNullOrEmpty(json))
+        {
+            return default;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize(json, JsonTypeInfo<T>());
+        }
+        catch (JsonException exception)
+        {
+            AppLog.Warning("ShellState", $"Invalid shell state '{key}'; ignoring it.", exception);
+            return default;
+        }
     }
 
     private void SetJson<T>(string key, T? value)
@@ -987,7 +726,6 @@ public sealed class KeyValueShellStateStore(IKeyValueStore store) : IShellStateS
 [JsonSerializable(typeof(PlaybackQueueItemState))]
 [JsonSerializable(typeof(WindowPlacement))]
 [JsonSerializable(typeof(PictureInPicturePlacement))]
-[JsonSerializable(typeof(RemoteHistoryItem[]))]
 [JsonSerializable(typeof(List<CustomColorThemeRecord>))]
 [JsonSerializable(typeof(RemoteServerEntry[]))]
 [JsonSerializable(typeof(RemoteLibraryDefinition[]))]

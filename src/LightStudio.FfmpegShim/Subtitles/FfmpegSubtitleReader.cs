@@ -143,7 +143,8 @@ public static unsafe partial class FfmpegSubtitleReader
 
         var pool = new MediaPacketPool(1);
         MediaPacket packet = pool.Rent();
-        var document = new BitmapSubtitleBuilder(demuxer.Info.Duration.TotalSeconds);
+        double containerStartTime = preserveContainerTimestamps ? 0 : demuxer.StartTime;
+        var document = new BitmapSubtitleBuilder(demuxer.Info.Duration.TotalSeconds + demuxer.StartTime - containerStartTime);
         int canvasWidth = parameters->width;
         int canvasHeight = parameters->height;
         try
@@ -168,7 +169,6 @@ public static unsafe partial class FfmpegSubtitleReader
                 if (status != PacketReadStatus.Ok || packet.StreamIndex != streamIndex)
                     continue;
 
-                double containerStartTime = preserveContainerTimestamps ? 0 : demuxer.StartTime;
                 DecodeBitmaps(
                     document,
                     codec,
@@ -573,7 +573,9 @@ public static unsafe partial class FfmpegSubtitleReader
         if (afterLayer > 0)
         {
             ReadOnlySpan<char> field = dialogue.AsSpan(readOrder + 1, afterLayer - readOrder - 1).Trim();
-            if (int.TryParse(field, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+            // SSA v4 dialogue from Matroska has a Marked=N field where ASS has its layer.
+            if (int.TryParse(field, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ||
+                field.StartsWith("Marked=", StringComparison.OrdinalIgnoreCase))
             {
                 layer = parsed.ToString(CultureInfo.InvariantCulture);
                 body = dialogue[(afterLayer + 1)..];

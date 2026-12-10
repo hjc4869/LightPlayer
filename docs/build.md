@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-All heads require the .NET 10 SDK; Android, iOS, and browser heads also require the corresponding .NET workload. FFmpeg declarations are generated at build time from the target's headers and libraries: Linux builds use the system's FFmpeg development packages (`libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libswresample`, and `libswscale` through pkg-config), and other targets use the restored `LightStudio.Ffmpeg` package. The [native binding build prerequisites](../tools/NativeBindings/README.md#build-prerequisites) list the libclang, compiler, SDK, and library requirements of each build host and target platform.
+All heads require the .NET 10 SDK; Android, iOS, and browser heads also require the corresponding .NET workload. FFmpeg declarations are generated at build time from the target's headers and libraries: Linux builds use the system's FFmpeg development packages (`libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libswresample`, and `libswscale` through pkg-config), and other targets use the restored `LightStudio.Ffmpeg` package. The [native binding build prerequisites](https://github.com/hjc4869/LightPlayer-Packages/blob/master/package/native-bindings/README.md#build-prerequisites) list the libclang, compiler, SDK, and library requirements of each build host and target platform.
 
 Linux host builds use FFmpeg 9.x shared libraries, the PulseAudio client library (`libpulse.so.0`),
 and system SQLite (`libsqlite3`). GNU Make is optional; the Makefile wraps the standard `dotnet`
@@ -131,7 +131,7 @@ Use a Visual Studio 2026 Developer PowerShell; the .NET SDK's `dotnet build` can
 
 Install Visual Studio support for .NET desktop development and Windows Application Packaging
 Projects (MSIX), then open `LightPlayer-Windows.slnx`. Native toolchain discovery is described
-in the [native binding build prerequisites](../tools/NativeBindings/README.md#build-prerequisites).
+in the [native binding build prerequisites](https://github.com/hjc4869/LightPlayer-Packages/blob/master/package/native-bindings/README.md#build-prerequisites).
 
 - **Debugging:** select
   `src/LightStudio.LightPlayer.Desktop/LightStudio.LightPlayer.Desktop.csproj` as the startup

@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AudioToolbox;
 using AVFoundation;
+using Foundation;
 using LightMediaRenderer.Avalonia.Audio;
 using LightStudio.FfmpegShim.Core;
 using LightStudio.LightPlayer.Desktop.Apple;
@@ -22,6 +23,8 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
     private readonly nint[] buffers = new nint[3];
     private readonly AudioTimelineMap timeline = new();
     private readonly int bufferSize;
+    private NSObject? interruptionObserver;
+    private NSObject? resetObserver;
     private OutputAudioQueue? queue;
     private AudioPlayoutSnapshot playoutSnapshot = AudioPlayoutSnapshot.Empty;
     private Task? disposal;
@@ -33,11 +36,13 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
     private volatile bool drained = true;
     private bool running;
     private bool draining;
+    private volatile bool sessionInterrupted;
     private volatile bool disposed;
     private float volume = 1;
     private int deviceSampleRate;
     private long submitted;
     private long played;
+    private long queueOrigin;
     private double playedObservedAt;
     private long trackStart;
     private int underruns;
@@ -89,16 +94,38 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
         }
     }
 
-    private unsafe void InitializeCore(CancellationToken cancellationToken)
+    private void InitializeCore(CancellationToken cancellationToken)
+    {
+        // An interruption deactivates the session, which a queue start does not reactivate; a media
+        // services reset invalidates the queue itself.
+        interruptionObserver = AVAudioSession.Notifications.ObserveInterruption((_, args) =>
+        {
+            if (args.InterruptionType == AVAudioSessionInterruptionType.Began)
+                sessionInterrupted = true;
+        });
+        resetObserver = AVAudioSession.Notifications.ObserveMediaServicesWereReset((_, _) =>
+        {
+            try
+            {
+                playbackThread.Post(RecreateQueueSafely);
+            }
+            catch (ObjectDisposedException) when (disposed)
+            {
+            }
+        });
+        CreateQueueCore(cancellationToken);
+        playbackThread.StartPeriodic(PumpSafely, TimeSpan.FromMilliseconds(10));
+    }
+
+    private unsafe void CreateQueueCore(CancellationToken cancellationToken)
     {
         var session = AVAudioSession.SharedInstance();
         if (session.SetCategory(AVAudioSessionCategory.Playback) is { } categoryError)
             throw new InvalidOperationException($"Could not configure the audio session: {categoryError}");
-        if (!session.SetActive(true, out var activationError))
-            throw new InvalidOperationException($"Could not activate the audio session: {activationError}");
+        ActivateSession();
 
         cancellationToken.ThrowIfCancellationRequested();
-        queue = new OutputAudioQueue(new AudioStreamBasicDescription
+        var created = new OutputAudioQueue(new AudioStreamBasicDescription
         {
             SampleRate = Format.SampleRate,
             Format = AudioFormatType.LinearPCM,
@@ -109,16 +136,58 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
             ChannelsPerFrame = (int)Format.ChannelCount,
             BitsPerChannel = (int)Format.BitsPerSample,
         });
-        queue.BufferCompleted += (_, args) => available.Enqueue(args.IntPtrBuffer);
+        queue = created;
+        // A replaced queue's late completions name buffers that no longer exist.
+        created.BufferCompleted += (_, args) =>
+        {
+            if (ReferenceEquals(queue, created)) available.Enqueue(args.IntPtrBuffer);
+        };
         for (var index = 0; index < buffers.Length; index++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Check(queue.AllocateBuffer(bufferSize, out AudioQueueBuffer* buffer));
+            Check(created.AllocateBuffer(bufferSize, out AudioQueueBuffer* buffer));
             buffers[index] = (nint)buffer;
             available.Enqueue(buffers[index]);
         }
+        created.Volume = Volatile.Read(ref volume);
         Volatile.Write(ref deviceSampleRate, (int)session.SampleRate);
-        playbackThread.StartPeriodic(PumpSafely, TimeSpan.FromMilliseconds(10));
+    }
+
+    private void ActivateSession()
+    {
+        if (!AVAudioSession.SharedInstance().SetActive(true, out var activationError))
+            throw new InvalidOperationException($"Could not activate the audio session: {activationError}");
+        sessionInterrupted = false;
+    }
+
+    private void RecreateQueueSafely()
+    {
+        if (disposed) return;
+        try
+        {
+            // The old queue's buffered audio is gone with it; the new queue's timeline starts at zero.
+            queue?.Dispose();
+            queue = null;
+            available.Clear();
+            queued.Clear();
+            running = false;
+            if (draining)
+            {
+                draining = false;
+                drained = true;
+            }
+            played = submitted;
+            queueOrigin = submitted;
+            CreateQueueCore(CancellationToken.None);
+            PublishPlayoutSnapshot();
+            AppLog.Information("iOS.Audio", "Recreated the Audio Queue after a media services reset.");
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("iOS.Audio", "Could not recreate the Audio Queue after a media services reset.", exception);
+            SetState(AudioOutputState.Stopped);
+            BackendError?.Invoke(this, new AudioOutputError("iOS audio output failed.", exception));
+        }
     }
 
     public AudioFormat Format { get; }
@@ -263,6 +332,8 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
     private async Task DisposeOutputAsync()
     {
         disposed = true;
+        interruptionObserver?.Dispose();
+        resetObserver?.Dispose();
         try
         {
             await playbackThread.InvokeAsync(() =>
@@ -305,7 +376,7 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
         exhausted = true;
         drained = true;
         pendingEndsSource = nextSourceExpected = running = draining = false;
-        submitted = played = trackStart = 0;
+        submitted = played = trackStart = queueOrigin = 0;
         playedObservedAt = 0;
         timeline.Reset();
         Volatile.Write(ref playoutSnapshot, AudioPlayoutSnapshot.Empty);
@@ -337,6 +408,7 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
 
         if (!running && (queued.Count > 0 || submitted > played))
         {
+            if (sessionInterrupted) ActivateSession();
             Check(queue.Start());
             running = true;
         }
@@ -382,7 +454,7 @@ internal sealed class AudioQueueOutputDevice : IAudioOutputDevice
         if (result == AudioQueueStatus.InvalidRunState) return;
         Check(result);
         if ((stamp.Flags & AudioTimeStamp.AtsFlags.SampleTimeValid) != 0 && double.IsFinite(stamp.SampleTime))
-            played = Math.Clamp((long)(stamp.SampleTime * Format.BlockAlign), played, submitted);
+            played = Math.Clamp(queueOrigin + (long)(stamp.SampleTime * Format.BlockAlign), played, submitted);
     }
 
     private void PublishPlayoutSnapshot() => Volatile.Write(ref playoutSnapshot, new AudioPlayoutSnapshot(

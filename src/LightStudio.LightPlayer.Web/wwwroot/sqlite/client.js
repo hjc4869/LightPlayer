@@ -109,10 +109,6 @@ export function cancel(requestId) {
     if (pending.has(requestId)) worker?.postMessage({ version: 1, id: ++sequence, operation: "cancel", target: requestId });
 }
 
-export function shutdown() {
-    fail(new Error("The SQLite worker was shut down."));
-}
-
 export function isConnectionAlive(identity) {
     return worker !== null && worker !== undefined && connections.get(identity)?.epoch === generation;
 }

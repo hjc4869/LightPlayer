@@ -52,8 +52,8 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     /// <summary>Buffers kept per size class; what a drain returns beyond that is left to the GC.</summary>
     private const int PooledBuffersPerSize = 8;
 
-    /// <summary>How long the producer waits before retrying a full packet queue.</summary>
-    private static readonly TimeSpan QueueRetryDelay = TimeSpan.FromMilliseconds(20);
+    /// <summary>How often a resumed re-encoded run checks whether playback has caught up with it.</summary>
+    private static readonly TimeSpan PlaybackPollDelay = TimeSpan.FromMilliseconds(20);
 
     /// <summary>Replacement connections allowed without a new packet arriving before giving up.</summary>
     private const int MaximumReconnectAttempts = 5;
@@ -88,7 +88,7 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     /// <summary>Held while the queue is emptied and refilled, so arrivals cannot land out of order.</summary>
     private readonly object queueSync = new();
 
-    /// <summary>Last decode timestamp taken for each track. Touched only by the connection task.</summary>
+    /// <summary>Last decode timestamp taken for each track. Guarded by <see cref="queueSync"/>.</summary>
     private readonly Dictionary<int, long> lastReceivedDts = [];
 
     private WebSocket? socket;
@@ -100,6 +100,9 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
 
     /// <summary>Completed when a read may return something new. Guarded by <see cref="queueSync"/>.</summary>
     private TaskCompletionSource? arrival;
+
+    /// <summary>Completed when the queue gives up a packet. Guarded by <see cref="queueSync"/>.</summary>
+    private TaskCompletionSource? space;
     private volatile Exception? readerFault;
     private volatile bool runEnded;
     private volatile bool started;
@@ -110,7 +113,6 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     /// <summary>The run that continues a dropped socket rather than moving. Zero when none does.</summary>
     private uint resumeRunId;
     private int releasedCredit;
-    private int reconnectCount;
     private double position;
 
     /// <summary>Rented size of everything in <see cref="queue"/>. Guarded by <see cref="queueSync"/>.</summary>
@@ -222,15 +224,6 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     public int AudioStreamIndex => selectedAudioTrackId;
 
     public bool CanSeek => manifest.CanSeek;
-
-    /// <summary>Why the stream stopped, when it stopped badly. The read status alone cannot say.</summary>
-    public Exception? LastError => readerFault;
-
-    /// <summary>
-    /// How many times the packet connection had to be replaced. Playback hides a reconnection, so
-    /// this is the only sign that the transport is being lost and rebuilt underneath it.
-    /// </summary>
-    public int ReconnectCount => Volatile.Read(ref reconnectCount);
 
     public double BufferedSeconds => Volatile.Read(ref bufferedSeconds);
 
@@ -381,6 +374,7 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
             if (releaseCredit)
             {
                 queueBytes -= wire.Buffer.Length;
+                SignalSpaceLocked();
             }
 
             return releaseCredit;
@@ -614,6 +608,11 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
                 reclaimed += PacketStreamProtocol.PacketCost(buffered[i].Length);
                 RememberLocked(buffered[i]);
             }
+
+            if (moved)
+            {
+                SignalSpaceLocked();
+            }
         }
 
         if (reclaimed > 0)
@@ -775,8 +774,12 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
 
         if (!usesWebSocket)
         {
-            lastReceivedDts.Clear();
-            Volatile.Write(ref bufferedSeconds, MediaTime.NoTimestamp);
+            lock (queueSync)
+            {
+                lastReceivedDts.Clear();
+                Volatile.Write(ref bufferedSeconds, MediaTime.NoTimestamp);
+            }
+
             StartHttpReader(runId, startSeconds, tracks);
             return runId;
         }
@@ -997,7 +1000,6 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
                 startSeconds = transcoded ? TranscodeResumeAnchor(tracks, endedTracks) : ResumeAnchor();
                 resuming = !transcoded;
                 deferReconfiguration = transcoded;
-                Interlocked.Increment(ref reconnectCount);
             }
         }
     }
@@ -1052,7 +1054,7 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
                 return true;
             }
 
-            await Task.Delay(QueueRetryDelay, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(PlaybackPollDelay, cancellationToken).ConfigureAwait(false);
         }
 
         return false;
@@ -1082,11 +1084,11 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
             {
                 await ReceiveLoopAsync(reader, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || disposed)
             {
                 return;
             }
-            catch (ObjectDisposedException)
+            catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested || disposed)
             {
                 return;
             }
@@ -1106,31 +1108,44 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
                 }
             }
 
-            if (cancellationToken.IsCancellationRequested || disposed || runEnded)
+            if (receivedSinceConnect)
             {
-                return;
+                attempts = 0;
             }
 
-            attempts = receivedSinceConnect ? 1 : attempts + 1;
-            if (attempts > MaximumReconnectAttempts)
+            // The failed socket has nothing more to read, so only an accepted replacement goes back to receiving.
+            while (true)
             {
-                Fail(new IOException("The packet socket kept failing.", lastFailure));
-                return;
-            }
+                if (cancellationToken.IsCancellationRequested || disposed || runEnded)
+                {
+                    return;
+                }
 
-            try
-            {
-                await Task.Delay(ReconnectDelay * attempts, cancellationToken).ConfigureAwait(false);
-                reader = await ReopenAsync(cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch (Exception exception)
-            {
-                // Out of attempts is the only way this gives up; the next turn tries again.
-                lastFailure = exception;
+                if (++attempts > MaximumReconnectAttempts)
+                {
+                    Fail(new IOException("The packet socket kept failing.", lastFailure));
+                    return;
+                }
+
+                try
+                {
+                    await Task.Delay(ReconnectDelay * attempts, cancellationToken).ConfigureAwait(false);
+                    reader = await ReopenAsync(cancellationToken).ConfigureAwait(false);
+                    break;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (PacketStreamRunFault fault)
+                {
+                    Fail(fault);
+                    return;
+                }
+                catch (Exception exception)
+                {
+                    lastFailure = exception;
+                }
             }
         }
     }
@@ -1155,7 +1170,6 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
 
             ReplaceSocket(fresh);
             receivedSinceConnect = false;
-            Interlocked.Increment(ref reconnectCount);
 
             if (HasTranscodedTracks(SelectedTrackIds()))
             {
@@ -1210,8 +1224,11 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
                     {
                         // A run that moves, so nothing already received says anything about what
                         // this one should deliver.
-                        lastReceivedDts.Clear();
-                        Volatile.Write(ref bufferedSeconds, MediaTime.NoTimestamp);
+                        lock (queueSync)
+                        {
+                            lastReceivedDts.Clear();
+                            Volatile.Write(ref bufferedSeconds, MediaTime.NoTimestamp);
+                        }
                     }
 
                     break;
@@ -1373,6 +1390,7 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            Task freed;
             lock (queueSync)
             {
                 if (runId != Volatile.Read(ref requestedRun) || disposed)
@@ -1388,11 +1406,14 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
                     SignalArrivalLocked();
                     return true;
                 }
+
+                space ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                freed = space.Task;
             }
 
             try
             {
-                await Task.Delay(QueueRetryDelay, cancellationToken).ConfigureAwait(false);
+                await freed.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1442,9 +1463,15 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     private bool WasAlreadyReceived(int trackId, long pts, long dts)
     {
         long timestamp = dts != PacketStreamProtocol.NoTimestamp ? dts : pts;
-        return timestamp != PacketStreamProtocol.NoTimestamp &&
-            lastReceivedDts.TryGetValue(trackId, out long last) &&
-            timestamp <= last;
+        if (timestamp == PacketStreamProtocol.NoTimestamp)
+        {
+            return false;
+        }
+
+        lock (queueSync)
+        {
+            return lastReceivedDts.TryGetValue(trackId, out long last) && timestamp <= last;
+        }
     }
 
     /// <summary>
@@ -1464,12 +1491,15 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     private double EarliestDelivered()
     {
         var earliest = double.MaxValue;
-        foreach ((int trackId, long dts) in lastReceivedDts)
+        lock (queueSync)
         {
-            double time = ToSeconds(trackId, dts);
-            if (MediaTime.IsValid(time) && time < earliest)
+            foreach ((int trackId, long dts) in lastReceivedDts)
             {
-                earliest = time;
+                double time = ToSeconds(trackId, dts);
+                if (MediaTime.IsValid(time) && time < earliest)
+                {
+                    earliest = time;
+                }
             }
         }
 
@@ -1502,6 +1532,12 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
     {
         arrival?.TrySetResult();
         arrival = null;
+    }
+
+    private void SignalSpaceLocked()
+    {
+        space?.TrySetResult();
+        space = null;
     }
 
     /// <summary>
@@ -1688,6 +1724,7 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
             queueBytes = 0;
             historyBytes = 0;
             Volatile.Write(ref historyStartSeconds, MediaTime.NoTimestamp);
+            SignalSpaceLocked();
         }
     }
 

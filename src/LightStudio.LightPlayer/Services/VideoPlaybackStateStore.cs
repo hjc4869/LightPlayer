@@ -205,19 +205,20 @@ public interface IVideoPlaybackStateStore
 /// <summary>
 /// <see cref="IVideoPlaybackStateStore"/> over a single JSON file in the cache directory. Every
 /// operation is best-effort: this is disposable data, so a file that cannot be read or written
-/// only costs the resume prompt.
+/// only costs the resume prompt. Writes leave the calling thread.
 /// </summary>
 public sealed class JsonVideoPlaybackStateStore : IVideoPlaybackStateStore
 {
     /// <summary>Least recently used entries are dropped past this many videos.</summary>
     private const int MaxEntries = 500;
 
-    private readonly string filePath;
+    private readonly QueuedFileWriter writer;
     private readonly Dictionary<string, VideoPlaybackState> states;
 
     public JsonVideoPlaybackStateStore()
     {
-        filePath = Path.Combine(AppPaths.CacheDirectory, "video-playback.json");
+        var filePath = Path.Combine(AppPaths.CacheDirectory, "video-playback.json");
+        writer = QueuedFileWriter.For(filePath);
         states = Load(filePath);
     }
 
@@ -285,13 +286,14 @@ public sealed class JsonVideoPlaybackStateStore : IVideoPlaybackStateStore
     {
         try
         {
-            if (File.Exists(path))
+            // A version still queued for writing is newer than the file.
+            var json = QueuedFileWriter.For(path).Unwritten ?? (File.Exists(path) ? File.ReadAllText(path) : null);
+            if (json is not null)
             {
-                var json = File.ReadAllText(path);
                 var loaded = JsonSerializer.Deserialize(json, VideoPlaybackJsonContext.Default.PersistedVideoPlaybackStates);
                 if (loaded?.Videos is { } videos)
                 {
-                    return new Dictionary<string, VideoPlaybackState>(videos, GetPathComparer());
+                    return Merge(videos);
                 }
             }
         }
@@ -300,33 +302,62 @@ public sealed class JsonVideoPlaybackStateStore : IVideoPlaybackStateStore
             // Fall through to an empty cache when the file is missing or unreadable.
         }
 
-        return new Dictionary<string, VideoPlaybackState>(GetPathComparer());
+        return new Dictionary<string, VideoPlaybackState>(VideoKeyComparer.Instance);
+    }
+
+    /// <summary>Keeps the most recent state of keys that name the same video, such as local paths differing in case.</summary>
+    private static Dictionary<string, VideoPlaybackState> Merge(Dictionary<string, VideoPlaybackState> videos)
+    {
+        var states = new Dictionary<string, VideoPlaybackState>(videos.Count, VideoKeyComparer.Instance);
+        foreach (var (key, state) in videos)
+        {
+            if (state is not null &&
+                (!states.TryGetValue(key, out var existing) || existing.UpdatedUtc < state.UpdatedUtc))
+            {
+                states[key] = state;
+            }
+        }
+
+        return states;
     }
 
     private void Write()
     {
-        try
+        var payload = new PersistedVideoPlaybackStates
         {
-            var payload = new PersistedVideoPlaybackStates
-            {
-                Videos = new Dictionary<string, VideoPlaybackState>(states, StringComparer.Ordinal),
-            };
-            var json = JsonSerializer.Serialize(payload, VideoPlaybackJsonContext.Default.PersistedVideoPlaybackStates);
-            File.WriteAllText(filePath, json);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            // Best-effort persistence; a failed write only loses the resume point.
-        }
+            Videos = new Dictionary<string, VideoPlaybackState>(states, StringComparer.Ordinal),
+        };
+        _ = writer.WriteAsync(JsonSerializer.Serialize(payload, VideoPlaybackJsonContext.Default.PersistedVideoPlaybackStates));
     }
-
-    private static StringComparer GetPathComparer() =>
-        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
-            ? StringComparer.OrdinalIgnoreCase
-            : StringComparer.Ordinal;
 
     private static string Key(MediaReference video) =>
         VideoPlaybackStateKeys.Format(video);
+
+    /// <summary>
+    /// Local paths compare the way the platform's file system does; source-qualified URIs carry
+    /// case-sensitive encoded paths and always compare ordinally.
+    /// </summary>
+    private sealed class VideoKeyComparer : IEqualityComparer<string>
+    {
+        private const string UriPrefix = MediaReferenceUri.Scheme + "://";
+
+        private static readonly StringComparer LocalPaths =
+            OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+                ? StringComparer.OrdinalIgnoreCase
+                : StringComparer.Ordinal;
+
+        public static VideoKeyComparer Instance { get; } = new();
+
+        public bool Equals(string? x, string? y) =>
+            x is not null && y is not null && IsLocal(x) && IsLocal(y)
+                ? LocalPaths.Equals(x, y)
+                : string.Equals(x, y, StringComparison.Ordinal);
+
+        public int GetHashCode(string key) =>
+            IsLocal(key) ? LocalPaths.GetHashCode(key) : StringComparer.Ordinal.GetHashCode(key);
+
+        private static bool IsLocal(string key) => !key.StartsWith(UriPrefix, StringComparison.OrdinalIgnoreCase);
+    }
 }
 
 public sealed class PersistedVideoPlaybackStates

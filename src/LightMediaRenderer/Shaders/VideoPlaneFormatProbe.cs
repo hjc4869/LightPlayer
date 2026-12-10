@@ -57,19 +57,6 @@ public static class VideoPlaneFormatProbe
         Unanswered,
     }
 
-    public static bool UseBytePairPlanes
-    {
-        get => wideAsBytePairs;
-        set
-        {
-            lock (sync)
-            {
-                wideAsBytePairs = value;
-                probed.Clear();
-            }
-        }
-    }
-
     /// <summary>
     /// Whether 16-bit planes are taken as byte pairs in this context: where the backend needs them, and
     /// where its shader samples are 16-bit floats, which only hold a 16-bit sample exactly in two halves.

@@ -12,6 +12,8 @@ public sealed class PlaybackProgressSlider : Slider
 
     public PlaybackProgressSlider()
     {
+        // Styles match the Slider style key, so they select progress sliders by this class.
+        Classes.Add("playbackProgress");
         AddHandler(PointerPressedEvent, OnScrubPressed, RoutingStrategies.Tunnel);
         AddHandler(PointerMovedEvent, OnScrubMoved, RoutingStrategies.Tunnel);
         AddHandler(PointerReleasedEvent, OnScrubReleased, RoutingStrategies.Tunnel);
@@ -33,6 +35,14 @@ public sealed class PlaybackProgressSlider : Slider
 
         scrubPointer = args.Pointer;
         args.Pointer.Capture(this);
+
+        // Handling the press keeps it from the focus manager, which focuses on a mouse press and
+        // on the release of other pointers.
+        if (args.Pointer.Type == PointerType.Mouse)
+        {
+            Focus(NavigationMethod.Pointer, args.KeyModifiers);
+        }
+
         ScrubStarted?.Invoke(this, EventArgs.Empty);
         UpdatePosition(args);
         args.Handled = true;

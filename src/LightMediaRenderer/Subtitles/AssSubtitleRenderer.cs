@@ -21,6 +21,7 @@ namespace LightMediaRenderer.Subtitles;
 public sealed class AssSubtitleRenderer : IDisposable
 {
     private const int MaxCachedLayouts = 128;
+    private const int MaxCachedBlurs = 64;
 
     /// <summary>How often an animated event is re-laid out; 50 a second is well past visible.</summary>
     private const double AnimationStepsPerSecond = 50;
@@ -38,6 +39,7 @@ public sealed class AssSubtitleRenderer : IDisposable
     private readonly SubtitleLayoutEngine engine = new();
     private readonly Dictionary<AssDialogue, EventLayout> layouts = [];
     private readonly Dictionary<int, SKMaskFilter> blurs = [];
+    private readonly HashSet<int> blursInFrame = [];
     private readonly List<AssDialogue> active = [];
     private readonly List<(int Layer, SKRect Box)> occupied = [];
     private readonly SKPaint paint = new() { IsAntialias = true, StrokeJoin = SKStrokeJoin.Round };
@@ -60,7 +62,7 @@ public sealed class AssSubtitleRenderer : IDisposable
     /// <param name="storage">
     /// Native pixel size of the video. VSFilter measured perspective and blur in video pixels rather
     /// than script pixels, so a script with a small <c>PlayRes</c> over a large picture gets a
-    /// stronger <c>\frx</c> and a wider <c>\blur</c>. Leave it empty to measure both in
+    /// stronger <c>\frx</c> and a narrower <c>\blur</c> and <c>\be</c>. Leave it empty to measure both in
     /// <c>PlayRes</c>, which is also what happens when the size is not known.
     /// </param>
     public void Render(
@@ -136,7 +138,7 @@ public sealed class AssSubtitleRenderer : IDisposable
             {
                 double elapsed = (time - dialogue.Start).TotalSeconds;
                 EventLayout layout = GetLayout(document, info, dialogue, elapsed);
-                if (layout.Lines.Count == 0)
+                if (layout.IsBlank)
                     continue;
 
                 float fade = FadeOpacity(layout, elapsed);
@@ -155,6 +157,8 @@ public sealed class AssSubtitleRenderer : IDisposable
 
             canvas.RestoreToCount(restore);
             TrimCache();
+            TrimBlurs();
+            engine.TrimFonts(layouts.Values);
         }
     }
 
@@ -493,7 +497,7 @@ public sealed class AssSubtitleRenderer : IDisposable
             return;
 
         SpanStyle style = line.Runs[0].Style;
-        SKMaskFilter? blur = GetBlur(style, layoutScale);
+        SKMaskFilter? blur = GetBlur(style, layoutScale, out _);
         float border = 0;
         foreach (LayoutRun run in line.Runs)
             border = Math.Max(border, (float)((run.Style.BorderX + run.Style.BorderY) / 2) * borderScale);
@@ -539,7 +543,7 @@ public sealed class AssSubtitleRenderer : IDisposable
             if (snapShadows)
                 SnapToPixels(ref shadowX, ref shadowY);
             bool box = style.BorderStyle == 3;
-            SKMaskFilter? blur = GetBlur(style, layoutScale);
+            SKMaskFilter? blur = GetBlur(style, layoutScale, out float spread);
 
             // A border shields the fill from the blur, which is what makes \blur a glow rather than
             // a smear; without one there is nothing to hide behind and the fill is blurred too.
@@ -581,14 +585,14 @@ public sealed class AssSubtitleRenderer : IDisposable
                     break;
 
                 case Pass.Fill:
-                    DrawFill(canvas, run, x, baseline, opacity, colorScale, elapsed, fillBlur);
+                    DrawFill(canvas, run, x, baseline, opacity, colorScale, elapsed, fillBlur, fillBlur is null ? 0 : spread);
                     break;
             }
         }
     }
 
     /// <summary>The fill pass, which is where the karaoke tags do their work.</summary>
-    private void DrawFill(SKCanvas canvas, LayoutRun run, float x, float baseline, float opacity, float colorScale, double elapsed, SKMaskFilter? blur)
+    private void DrawFill(SKCanvas canvas, LayoutRun run, float x, float baseline, float opacity, float colorScale, double elapsed, SKMaskFilter? blur, float spread)
     {
         SpanStyle style = run.Style;
 
@@ -599,8 +603,8 @@ public sealed class AssSubtitleRenderer : IDisposable
             // The syllable may have been cut across several runs, so the split is measured from its
             // own start rather than from this run's.
             float split = x - run.KaraokeOffset + ((float)sung * run.KaraokeWidth);
-            DrawHalf(canvas, run, x, baseline, opacity, colorScale, float.NegativeInfinity, split, style.PrimaryColour, blur);
-            DrawHalf(canvas, run, x, baseline, opacity, colorScale, split, float.PositiveInfinity, style.SecondaryColour, blur);
+            DrawHalf(canvas, run, x, baseline, opacity, colorScale, float.NegativeInfinity, split, style.PrimaryColour, blur, spread);
+            DrawHalf(canvas, run, x, baseline, opacity, colorScale, split, float.PositiveInfinity, style.SecondaryColour, blur, spread);
             return;
         }
 
@@ -616,22 +620,33 @@ public sealed class AssSubtitleRenderer : IDisposable
         DrawDecorations(canvas, run, x, baseline, 0);
     }
 
-    private void DrawHalf(SKCanvas canvas, LayoutRun run, float x, float baseline, float opacity, float colorScale, float left, float right, AssColor color, SKMaskFilter? blur)
+    private void DrawHalf(SKCanvas canvas, LayoutRun run, float x, float baseline, float opacity, float colorScale, float left, float right, AssColor color, SKMaskFilter? blur, float spread)
     {
-        if (right <= left || !TryPrepare(color, opacity, colorScale, blur))
+        // The open side of the clip ends past everything the run can paint, blur included.
+        SKRect ink = GetInkBounds(run);
+        ink.Inflate(spread + 1, spread + 1);
+        ink.Offset(x, baseline);
+        var clip = new SKRect(Math.Max(left, ink.Left), ink.Top, Math.Min(right, ink.Right), ink.Bottom);
+        if (clip.Right <= clip.Left || !TryPrepare(color, opacity, colorScale, blur))
             return;
 
         int restore = canvas.Save();
-        canvas.ClipRect(new SKRect(
-            float.IsInfinity(left) ? x - run.KaraokeOffset - 1 : left,
-            baseline - (float)run.Style.FontSize * 4,
-            float.IsInfinity(right) ? x + run.Width + 1 : right,
-            baseline + ((float)run.Style.FontSize * 4)));
+        canvas.ClipRect(clip);
 
         paint.Style = SKPaintStyle.Fill;
         DrawRun(canvas, run, x, baseline);
         DrawDecorations(canvas, run, x, baseline, 0);
         canvas.RestoreToCount(restore);
+    }
+
+    /// <summary>The area a run paints relative to its origin: its glyph or shape bounds and its line box.</summary>
+    private SKRect GetInkBounds(LayoutRun run)
+    {
+        SKPath? path = run.Path ?? (drawTextAsPath ? run.GetTextPath() : null);
+        SKRect ink = path?.Bounds ?? run.GetBlob()?.Bounds ?? SKRect.Empty;
+        SKFontMetrics metrics = run.Font?.Metrics ?? default;
+        ink.Union(new SKRect(0, metrics.Top, run.Width, metrics.Bottom));
+        return ink;
     }
 
     private void DrawRun(SKCanvas canvas, LayoutRun run, float x, float baseline)
@@ -734,15 +749,18 @@ public sealed class AssSubtitleRenderer : IDisposable
     /// </summary>
     /// <remarks>
     /// <c>\be</c> is <em>n</em> passes of a [1,2,1] kernel, whose variance is a half each time, so
-    /// the two effects compose by adding variances rather than radii.
+    /// the two effects compose by adding variances rather than radii. Both are measured in layout pixels.
     /// </remarks>
-    private SKMaskFilter? GetBlur(SpanStyle style, float layoutScale)
+    /// <param name="spread">How far the blur reaches past the shape, three sigma.</param>
+    private SKMaskFilter? GetBlur(SpanStyle style, float layoutScale, out float spread)
     {
+        spread = 0;
         if (style.Blur <= 0 && style.BlurEdges <= 0)
             return null;
 
         double gaussian = style.Blur * BlurSigmaScale * layoutScale;
-        double sigma = Math.Sqrt((style.BlurEdges / 2.0) + (gaussian * gaussian));
+        double edges = style.BlurEdges / 2.0 * layoutScale * layoutScale;
+        double sigma = Math.Sqrt(edges + (gaussian * gaussian));
         if (sigma < 0.05)
             return null;
 
@@ -755,6 +773,8 @@ public sealed class AssSubtitleRenderer : IDisposable
         }
 
         int key = (int)Math.Round(sigma * 16);
+        spread = key * 3 / 16f;
+        blursInFrame.Add(key);
         if (blurs.TryGetValue(key, out SKMaskFilter? cached))
             return cached;
 
@@ -780,7 +800,7 @@ public sealed class AssSubtitleRenderer : IDisposable
                 return cached;
         }
 
-        EventLayout layout = engine.Layout(segmenter.Segment(document, dialogue, elapsed), info);
+        EventLayout layout = engine.Layout(segmenter.Segment(document, info, dialogue, elapsed), info);
         layout.AnimationSlot = AnimationSlot(layout, elapsed);
         if (cached is not null)
         {
@@ -824,6 +844,23 @@ public sealed class AssSubtitleRenderer : IDisposable
         layouts.Clear();
         foreach (KeyValuePair<AssDialogue, EventLayout> entry in survivors)
             layouts[entry.Key] = entry.Value;
+    }
+
+    /// <summary>Past the limit, drops the blur filters this frame did not draw with.</summary>
+    private void TrimBlurs()
+    {
+        if (blurs.Count > MaxCachedBlurs)
+        {
+            foreach ((int key, SKMaskFilter filter) in blurs)
+            {
+                if (blursInFrame.Contains(key))
+                    continue;
+                filter.Dispose();
+                blurs.Remove(key);
+            }
+        }
+
+        blursInFrame.Clear();
     }
 
     private void DropLayouts()

@@ -201,6 +201,9 @@ internal sealed class EventLayout : IDisposable
 
     public float MarginV { get; set; }
 
+    /// <summary>Whether nothing would be drawn, as for an event of only spaces; such events take no room.</summary>
+    public bool IsBlank => Lines.TrueForAll(static line => line.Runs.Count == 0);
+
     /// <summary>0 = left, 1 = center, 2 = right.</summary>
     public int HorizontalAlignment => (Alignment - 1) % 3;
 

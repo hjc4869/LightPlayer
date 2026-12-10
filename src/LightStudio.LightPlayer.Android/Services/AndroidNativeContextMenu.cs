@@ -60,7 +60,7 @@ internal sealed class AndroidNativeContextMenu(Activity activity) : INativeConte
         anchorView.LayoutParameters = layout;
 
         var popup = new PopupMenu(activity, anchorView, GravityFlags.Start);
-        var menu = popup.Menu;
+        using var menu = popup.Menu;
         if (menu is null)
         {
             popup.Dispose();
@@ -73,10 +73,11 @@ internal sealed class AndroidNativeContextMenu(Activity activity) : INativeConte
         var actions = new List<Action>();
         AddEntries(menu, entries, actions, rect);
 
-        popup.MenuItemClick += (_, e) =>
+        EventHandler<PopupMenu.MenuItemClickEventArgs> onClick = (_, e) =>
         {
             // Submenu headers keep id 0 and fall through unhandled, so the popup opens them.
-            var index = (e.Item?.ItemId ?? 0) - 1;
+            using var item = e.Item;
+            var index = (item?.ItemId ?? 0) - 1;
             if (index >= 0 && index < actions.Count)
             {
                 // The popup's callbacks run on the Android main thread, which is also Avalonia's
@@ -86,14 +87,19 @@ internal sealed class AndroidNativeContextMenu(Activity activity) : INativeConte
             }
         };
 
-        popup.DismissEvent += (_, _) =>
+        EventHandler<PopupMenu.DismissEventArgs>? onDismiss = null;
+        onDismiss = (_, _) =>
         {
             if (ReferenceEquals(current, popup))
             {
                 current = null;
             }
+
+            Release();
         };
 
+        popup.MenuItemClick += onClick;
+        popup.DismissEvent += onDismiss;
         current = popup;
 
         // The layout parameters set above only take effect on the next traversal, and PopupMenu
@@ -107,9 +113,22 @@ internal sealed class AndroidNativeContextMenu(Activity activity) : INativeConte
             {
                 popup.Show();
             }
+            else
+            {
+                // Replaced before it was shown, so it never raises DismissEvent.
+                Release();
+            }
         });
 
         return true;
+
+        // Detaches the listeners, which hold the menu's actions, and drops the popup's JNI reference.
+        void Release()
+        {
+            popup.MenuItemClick -= onClick;
+            popup.DismissEvent -= onDismiss;
+            popup.Dispose();
+        }
     }
 
     /// <summary>
@@ -129,9 +148,11 @@ internal sealed class AndroidNativeContextMenu(Activity activity) : INativeConte
 
             if (entry.Items.Count > 0 && !isSubmenu)
             {
-                if (menu.AddSubMenu(entry.Section, IMenu.None, order, entry.Text) is { } submenu)
+                using var submenu = menu.AddSubMenu(entry.Section, IMenu.None, order, entry.Text);
+                if (submenu is not null)
                 {
-                    submenu.Item?.SetEnabled(entry.IsEnabled);
+                    using var header = submenu.Item;
+                    header?.SetEnabled(entry.IsEnabled);
                     submenu.SetGroupDividerEnabled(true);
                     AddEntries(submenu, entry.Items, actions, rect, isSubmenu: true);
                 }
@@ -139,7 +160,7 @@ internal sealed class AndroidNativeContextMenu(Activity activity) : INativeConte
                 continue;
             }
 
-            var menuItem = menu.Add(entry.Section, actions.Count + 1, order, entry.Text);
+            using var menuItem = menu.Add(entry.Section, actions.Count + 1, order, entry.Text);
             if (menuItem is null)
             {
                 continue;

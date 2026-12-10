@@ -39,8 +39,9 @@ public static class BitmapSubtitlePacketsCodec
     {
         ArgumentNullException.ThrowIfNull(packets);
         byte[] parameters = JsonSerializer.SerializeToUtf8Bytes(packets.Parameters, PacketRelayJsonContext.Default.CodecParameters);
+        IReadOnlyCollection<SubtitlePacket> items = packets.Packets as IReadOnlyCollection<SubtitlePacket> ?? packets.Packets.ToList();
         long size = HeaderSize + parameters.Length;
-        foreach (SubtitlePacket packet in packets.Packets)
+        foreach (SubtitlePacket packet in items)
             size += PacketHeaderSize + packet.Data.Length;
         if (size > int.MaxValue)
             throw new InvalidDataException("The subtitle packets are too large to transfer.");
@@ -52,10 +53,10 @@ public static class BitmapSubtitlePacketsCodec
         BinaryPrimitives.WriteInt32LittleEndian(span[16..], packets.CanvasWidth);
         BinaryPrimitives.WriteInt32LittleEndian(span[20..], packets.CanvasHeight);
         BinaryPrimitives.WriteInt32LittleEndian(span[24..], parameters.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(span[28..], packets.Packets.Count());
+        BinaryPrimitives.WriteInt32LittleEndian(span[28..], items.Count);
         parameters.CopyTo(span[HeaderSize..]);
         int offset = HeaderSize + parameters.Length;
-        foreach (SubtitlePacket packet in packets.Packets)
+        foreach (SubtitlePacket packet in items)
         {
             BinaryPrimitives.WriteInt64LittleEndian(span[offset..], packet.Pts);
             BinaryPrimitives.WriteInt64LittleEndian(span[(offset + 8)..], packet.Dts);

@@ -64,6 +64,7 @@ public sealed partial class VideoPlayerPageViewModel
     public async Task OpenBrowserSessionAsync(IBrowserVideoSession session)
     {
         ArgumentNullException.ThrowIfNull(session);
+        stoppedByUser = false;
         ReleaseBrowserSession();
         AppendMediaSourceProvider? source = session.File is null ? session.TakeSource() : null;
         browserSession = session;

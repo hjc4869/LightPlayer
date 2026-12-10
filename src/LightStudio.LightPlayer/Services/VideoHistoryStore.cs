@@ -167,7 +167,13 @@ public abstract class VideoHistoryStoreBase(IAppSettingsStore settings) : IVideo
     private static bool IsSame(VideoHistoryEntry left, VideoHistoryEntry right) =>
         left.Kind == right.Kind &&
         string.Equals(left.SourceId, right.SourceId, StringComparison.Ordinal) &&
-        string.Equals(left.Path, right.Path, StringComparison.OrdinalIgnoreCase);
+        string.Equals(left.Path, right.Path, PathComparison(left.Source));
+
+    // Windows and macOS file systems are case-insensitive; Linux and remote paths are case-sensitive.
+    private static StringComparison PathComparison(LibrarySourceId sourceId) =>
+        sourceId == LibrarySourceId.Local && (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
 
     /// <summary>True when <paramref name="entry"/> is a folder somewhere below <paramref name="last"/>.</summary>
     private static bool IsDescendantFolder(VideoHistoryEntry entry, VideoHistoryEntry last)
@@ -214,17 +220,23 @@ public abstract class VideoHistoryStoreBase(IAppSettingsStore settings) : IVideo
 /// <summary>
 /// <see cref="IVideoHistoryStore"/> over a single JSON file next to the other device state. Reads
 /// and writes are best-effort: a file that cannot be reached only costs the recently viewed list.
+/// Writes leave the calling thread.
 /// </summary>
 public sealed class JsonVideoHistoryStore(IAppSettingsStore settings, string? filePath = null)
     : VideoHistoryStoreBase(settings)
 {
     private readonly string filePath = filePath ?? Path.Combine(AppPaths.DataDirectory, "video-history.json");
 
+    private QueuedFileWriter? writer;
+
+    private QueuedFileWriter Writer => writer ??= QueuedFileWriter.For(filePath);
+
     protected override string? Read()
     {
         try
         {
-            return File.Exists(filePath) ? File.ReadAllText(filePath) : null;
+            // A version still queued for writing is newer than the file.
+            return Writer.Unwritten ?? (File.Exists(filePath) ? File.ReadAllText(filePath) : null);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -232,17 +244,7 @@ public sealed class JsonVideoHistoryStore(IAppSettingsStore settings, string? fi
         }
     }
 
-    protected override void Write(string json)
-    {
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
-            File.WriteAllText(filePath, json);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-        }
-    }
+    protected override void Write(string json) => _ = Writer.WriteAsync(json);
 }
 
 public sealed class PersistedVideoHistory

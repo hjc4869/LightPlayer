@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer;
 using LightStudio.LightPlayer.Services;
+using LightStudio.Logging;
 using LightStudio.MediaLibraryCore.Lyrics;
 using LightStudio.MediaLibraryCore.Lyrics.RuntimeApi;
 
@@ -28,7 +29,8 @@ public sealed class JsonLyricSourceService : ILyricSourceService
     private readonly string[] bundledSources;
     private readonly Lazy<IReadOnlyList<BundledLyricSource>> bundledSourceCatalog;
     private readonly object engineLock = new();
-    private Dictionary<string, IJsDownloadSource>? engines;
+    private readonly SemaphoreSlim fileGate = new(1, 1);
+    private EngineSet? engines;
     private bool enginesDirty = true;
 
     public JsonLyricSourceService(Func<string, string, IJsDownloadSource> sourceFactory)
@@ -56,6 +58,7 @@ public sealed class JsonLyricSourceService : ILyricSourceService
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // Listing degrades to empty if the folder cannot be created.
+            AppLog.Warning("Lyrics", $"Could not create the lyric source folder '{scriptDirectory}'.", ex);
         }
     }
 
@@ -80,8 +83,13 @@ public sealed class JsonLyricSourceService : ILyricSourceService
                     .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
                     .ToList();
             }
+            catch (DirectoryNotFoundException)
+            {
+                return [];
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
+                AppLog.Warning("Lyrics", $"Could not list the lyric sources in '{scriptDirectory}'.", ex);
                 return [];
             }
         }
@@ -98,36 +106,43 @@ public sealed class JsonLyricSourceService : ILyricSourceService
             return Task.CompletedTask;
         }
 
-        try
+        return UpdateScriptsAsync(() =>
         {
-            File.WriteAllText(PathFor(name), content);
-            InvalidateEngines();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best effort: persistence failures leave the registry unchanged.
-        }
-
-        return Task.CompletedTask;
+            try
+            {
+                AtomicFile.WriteAllText(PathFor(name), content);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Best effort: persistence failures leave the registry unchanged.
+                AppLog.Warning("Lyrics", $"Could not save lyric source '{name}'.", ex);
+                return false;
+            }
+        });
     }
 
     public Task RemoveScriptAsync(string name)
     {
-        try
+        return UpdateScriptsAsync(() =>
         {
-            var path = PathFor(name);
-            if (File.Exists(path))
+            try
             {
-                File.Delete(path);
-                InvalidateEngines();
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best effort.
-        }
+                var path = PathFor(name);
+                if (!File.Exists(path))
+                {
+                    return false;
+                }
 
-        return Task.CompletedTask;
+                File.Delete(path);
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AppLog.Warning("Lyrics", $"Could not remove lyric source '{name}'.", ex);
+                return false;
+            }
+        });
     }
 
     public async Task ProvisionBundledSourcesAsync()
@@ -142,7 +157,7 @@ public sealed class JsonLyricSourceService : ILyricSourceService
     {
         var bundledName = bundledSources.FirstOrDefault(
             candidate => string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase));
-        if (bundledName is null || Contains(bundledName))
+        if (bundledName is null || await Task.Run(() => Contains(bundledName)).ConfigureAwait(false))
         {
             return;
         }
@@ -150,7 +165,7 @@ public sealed class JsonLyricSourceService : ILyricSourceService
         var content = ReadBundled(typeof(App).Assembly, bundledName);
         if (content is not null)
         {
-            await AddScriptAsync(bundledName, content);
+            await AddScriptAsync(bundledName, content).ConfigureAwait(false);
         }
     }
 
@@ -162,7 +177,9 @@ public sealed class JsonLyricSourceService : ILyricSourceService
         var safeTitle = title ?? string.Empty;
         var safeArtist = artist ?? string.Empty;
         var results = new List<ExternalLrcInfo>();
-        foreach (var engine in EnsureEngines().Values)
+        using var engineSet = await Task.Run(AcquireEngines).ConfigureAwait(false);
+        var failures = new List<Exception>();
+        foreach (var engine in engineSet.Sources.Values)
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -175,8 +192,20 @@ public sealed class JsonLyricSourceService : ILyricSourceService
             }
             catch (Exception ex)
             {
-                throw SourceFailure(engine.Name, ex);
+                failures.Add(SourceFailure(engine.Name, ex));
             }
+        }
+
+        // A failing source only fails the lookup when no other source found anything.
+        if (results.Count == 0 && failures.Count + engineSet.Failures.Count > 0)
+        {
+            Exception[] all = [.. engineSet.Failures, .. failures];
+            throw all.Length == 1 ? all[0] : new AggregateException(all);
+        }
+
+        foreach (var failure in failures)
+        {
+            AppLog.Warning("Lyrics", failure.Message, failure.InnerException);
         }
 
         results.Sort(new SimilarityComparer(safeTitle, safeArtist));
@@ -192,7 +221,8 @@ public sealed class JsonLyricSourceService : ILyricSourceService
             return null;
         }
 
-        if (!EnsureEngines().TryGetValue(sourceName, out var engine))
+        using var engineSet = await Task.Run(AcquireEngines).ConfigureAwait(false);
+        if (!engineSet.Sources.TryGetValue(sourceName, out var engine))
         {
             return null;
         }
@@ -211,6 +241,26 @@ public sealed class JsonLyricSourceService : ILyricSourceService
         }
     }
 
+    /// <summary>Applies script file changes one at a time in call order, off the calling thread.</summary>
+    private async Task UpdateScriptsAsync(Func<bool> update)
+    {
+        bool changed;
+        await fileGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            changed = await Task.Run(update).ConfigureAwait(false);
+        }
+        finally
+        {
+            fileGate.Release();
+        }
+
+        if (changed)
+        {
+            InvalidateEngines();
+        }
+    }
+
     private void InvalidateEngines()
     {
         lock (engineLock)
@@ -221,33 +271,28 @@ public sealed class JsonLyricSourceService : ILyricSourceService
         Changed?.Invoke(this, EventArgs.Empty);
     }
 
-    private Dictionary<string, IJsDownloadSource> EnsureEngines()
+    /// <summary>
+    /// Returns the current engines with a reference the caller releases. Engines replaced after a
+    /// script change are disposed once their in-flight requests release them.
+    /// </summary>
+    private EngineSet AcquireEngines()
     {
         lock (engineLock)
         {
             if (!enginesDirty && engines is not null)
             {
+                engines.AddReference();
                 return engines;
             }
 
             if (engines is not null)
             {
-                foreach (var engine in engines.Values)
-                {
-                    try
-                    {
-                        engine.Dispose();
-                    }
-                    catch
-                    {
-                        // Ignore disposal failures.
-                    }
-                }
-
+                engines.Release();
                 engines = null;
             }
 
             var rebuilt = new Dictionary<string, IJsDownloadSource>(StringComparer.OrdinalIgnoreCase);
+            var failures = new List<Exception>();
             foreach (var name in SourceNames)
             {
                 try
@@ -257,17 +302,16 @@ public sealed class JsonLyricSourceService : ILyricSourceService
                 }
                 catch (Exception ex)
                 {
-                    foreach (var engine in rebuilt.Values)
-                    {
-                        engine.Dispose();
-                    }
-
-                    throw SourceFailure(name, ex);
+                    // The other sources stay usable; this one is retried after the scripts change.
+                    var failure = SourceFailure(name, ex);
+                    AppLog.Warning("Lyrics", failure.Message, ex);
+                    failures.Add(failure);
                 }
             }
 
-            engines = rebuilt;
+            engines = new EngineSet(rebuilt, failures);
             enginesDirty = false;
+            engines.AddReference();
             return engines;
         }
     }
@@ -309,6 +353,7 @@ public sealed class JsonLyricSourceService : ILyricSourceService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            AppLog.Warning("Lyrics", $"Could not read bundled lyric source '{name}'.", ex);
             return null;
         }
     }
@@ -320,5 +365,41 @@ public sealed class JsonLyricSourceService : ILyricSourceService
     {
         var invalid = Path.GetInvalidFileNameChars();
         return new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
+    }
+
+    private sealed class EngineSet(Dictionary<string, IJsDownloadSource> sources, IReadOnlyList<Exception> failures)
+        : IDisposable
+    {
+        // The service holds one reference while the set is current.
+        private int references = 1;
+
+        public Dictionary<string, IJsDownloadSource> Sources { get; } = sources;
+
+        /// <summary>Why the scripts that are missing from <see cref="Sources"/> could not be loaded.</summary>
+        public IReadOnlyList<Exception> Failures { get; } = failures;
+
+        public void AddReference() => Interlocked.Increment(ref references);
+
+        public void Dispose() => Release();
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref references) != 0)
+            {
+                return;
+            }
+
+            foreach (var engine in Sources.Values)
+            {
+                try
+                {
+                    engine.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    AppLog.Warning("Lyrics", $"Could not dispose lyric source '{engine.Name}'.", exception);
+                }
+            }
+        }
     }
 }

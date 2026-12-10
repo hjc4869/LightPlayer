@@ -257,8 +257,9 @@ public sealed class NativeSqliteConnection : IAsyncSqliteConnection
 
     private sealed class Reader(NativeSqliteConnection owner, SqliteCommand command, SqliteDataReader native) : IAsyncSqliteReader
     {
-        private readonly Queue<object[]> rows = new();
-        private object[] current = [];
+        private readonly Queue<Cell[]> rows = new();
+        private readonly Stack<Cell[]> spareRows = new();
+        private Cell[] current = [];
         private bool closed;
 
         public async ValueTask<bool> ReadAsync(CancellationToken cancellationToken = default)
@@ -282,10 +283,12 @@ public sealed class NativeSqliteConnection : IAsyncSqliteConnection
                                 Close();
                                 break;
                             }
-                            var values = new object[native.FieldCount];
-                            native.GetValues(values);
-                            foreach (var value in values)
-                                bytes += value is string text ? text.Length * 2L : value is byte[] blob ? blob.Length : 8;
+                            var values = spareRows.TryPop(out var spare) ? spare : new Cell[native.FieldCount];
+                            for (var ordinal = 0; ordinal < values.Length; ordinal++)
+                            {
+                                values[ordinal] = Cell.Read(native, ordinal);
+                                bytes += values[ordinal].Size;
+                            }
                             rows.Enqueue(values);
                         }
                     }
@@ -299,16 +302,18 @@ public sealed class NativeSqliteConnection : IAsyncSqliteConnection
             }
             if (!rows.TryDequeue(out var row))
                 return false;
+            if (current.Length > 0)
+                spareRows.Push(current);
             current = row;
             return true;
         }
 
-        public bool IsDBNull(int ordinal) => current[ordinal] is DBNull;
-        public string GetString(int ordinal) => (string)current[ordinal];
-        public int GetInt32(int ordinal) => Convert.ToInt32(current[ordinal], CultureInfo.InvariantCulture);
-        public long GetInt64(int ordinal) => Convert.ToInt64(current[ordinal], CultureInfo.InvariantCulture);
-        public double GetDouble(int ordinal) => Convert.ToDouble(current[ordinal], CultureInfo.InvariantCulture);
-        public float GetFloat(int ordinal) => Convert.ToSingle(current[ordinal], CultureInfo.InvariantCulture);
+        public bool IsDBNull(int ordinal) => current[ordinal].IsDBNull;
+        public string GetString(int ordinal) => (string)current[ordinal].Value;
+        public int GetInt32(int ordinal) => current[ordinal].ToInt32();
+        public long GetInt64(int ordinal) => current[ordinal].ToInt64();
+        public double GetDouble(int ordinal) => current[ordinal].ToDouble();
+        public float GetFloat(int ordinal) => current[ordinal].ToSingle();
 
         internal void Close()
         {
@@ -328,6 +333,7 @@ public sealed class NativeSqliteConnection : IAsyncSqliteConnection
             if (closed)
             {
                 rows.Clear();
+                spareRows.Clear();
                 current = [];
                 return;
             }
@@ -335,9 +341,49 @@ public sealed class NativeSqliteConnection : IAsyncSqliteConnection
             {
                 Close();
                 rows.Clear();
+                spareRows.Clear();
                 current = [];
                 return true;
             }, CancellationToken.None, closing: true).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>One buffered column value, with integers and reals stored unboxed.</summary>
+    private readonly struct Cell(object tag, long bits)
+    {
+        private static readonly object IntegerTag = new();
+        private static readonly object RealTag = new();
+
+        private bool IsInteger => ReferenceEquals(tag, IntegerTag);
+        private bool IsReal => ReferenceEquals(tag, RealTag);
+        private double Real => BitConverter.Int64BitsToDouble(bits);
+
+        /// <summary>The value as <see cref="SqliteDataReader.GetValue"/> returns it.</summary>
+        public object Value => IsInteger ? bits : IsReal ? Real : tag;
+        public long Size => tag is string text ? text.Length * 2L : tag is byte[] blob ? blob.Length : 8;
+        public bool IsDBNull => tag is DBNull;
+
+        public int ToInt32() => IsInteger ? Convert.ToInt32(bits)
+            : IsReal ? Convert.ToInt32(Real) : Convert.ToInt32(tag, CultureInfo.InvariantCulture);
+        public long ToInt64() => IsInteger ? bits
+            : IsReal ? Convert.ToInt64(Real) : Convert.ToInt64(tag, CultureInfo.InvariantCulture);
+        public double ToDouble() => IsInteger ? bits
+            : IsReal ? Real : Convert.ToDouble(tag, CultureInfo.InvariantCulture);
+        public float ToSingle() => IsInteger ? bits
+            : IsReal ? (float)Real : Convert.ToSingle(tag, CultureInfo.InvariantCulture);
+
+        public static Cell Read(SqliteDataReader reader, int ordinal)
+        {
+            if (reader.IsDBNull(ordinal))
+                return new Cell(DBNull.Value, 0);
+            var type = reader.GetFieldType(ordinal);
+            if (type == typeof(string))
+                return new Cell(reader.GetString(ordinal), 0);
+            if (type == typeof(long))
+                return new Cell(IntegerTag, reader.GetInt64(ordinal));
+            if (type == typeof(double))
+                return new Cell(RealTag, BitConverter.DoubleToInt64Bits(reader.GetDouble(ordinal)));
+            return new Cell(reader.GetValue(ordinal), 0);
         }
     }
 }

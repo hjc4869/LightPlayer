@@ -361,9 +361,18 @@ public sealed class AudioSeparationService : IAudioSeparationService
         }
     }
 
-    public void Dispose()
+    /// <summary>Tears down at once when idle, otherwise once the running operation finishes, without blocking the caller.</summary>
+    public void Dispose() => _ = ObserveDisposalAsync();
+
+    private async Task ObserveDisposalAsync()
     {
-        lifecycle.Wait();
+        try { await DisposeCoreAsync().ConfigureAwait(false); }
+        catch (Exception exception) { AppLog.Warning("AudioSeparation", "Could not dispose audio separation services.", exception); }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        await lifecycle.WaitAsync().ConfigureAwait(false);
         try
         {
             if (disposed)
@@ -376,7 +385,10 @@ public sealed class AudioSeparationService : IAudioSeparationService
         {
             lifecycle.Release();
         }
-        downloads.Dispose();
+        if (downloads is IAsyncDisposable asynchronous)
+            await asynchronous.DisposeAsync().ConfigureAwait(false);
+        else
+            downloads.Dispose();
     }
 
     private sealed record SessionGeneration(int Value);

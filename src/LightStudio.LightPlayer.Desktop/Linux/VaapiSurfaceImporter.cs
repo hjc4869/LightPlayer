@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using Avalonia.OpenGL;
 using Avalonia.OpenGL.Egl;
 using Avalonia.Platform;
@@ -70,8 +71,7 @@ internal sealed class VaapiSurfaceImporter : IVideoSurfaceImporter
             return false;
         }
 
-        string extensions = interop.QueryString(egl.Display.Handle, EglExtensions) ?? string.Empty;
-        if (!extensions.Contains("EGL_EXT_image_dma_buf_import", StringComparison.Ordinal))
+        if (!HasExtension(egl, "EGL_EXT_image_dma_buf_import"))
         {
             Debug.WriteLine("Decoder surfaces need EGL_EXT_image_dma_buf_import, which this display lacks.");
             return false;
@@ -100,6 +100,8 @@ internal sealed class VaapiSurfaceImporter : IVideoSurfaceImporter
             if (exported.LayerCount < planeCount)
                 return null;
 
+            bool modifiers = HasExtension(egl, "EGL_EXT_image_dma_buf_import_modifiers");
+
             var imported = new ImportedSurface(new IntPtr[planeCount], new int[planeCount], new (int, int)[planeCount]);
             for (int plane = 0; plane < planeCount; plane++)
             {
@@ -114,7 +116,7 @@ internal sealed class VaapiSurfaceImporter : IVideoSurfaceImporter
                     return null;
                 }
 
-                IntPtr image = CreateImage(egl, ref exported, ref layer, description);
+                IntPtr image = CreateImage(egl, ref exported, ref layer, description, modifiers);
                 if (image == IntPtr.Zero)
                 {
                     imported.Destroy(egl);
@@ -138,7 +140,8 @@ internal sealed class VaapiSurfaceImporter : IVideoSurfaceImporter
         EglContext egl,
         ref DrmPrimeSurface exported,
         ref DrmPrimeLayer layer,
-        VideoPlaneTexture description)
+        VideoPlaneTexture description,
+        bool modifiers)
     {
         var attributes = new List<int>(24)
         {
@@ -161,6 +164,14 @@ internal sealed class VaapiSurfaceImporter : IVideoSurfaceImporter
 
             if (entry.Modifier != ModifierInvalid)
             {
+                if (!modifiers)
+                {
+                    Debug.WriteLine(
+                        $"Video surface plane uses modifier 0x{entry.Modifier:X16}, but this display lacks " +
+                        "EGL_EXT_image_dma_buf_import_modifiers.");
+                    return IntPtr.Zero;
+                }
+
                 attributes.Add(PlaneModifierLow[i]);
                 attributes.Add((int)(entry.Modifier & 0xFFFF_FFFF));
                 attributes.Add(PlaneModifierHigh[i]);
@@ -177,6 +188,11 @@ internal sealed class VaapiSurfaceImporter : IVideoSurfaceImporter
             IntPtr.Zero,
             attributes.ToArray());
     }
+
+    private static bool HasExtension(EglContext egl, string name) =>
+        (egl.EglInterface.QueryString(egl.Display.Handle, EglExtensions) ?? string.Empty)
+        .Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        .Contains(name, StringComparer.Ordinal);
 
     private static int BindTexture(EglContext egl, IntPtr image)
     {

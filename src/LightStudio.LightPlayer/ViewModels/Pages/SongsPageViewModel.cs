@@ -205,6 +205,7 @@ public sealed class SongsPageViewModel : LibraryBrowsePageViewModelBase<TrackRow
         var page = await libraryQuery.GetMediaFilesPageAsync(
             new MediaFilePageRequest(ToMediaFileSort(SortField), Ascending, Cursor: cursor),
             cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         ApplyUnifiedMetadata(page);
         foreach (var removal in page.VisibilityRemovals ?? [])
         {
@@ -328,7 +329,8 @@ public sealed class SongsPageViewModel : LibraryBrowsePageViewModelBase<TrackRow
                         : await QuerySourceTracksAsync(folderQuery, currentFolder!.SourceId,
                             request with { FolderPath = folderPath });
                     rows.AddRange(page.Items.Select(file => TrackRowFactory.CreateRow(file, callbacks)));
-                    cursor = page.NextCursor;
+                    // An empty page with failures means only unreachable sources are left to read.
+                    cursor = page.Items.Length == 0 && page.SourceFailures is { Count: > 0 } ? null : page.NextCursor;
                 }
                 while (cursor is not null);
 

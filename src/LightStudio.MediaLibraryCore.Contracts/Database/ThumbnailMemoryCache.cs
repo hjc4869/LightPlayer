@@ -28,11 +28,13 @@ public interface IThumbnailStore
 /// <summary>
 /// Holds recently requested encoded thumbnails. Entries of every kind compete for one bounded
 /// byte budget, with optional persistent storage for successful previews. Missing thumbnails are
-/// remembered in memory so their source is not reopened repeatedly.
+/// remembered in memory so their source is not reopened repeatedly; each entry's bookkeeping also
+/// counts against the budget, so remembered misses are evicted like thumbnails.
 /// </summary>
 public sealed class ThumbnailMemoryCache
 {
     public const long DefaultBudgetInBytes = 16L * 1024 * 1024;
+    private const long EntryOverheadInBytes = 128;
 
     public static ThumbnailMemoryCache Shared { get; } = new();
 
@@ -41,6 +43,7 @@ public sealed class ThumbnailMemoryCache
     private readonly Dictionary<Key, LinkedListNode<Entry>> entries = [];
     private readonly LinkedList<Entry> order = new();
     private readonly int[] clears = new int[Enum.GetValues<ThumbnailCacheKind>().Length];
+    private readonly ReaderWriterLockSlim storeLock = new();
     private long size;
 
     public ThumbnailMemoryCache(long budgetInBytes = DefaultBudgetInBytes, IThumbnailStore? persistentStore = null)
@@ -67,16 +70,33 @@ public sealed class ThumbnailMemoryCache
     public bool TryGet(ThumbnailCacheKind kind, string path, out byte[]? thumbnail)
     {
         var key = new Key(kind, path, PersistentStore?.GetRevision(path) ?? default);
+        int clear;
         lock (gate)
         {
             if (TryGetMemory(key, out thumbnail))
             {
                 return true;
             }
+
+            clear = clears[(int)kind];
         }
 
-        // Disk reads run outside the lock so one slow volume does not stall every lookup.
-        thumbnail = PersistentStore?.Read(kind, path, key.Revision);
+        if (PersistentStore is not { } store)
+        {
+            return false;
+        }
+
+        // Disk reads run outside the gate so one slow volume does not stall every lookup.
+        storeLock.EnterReadLock();
+        try
+        {
+            thumbnail = store.Read(kind, path, key.Revision);
+        }
+        finally
+        {
+            storeLock.ExitReadLock();
+        }
+
         if (thumbnail is not { Length: > 0 })
         {
             return false;
@@ -84,6 +104,13 @@ public sealed class ThumbnailMemoryCache
 
         lock (gate)
         {
+            // A clear that ran during the read may have deleted what was read.
+            if (clear != clears[(int)kind])
+            {
+                thumbnail = null;
+                return false;
+            }
+
             if (TryGetMemory(key, out byte[]? stored))
             {
                 thumbnail = stored;
@@ -112,17 +139,23 @@ public sealed class ThumbnailMemoryCache
             return;
         }
 
-        store.Write(kind, path, key.Revision, thumbnail);
-        bool cleared;
-        lock (gate)
+        // Clears wait for writes in progress, and a write that would start after a clear is skipped.
+        storeLock.EnterReadLock();
+        try
         {
-            cleared = clear != clears[(int)kind];
-        }
+            lock (gate)
+            {
+                if (clear != clears[(int)kind])
+                {
+                    return;
+                }
+            }
 
-        // A clear that ran during the write must not leave the new file behind.
-        if (cleared)
+            store.Write(kind, path, key.Revision, thumbnail);
+        }
+        finally
         {
-            store.Clear(kind);
+            storeLock.ExitReadLock();
         }
     }
 
@@ -137,7 +170,7 @@ public sealed class ThumbnailMemoryCache
                 {
                     order.Remove(node);
                     entries.Remove(node.Value.Key);
-                    size -= node.Value.Thumbnail?.LongLength ?? 0;
+                    size -= Cost(node.Value);
                 }
 
                 node = next;
@@ -146,7 +179,20 @@ public sealed class ThumbnailMemoryCache
             clears[(int)kind]++;
         }
 
-        PersistentStore?.Clear(kind);
+        if (PersistentStore is not { } store)
+        {
+            return;
+        }
+
+        storeLock.EnterWriteLock();
+        try
+        {
+            store.Clear(kind);
+        }
+        finally
+        {
+            storeLock.ExitWriteLock();
+        }
     }
 
     private bool TryGetMemory(Key key, out byte[]? thumbnail)
@@ -168,20 +214,24 @@ public sealed class ThumbnailMemoryCache
         if (entries.TryGetValue(key, out LinkedListNode<Entry>? existing))
         {
             order.Remove(existing);
-            size -= existing.Value.Thumbnail?.LongLength ?? 0;
+            size -= Cost(existing.Value);
         }
 
-        entries[key] = order.AddFirst(new Entry(key, thumbnail));
-        size += thumbnail?.LongLength ?? 0;
+        var entry = new Entry(key, thumbnail);
+        entries[key] = order.AddFirst(entry);
+        size += Cost(entry);
 
         // Keep one oversized thumbnail rather than immediately throwing away the requested item.
         while (size > budgetInBytes && order.Count > 1 && order.Last is { } last)
         {
             order.RemoveLast();
             entries.Remove(last.Value.Key);
-            size -= last.Value.Thumbnail?.LongLength ?? 0;
+            size -= Cost(last.Value);
         }
     }
+
+    private static long Cost(Entry entry) =>
+        (entry.Thumbnail?.LongLength ?? 0) + EntryOverheadInBytes + 2L * entry.Key.Path.Length;
 
     private readonly record struct Key(ThumbnailCacheKind Kind, string Path, (long Length, long ModifiedTicks) Revision);
 

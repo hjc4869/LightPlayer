@@ -841,8 +841,9 @@ public sealed class GlassTabBar : Panel
             if (label is not null)
             {
                 using (context.PushOpacity(labels))
+                using (context.PushTransform(Matrix.CreateTranslation(center.X - (label.Width / 2), top + icon + (LabelSpacing * labels))))
                 {
-                    context.DrawText(label, new Point(center.X - (label.Width / 2), top + icon + (LabelSpacing * labels)));
+                    entry.GetLabelDrawing(label, selected).Draw(context);
                 }
             }
         }
@@ -884,6 +885,8 @@ public sealed class GlassTabBar : Panel
         private TextBlock? label;
         private FormattedText? text;
         private FormattedText? selectedText;
+        private DrawingGroup? textDrawing;
+        private DrawingGroup? selectedTextDrawing;
 
         public Entry(GlassTabBar owner, Control control)
         {
@@ -912,24 +915,47 @@ public sealed class GlassTabBar : Panel
             }
 
             ref FormattedText? cached = ref selected ? ref selectedText : ref text;
-            cached ??= new FormattedText(content, CultureInfo.CurrentUICulture, source.FlowDirection,
-                new Typeface(source.FontFamily, source.FontStyle, source.FontWeight, source.FontStretch), source.FontSize, brush)
+            ref DrawingGroup? drawing = ref selected ? ref selectedTextDrawing : ref textDrawing;
+            if (cached is null)
             {
-                MaxLineCount = 1,
-                Trimming = TextTrimming.CharacterEllipsis,
-            };
+                cached = new FormattedText(content, CultureInfo.CurrentUICulture, source.FlowDirection,
+                    new Typeface(source.FontFamily, source.FontStyle, source.FontWeight, source.FontStretch), source.FontSize, brush)
+                {
+                    MaxLineCount = 1,
+                    Trimming = TextTrimming.CharacterEllipsis,
+                };
+                drawing = null;
+            }
+
             if (maximumWidth > 0 && cached.MaxTextWidth != maximumWidth)
             {
                 cached.MaxTextWidth = maximumWidth;
+                drawing = null;
             }
 
             return cached;
+        }
+
+        // The label's glyph runs recorded once, since formatted text lays out its lines again on every draw.
+        public DrawingGroup GetLabelDrawing(FormattedText label, bool selected)
+        {
+            ref DrawingGroup? drawing = ref selected ? ref selectedTextDrawing : ref textDrawing;
+            if (drawing is null)
+            {
+                drawing = new DrawingGroup();
+                using DrawingContext context = drawing.Open();
+                context.DrawText(label, default);
+            }
+
+            return drawing;
         }
 
         public void InvalidateLabels()
         {
             text = null;
             selectedText = null;
+            textDrawing = null;
+            selectedTextDrawing = null;
         }
 
         public void Detach()

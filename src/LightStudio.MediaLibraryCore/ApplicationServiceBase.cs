@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using LightStudio.MediaLibraryCore.Database.Constant;
@@ -81,6 +82,12 @@ namespace LightStudio.MediaLibraryCore
             }
             catch (Exception exception)
             {
+                // Let the next caller retry rather than keep this failure for the process lifetime.
+                lock (initializationLock)
+                {
+                    if (initialization == completion.Task)
+                        initialization = null;
+                }
                 completion.TrySetException(exception);
             }
         }
@@ -99,8 +106,7 @@ namespace LightStudio.MediaLibraryCore
 
         private string ResolveDatabaseOption(string databaseFileName)
         {
-            var dbPath = ResolveDatabasePath(databaseFileName);
-            return $"Data source={dbPath}";
+            return new SqliteConnectionStringBuilder { DataSource = ResolveDatabasePath(databaseFileName) }.ToString();
         }
 
         /// <summary>Returns the local path for a media library database file.</summary>

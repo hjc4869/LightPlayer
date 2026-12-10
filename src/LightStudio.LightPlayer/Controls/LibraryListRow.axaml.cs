@@ -16,6 +16,7 @@ public partial class LibraryListRow : UserControl
 {
     private LibraryTileModel? boundRow;
     private LibraryTileModel? artHolder;
+    private TopLevel? scalingSource;
     private bool attached;
 
     public LibraryListRow()
@@ -36,6 +37,7 @@ public partial class LibraryListRow : UserControl
     {
         base.OnAttachedToVisualTree(e);
         attached = true;
+        ObserveScaling(TopLevel.GetTopLevel(this));
         UpdateArtHold();
     }
 
@@ -43,8 +45,29 @@ public partial class LibraryListRow : UserControl
     {
         base.OnDetachedFromVisualTree(e);
         attached = false;
+        ObserveScaling(null);
         UpdateArtHold();
     }
+
+    // A window can learn its display scaling after the rows have requested their artwork (a Wayland
+    // surface is told its scale only once it is mapped), so a growing scale requests it again.
+    private void ObserveScaling(TopLevel? topLevel)
+    {
+        if (scalingSource is not null)
+        {
+            scalingSource.ScalingChanged -= OnScalingChanged;
+        }
+
+        scalingSource = topLevel;
+        if (scalingSource is not null)
+        {
+            scalingSource.ScalingChanged += OnScalingChanged;
+        }
+    }
+
+    private void OnScalingChanged(object? sender, EventArgs e) => artHolder?.GrowArt(ArtPixelSize());
+
+    private int ArtPixelSize() => (int)Math.Ceiling(ArtHost.Width * (TopLevel.GetTopLevel(this)?.RenderScaling ?? 1));
 
     // Exactly one artwork hold per row control, taken while it is bound and on screen. Rows are
     // recycled by the virtualizing list and torn down when scrolled out of the realized window, so
@@ -60,7 +83,6 @@ public partial class LibraryListRow : UserControl
 
         artHolder?.ReleaseArt();
         artHolder = target;
-        artHolder?.RequestArt(1, (int)Math.Ceiling(ArtHost.Width * (TopLevel.GetTopLevel(this)?.RenderScaling ?? 1)),
-            FastImage.GetCachePool(this));
+        artHolder?.RequestArt(1, ArtPixelSize(), FastImage.GetCachePool(this));
     }
 }

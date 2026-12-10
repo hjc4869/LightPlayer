@@ -85,7 +85,7 @@ internal sealed class PrimedPacketStreamWriter(
             try
             {
                 await ForwardAsync(entry.TrackId, packet.Pts, packet.Dts,
-                    (int)packet.Duration, packet.IsKeyFrame, packet.Data, packet.SizeInBytes,
+                    packet.Duration, packet.IsKeyFrame, packet.Data, packet.SizeInBytes,
                     packet.CopyHdr10PlusMetadata() ?? ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
             }
             finally

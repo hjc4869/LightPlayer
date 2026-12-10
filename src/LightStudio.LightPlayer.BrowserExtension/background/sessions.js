@@ -82,7 +82,7 @@
             if (this.ended) {
                 return;
             }
-            if (this.takeover && !await globalThis.LightPlayerTakeoverTabs.isArmed(this.port.sender?.tab?.id)) {
+            if (this.takeover && !await globalThis.LightPlayerTakeoverTabs.isArmed(this.port.sender?.tab?.id, this.port.sender?.origin)) {
                 this.finish('error');
                 return;
             }

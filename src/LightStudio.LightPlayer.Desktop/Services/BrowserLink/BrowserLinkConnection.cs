@@ -37,6 +37,7 @@ internal sealed class BrowserLinkConnection
     private readonly Channel<Outgoing> outgoing = Channel.CreateUnbounded<Outgoing>(
         new UnboundedChannelOptions { SingleReader = true });
     private readonly CancellationTokenSource lifetime = new();
+    private readonly byte[] receiveBuffer = new byte[16 * 1024];
     private BrowserLinkSession? session;
     private int closing;
 
@@ -198,9 +199,19 @@ internal sealed class BrowserLinkConnection
         string? token = await controller.PairAsync(request, abandoned.Token).ConfigureAwait(false);
         if (peer.IsCompleted)
         {
-            BrowserLinkMessage? message = await peer.ConfigureAwait(false);
-            if (message is not null)
-                throw new BrowserLinkProtocolException("A message arrived while pairing was pending.");
+            try
+            {
+                if (await peer.ConfigureAwait(false) is null)
+                    return;
+            }
+            catch (BrowserLinkProtocolException exception)
+            {
+                AppLog.Information(LogCategory, $"#{id} malformed frame while pairing was pending: {exception.Message}");
+            }
+
+            AppLog.Information(LogCategory, $"#{id} pairing ended because the socket sent a message while it was pending.");
+            Close(BrowserLinkProtocol.PairingRejected, "Pairing rejected.");
+            await DrainAsync().ConfigureAwait(false);
             return;
         }
 
@@ -240,6 +251,14 @@ internal sealed class BrowserLinkConnection
         }
 
         Pairing = pairing;
+        if (!controller.IsPaired(pairing))
+        {
+            AppLog.Information(LogCategory, $"#{id} sign-in refused for {origin}: the pairing was revoked.");
+            Close(BrowserLinkProtocol.Unauthorized, "Revoked.");
+            await DrainAsync().ConfigureAwait(false);
+            return;
+        }
+
         AppLog.Information(LogCategory, $"#{id} signed in from {origin} (extension {hello.ExtensionVersion}).");
         Send(BrowserLinkMessageWriter.Ready(controller.AppVersion, controller.Capabilities));
 
@@ -396,28 +415,48 @@ internal sealed class BrowserLinkConnection
     /// <summary>Reads one whole message; null once the peer has closed.</summary>
     private async Task<BrowserLinkMessage?> ReceiveAsync(CancellationToken cancellationToken)
     {
-        var buffer = new ArrayBufferWriter<byte>(4096);
-        ValueWebSocketReceiveResult result;
-        do
+        // Messages longer than the connection buffer continue in pooled arrays.
+        byte[] buffer = receiveBuffer;
+        int count = 0;
+        try
         {
-            result = await socket.ReceiveAsync(buffer.GetMemory(16 * 1024), cancellationToken).ConfigureAwait(false);
-            if (result.MessageType == WebSocketMessageType.Close)
+            ValueWebSocketReceiveResult result;
+            do
             {
-                // Answer a closing handshake the peer started.
-                Close((int)WebSocketCloseStatus.NormalClosure, "Closed.");
-                return null;
+                if (count == buffer.Length)
+                {
+                    byte[] grown = ArrayPool<byte>.Shared.Rent(buffer.Length * 2);
+                    buffer.AsSpan(0, count).CopyTo(grown);
+                    if (buffer != receiveBuffer)
+                        ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = grown;
+                }
+
+                result = await socket.ReceiveAsync(buffer.AsMemory(count), cancellationToken).ConfigureAwait(false);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    // Answer a closing handshake the peer started.
+                    Close((int)WebSocketCloseStatus.NormalClosure, "Closed.");
+                    return null;
+                }
+
+                count += result.Count;
+                int limit = result.MessageType == WebSocketMessageType.Text ? MaximumTextBytes : MaximumBinaryBytes;
+                if (count > limit)
+                    throw new BrowserLinkProtocolException("A message is too large.");
             }
+            while (!result.EndOfMessage);
 
-            buffer.Advance(result.Count);
-            int limit = result.MessageType == WebSocketMessageType.Text ? MaximumTextBytes : MaximumBinaryBytes;
-            if (buffer.WrittenCount > limit)
-                throw new BrowserLinkProtocolException("A message is too large.");
+            // Appends are queued for the session worker, so they keep their own copy of the bytes.
+            return result.MessageType == WebSocketMessageType.Text
+                ? BrowserLinkMessageReader.Read(buffer.AsMemory(0, count))
+                : new AppendMessage(AppendFrame.Parse(buffer.AsSpan(0, count).ToArray()));
         }
-        while (!result.EndOfMessage);
-
-        return result.MessageType == WebSocketMessageType.Text
-            ? BrowserLinkMessageReader.Read(buffer.WrittenMemory)
-            : new AppendMessage(AppendFrame.Parse(buffer.WrittenMemory));
+        finally
+        {
+            if (buffer != receiveBuffer)
+                ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private async Task WriteLoopAsync()

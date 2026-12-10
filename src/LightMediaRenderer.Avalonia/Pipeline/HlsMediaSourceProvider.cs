@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -331,8 +332,9 @@ internal sealed class HttpMediaResourceResolver : IMediaResourceResolver, IDispo
                 requested.EndOffset is { } endOffset ? endOffset - 1 : null);
         }
 
-        HttpResponseMessage response = client
-            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, lifetime.Token)
+        HttpResponseMessage response = HttpMediaStream.WithNetworkTimeoutAsync(
+                token => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token),
+                lifetime.Token)
             .GetAwaiter()
             .GetResult();
         CancellationTokenRegistration responseCancellation = lifetime.Token.Register(
@@ -351,7 +353,7 @@ internal sealed class HttpMediaResourceResolver : IMediaResourceResolver, IDispo
             Stream stream;
             if (range is null && (forceHlsManifest || IsHlsManifest(response, resolvedUrl)))
             {
-                byte[] content = response.Content.ReadAsByteArrayAsync(lifetime.Token).GetAwaiter().GetResult();
+                byte[] content = ReadContentAsync(response).GetAwaiter().GetResult();
                 string text = Encoding.UTF8.GetString(content);
                 ObservePlaylist(resolvedUrl, text);
                 stream = new MemoryStream(
@@ -360,13 +362,13 @@ internal sealed class HttpMediaResourceResolver : IMediaResourceResolver, IDispo
             }
             else if (range is null && (forceDashManifest || IsDashManifest(response, resolvedUrl)))
             {
-                byte[] content = response.Content.ReadAsByteArrayAsync(lifetime.Token).GetAwaiter().GetResult();
+                byte[] content = ReadContentAsync(response).GetAwaiter().GetResult();
                 string text = RewriteDashManifest(resolvedUri, Encoding.UTF8.GetString(content));
                 stream = new MemoryStream(Encoding.UTF8.GetBytes(text), writable: false);
             }
             else
             {
-                byte[] content = response.Content.ReadAsByteArrayAsync(lifetime.Token).GetAwaiter().GetResult();
+                byte[] content = ReadContentAsync(response).GetAwaiter().GetResult();
                 stream = new BufferedResponseStream(content);
             }
 
@@ -385,6 +387,31 @@ internal sealed class HttpMediaResourceResolver : IMediaResourceResolver, IDispo
         }
     }
 
+    private async Task<byte[]> ReadContentAsync(HttpResponseMessage response)
+    {
+        CancellationToken token = lifetime.Token;
+        await using Stream body = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+        long? declared = response.Content.Headers.ContentLength;
+        using var content = new MemoryStream(declared > 0 && declared <= Array.MaxLength ? (int)declared.Value : 0);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(HttpRangeStream.BufferSize);
+        try
+        {
+            while (true)
+            {
+                int read = await HttpMediaStream.WithNetworkTimeoutAsync(
+                    cancellation => body.ReadAsync(buffer.AsMemory(), cancellation).AsTask(),
+                    token).ConfigureAwait(false);
+                if (read == 0)
+                    return content.Length == content.Capacity ? content.GetBuffer() : content.ToArray();
+                content.Write(buffer, 0, read);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     public void CancelPendingOperations()
     {
         if (!disposed)
@@ -396,9 +423,9 @@ internal sealed class HttpMediaResourceResolver : IMediaResourceResolver, IDispo
         if (disposed)
             return;
         disposed = true;
+        // Cancelled but not disposed: other threads may still cancel it or read its token.
         lifetime.Cancel();
         client.Dispose();
-        lifetime.Dispose();
     }
 
     private static void ValidateRange(HttpResponseMessage response, MediaResourceRange? range)

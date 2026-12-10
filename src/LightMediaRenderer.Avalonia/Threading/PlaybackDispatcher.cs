@@ -78,7 +78,7 @@ internal sealed class PlaybackDispatcher : SynchronizationContext
         finally
         {
             SetSynchronizationContext(previous);
-            Volatile.Write(ref scheduled, 0);
+            Interlocked.Exchange(ref scheduled, 0);
             if (!pending.IsEmpty)
                 Schedule();
         }

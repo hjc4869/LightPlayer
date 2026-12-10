@@ -1,8 +1,10 @@
 ﻿using LightStudio.MediaLibraryCore.IO;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -13,10 +15,18 @@ namespace LightStudio.MediaLibraryCore.CueIndex
         public TimeSpan StartTime { get; set; }
         public TimeSpan Duration { get; set; }
         public MediaInfo TrackInfo { get; set; }
+
+        /// <summary>Gets or sets the FILE that holds the track's INDEX 01.</summary>
+        public string FileName { get; set; }
     }
     public class CueFile
     {
         const int MaxCueFileSize = 1048576;
+        private static readonly char[] CommentSeparators = [' ', '\t'];
+        private static readonly byte[] Utf8Bom = [0xEF, 0xBB, 0xBF];
+        private static readonly byte[] Utf32LeBom = [0xFF, 0xFE, 0x00, 0x00];
+        private static readonly byte[] Utf16LeBom = [0xFF, 0xFE];
+        private static readonly byte[] Utf16BeBom = [0xFE, 0xFF];
         public string FileName { get; set; }
         public IList<ManagedAudioIndexCue> Indices { get; set; }
         public CueFile(string fileName, List<ManagedAudioIndexCue> indices)
@@ -30,7 +40,7 @@ namespace LightStudio.MediaLibraryCore.CueIndex
             if (string.IsNullOrWhiteSpace(key) ||
                 string.IsNullOrWhiteSpace(value))
                 return;
-            dict.Add(key.ToLower(), value);
+            dict.TryAdd(key.ToLowerInvariant(), value);
         }
 
         public static Task<CueFile> CreateFromStreamAsync(Stream stream) =>
@@ -40,15 +50,56 @@ namespace LightStudio.MediaLibraryCore.CueIndex
         {
             using (stream)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (stream.Length > MaxCueFileSize)
+                var content = new MemoryStream();
+                var buffer = new byte[16384];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, cancellationToken)) > 0)
                 {
-                    return new CueFile("", new List<ManagedAudioIndexCue>());
+                    if (content.Length + read > MaxCueFileSize)
+                    {
+                        return new CueFile("", new List<ManagedAudioIndexCue>());
+                    }
+
+                    content.Write(buffer, 0, read);
                 }
 
-                using var sr = new StreamReader(stream);
-                return CreateFromString(await sr.ReadToEndAsync(cancellationToken));
+                return CreateFromString(DecodeText(content.GetBuffer().AsSpan(0, (int)content.Length)));
             }
+        }
+
+        private static string DecodeText(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.StartsWith(Utf8Bom))
+                return Encoding.UTF8.GetString(bytes.Slice(Utf8Bom.Length));
+            if (bytes.StartsWith(Utf32LeBom))
+                return Encoding.UTF32.GetString(bytes.Slice(Utf32LeBom.Length));
+            if (bytes.StartsWith(Utf16LeBom))
+                return Encoding.Unicode.GetString(bytes.Slice(Utf16LeBom.Length));
+            if (bytes.StartsWith(Utf16BeBom))
+                return Encoding.BigEndianUnicode.GetString(bytes.Slice(Utf16BeBom.Length));
+            if (Utf8.IsValid(bytes))
+                return Encoding.UTF8.GetString(bytes);
+
+            // Sheets that are not UTF-8 are usually in the legacy code page of the ripping system's locale.
+            var legacy = CodePagesEncodingProvider.Instance.GetEncoding(CultureInfo.CurrentCulture.TextInfo.ANSICodePage);
+            return (legacy ?? Encoding.Latin1).GetString(bytes);
+        }
+
+        private static Index StartIndex(Track track)
+        {
+            foreach (var index in track.Indices)
+            {
+                if (index.Number == 1)
+                    return index;
+            }
+
+            foreach (var index in track.Indices)
+            {
+                if (index.Number > 1)
+                    return index;
+            }
+
+            return track.Indices[track.Indices.Length - 1];
         }
         public static CueFile CreateFromString(string content)
         {
@@ -61,46 +112,44 @@ namespace LightStudio.MediaLibraryCore.CueIndex
             var cueComments = new Dictionary<string, string>();
             foreach (var comment in cue.Comments)
             {
-                var s_index = comment.IndexOf(' ');
+                var s_index = comment.IndexOfAny(CommentSeparators);
                 if (s_index == -1)
                     continue;
                 AddIfNotNullOrWhiteSpace(cueComments, comment.Substring(0, s_index),
-                    comment.Substring(s_index + 1, comment.Length - s_index - 1).Trim('\"'));
+                    comment.Substring(s_index + 1, comment.Length - s_index - 1).Trim().Trim('\"'));
             }
             var tracks = cue.Tracks;
             for (int i = 0; i < tracks.Length; i++)
             {
                 var track = tracks[i];
-                var next = i == tracks.Length - 1 ? (Track?)null : tracks[i + 1];
-                if (track.TrackDataType != DataType.AUDIO)
+                if (track.TrackDataType != DataType.AUDIO || track.Indices.Length == 0)
                     continue;
-                else if (track.DataFile.Filename != null &&
-                    track.DataFile.Filename.Trim() != string.Empty)
+
+                var begin = StartIndex(track);
+                if (!string.IsNullOrWhiteSpace(begin.File))
                 {
-                    fileName = track.DataFile.Filename;
+                    fileName = begin.File;
                 }
 
                 ManagedAudioIndexCue item = null;
                 var trackComments = new Dictionary<string, string>();
                 var duration = TimeSpan.Zero;
-                if (track.Indices.Length == 0)
-                    continue;
-                var beginTime = track.Indices[track.Indices.Length - 1];
-                var beginTimespan = new TimeSpan(0, 0, beginTime.Minutes, beginTime.Seconds, beginTime.Frames * 40 / 3);
-                var endTimespan = TimeSpan.Zero;
-                if (next != null && next.Value.Indices.Length > 0)
+                var beginTimespan = begin.Time;
+                if (i < tracks.Length - 1 && tracks[i + 1].Indices.Length > 0)
                 {
-                    endTimespan = new TimeSpan(0, 0, next.Value.Indices[0].Minutes, next.Value.Indices[0].Seconds, next.Value.Indices[0].Frames * 40 / 3);
-                    duration = endTimespan - beginTimespan;
+                    // The track runs to the next track's first index only when both lie in the same FILE.
+                    var end = tracks[i + 1].Indices[0];
+                    if (string.Equals(end.File, begin.File, StringComparison.Ordinal) && end.Time > beginTimespan)
+                        duration = end.Time - beginTimespan;
                 }
 
                 foreach (var comment in track.Comments)
                 {
-                    var s_index = comment.IndexOf(' ');
+                    var s_index = comment.IndexOfAny(CommentSeparators);
                     if (s_index == -1)
                         continue;
                     AddIfNotNullOrWhiteSpace(trackComments, comment.Substring(0, s_index),
-                        comment.Substring(s_index + 1, comment.Length - s_index - 1));
+                        comment.Substring(s_index + 1, comment.Length - s_index - 1).Trim().Trim('\"'));
                 }
                 var mediaInfo = new MediaInfo();
                 IDictionary<string, string> allProps = new Dictionary<string, string>();
@@ -133,13 +182,12 @@ namespace LightStudio.MediaLibraryCore.CueIndex
                     var split = discStr.Split('/');
                     if (split.Length == 2)
                     {
-                        mediaInfo.DiscNumber = split[0];
-                        mediaInfo.TotalDiscs = split[1];
+                        mediaInfo.DiscNumber = split[0].Trim();
+                        mediaInfo.TotalDiscs = split[1].Trim();
                     }
                     else
                     {
                         mediaInfo.DiscNumber = discStr;
-                        mediaInfo.TotalDiscs = discStr;
                     }
                 }
                 else
@@ -166,9 +214,9 @@ namespace LightStudio.MediaLibraryCore.CueIndex
                 mediaInfo.Title = track.Title;
                 AddIfNotNullOrWhiteSpace(allProps, "title", mediaInfo.Title);
 
-                mediaInfo.TrackNumber = (i + 1).ToString();
-                mediaInfo.TotalTracks = tracks.Length.ToString();
-                AddIfNotNullOrWhiteSpace(allProps, "track", $"{i}/{tracks.Length}");
+                mediaInfo.TrackNumber = track.TrackNumber.ToString(CultureInfo.InvariantCulture);
+                mediaInfo.TotalTracks = tracks.Length.ToString(CultureInfo.InvariantCulture);
+                AddIfNotNullOrWhiteSpace(allProps, "track", $"{mediaInfo.TrackNumber}/{mediaInfo.TotalTracks}");
 
                 foreach (var kvp in trackComments)
                 {
@@ -186,7 +234,7 @@ namespace LightStudio.MediaLibraryCore.CueIndex
                 mediaInfo.AllProperties = allProps as IReadOnlyDictionary<string, string>;
 
 
-                item = new ManagedAudioIndexCue() { Duration = duration, StartTime = beginTimespan, TrackInfo = mediaInfo };
+                item = new ManagedAudioIndexCue() { Duration = duration, StartTime = beginTimespan, TrackInfo = mediaInfo, FileName = begin.File ?? "" };
                 cues.Add(item);
             }
             return new CueFile(fileName ?? "", cues);

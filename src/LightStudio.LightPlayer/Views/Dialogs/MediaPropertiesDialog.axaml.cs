@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using LightStudio.LightPlayer.Models;
+using LightStudio.LightPlayer.Services;
 
 namespace LightStudio.LightPlayer.Views.Dialogs;
 
@@ -42,7 +43,7 @@ public partial class MediaPropertiesDialog : Window
     {
         if (sender is Control { DataContext: MediaPropertyItem item } && Clipboard is { } clipboard)
         {
-            await clipboard.SetTextAsync(item.Value);
+            await AppErrorReporter.GuardAsync(() => clipboard.SetTextAsync(item.Value));
         }
     }
 }

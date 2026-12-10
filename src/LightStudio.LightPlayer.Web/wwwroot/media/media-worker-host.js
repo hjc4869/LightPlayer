@@ -39,13 +39,6 @@ export function startWorker(appLogLevel) {
     return id;
 }
 
-export function terminateWorker(id) {
-    const state = workers.get(id);
-    if (!state) return;
-    fail(state, new Error("The media worker was stopped."));
-    workers.delete(id);
-}
-
 /** Runs one engine command in the worker and resolves with its JSON result. */
 export function call(id, method, args) {
     return callCore(id, method, args, 0);

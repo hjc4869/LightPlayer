@@ -31,7 +31,7 @@ namespace LightStudio.LightPlayer.Controls;
 /// null detail means the master is showing. Clearing it (via the platform back gesture routed through
 /// the page view model, or the built-in back button) animates the detail away.
 /// </summary>
-public class MasterDetailView : Decorator
+public class MasterDetailView : Decorator, Strings.ILocalizedTextHost
 {
     public static readonly StyledProperty<object?> MasterProperty =
         AvaloniaProperty.Register<MasterDetailView, object?>(nameof(Master));
@@ -88,6 +88,9 @@ public class MasterDetailView : Decorator
     private readonly SlidePageTransition narrowTransition = new();
 
     private Border? currentDetailBorder;
+    // The current detail border's background binding and its source: a resource key, or empty for DetailBackground.
+    private IDisposable? detailBackgroundBinding;
+    private string? detailBackgroundSource;
     private ListBox? pendingMasterList;
     private ListBoxItem? pendingMasterItem;
     private IPointer? pendingMasterPointer;
@@ -113,6 +116,8 @@ public class MasterDetailView : Decorator
             VerticalContentAlignment = VerticalAlignment.Stretch,
         };
         backButton = BuildBackButton();
+        Strings.LocalizedStrings.Register(this);
+        narrowTransition.Underlay = masterHost;
 
         // Thin vertical rule marking the master/detail boundary on wide layouts. It sits above the
         // detail host so it stays visible over the detail's opaque background, and is hidden when
@@ -328,7 +333,17 @@ public class MasterDetailView : Decorator
             visual = new Border { Child = content, Padding = ComputeDetailPadding(detail) };
         }
 
+        if (currentDetailBorder is not null && detailBackgroundBinding is not null)
+        {
+            // The outgoing detail keeps its fill while it transitions out, but no longer subscribes to this control.
+            IBrush? fill = currentDetailBorder.Background;
+            detailBackgroundBinding.Dispose();
+            currentDetailBorder.Background = fill;
+        }
+
         currentDetailBorder = visual;
+        detailBackgroundBinding = null;
+        detailBackgroundSource = null;
 
         // Reverse the transition when clearing the detail so it slides/scales back out the way it came.
         detailHost.IsTransitionReversed = detail is null;
@@ -356,14 +371,14 @@ public class MasterDetailView : Decorator
             currentDetailBorder.Margin = new Thickness(0, -bleed, 0, -bleed);
             currentDetailBorder.Padding = ComputeDetailPadding(Detail) + new Thickness(0, bleed, 0, bleed);
             // Compact details cover the master, so use the opaque page brush instead of a Mica layer.
-            if (DetailBackground is not null)
+            string source = DetailBackground is not null ? string.Empty
+                : IsCompact ? "AppPageBackgroundBrush" : "AppContentLayerBrush";
+            if (source != detailBackgroundSource)
             {
-                currentDetailBorder.Bind(Border.BackgroundProperty, this.GetObservable(DetailBackgroundProperty));
-            }
-            else
-            {
-                currentDetailBorder.Bind(Border.BackgroundProperty,
-                    this.GetResourceObservable(IsCompact ? "AppPageBackgroundBrush" : "AppContentLayerBrush"));
+                detailBackgroundSource = source;
+                detailBackgroundBinding = source.Length == 0
+                    ? currentDetailBorder.Bind(Border.BackgroundProperty, this.GetObservable(DetailBackgroundProperty))
+                    : currentDetailBorder.Bind(Border.BackgroundProperty, this.GetResourceObservable(source));
             }
         }
     }
@@ -398,6 +413,9 @@ public class MasterDetailView : Decorator
         button.Click += OnBackButtonClick;
         return button;
     }
+
+    void Strings.ILocalizedTextHost.OnLocalizedTextChanged() =>
+        ToolTip.SetTip(backButton, Strings.Resources.Common_Back);
 
     private void OnBackButtonClick(object? sender, RoutedEventArgs e)
     {

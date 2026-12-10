@@ -86,7 +86,7 @@ public static class HeifImageEncoder
         if (tileSize is { } tiles && (!IsTileDimension(encoder, tiles.Width) || !IsTileDimension(encoder, tiles.Height)))
             throw new ArgumentOutOfRangeException(nameof(tileSize), tiles, $"{encoder.Name} cannot code {tiles.Width}x{tiles.Height} tiles.");
 
-        var coder = new ItemCoder(encoder, settings, tileSize);
+        using var coder = new ItemCoder(encoder, settings, tileSize);
         var items = new List<HeifItem>();
         var references = new List<(string, ushort, ushort[])>();
         ushort primaryId = coder.AddImage(items, references, primary, "Color", hidden: false);
@@ -149,11 +149,17 @@ public static class HeifImageEncoder
         value % 64 == 0 && value >= MinimumTileSize(encoder) && value <= encoder.MaximumDimension;
 
     private sealed class ItemCoder(StillImageEncoderInfo encoder, StillEncodeSettings settings, (int Width, int Height)? tileSize)
+        : IDisposable
     {
         private readonly List<Av1Bitstream.SequenceInfo> av1Sequences = [];
+        private StillImageEncoder.EncoderDevice? device;
         private ushort lastId;
 
-        public ushort NextId() => ++lastId;
+        public void Dispose() => device?.Dispose();
+
+        /// <summary>The next 16-bit item ID, which also bounds the item and reference counts the boxes store in 16 bits.</summary>
+        public ushort NextId() => lastId < ushort.MaxValue ? ++lastId
+            : throw new InvalidDataException("The image needs more items than a HEIF file can hold.");
 
         /// <summary>Adds a coded item, or a grid of coded tiles, and returns the item standing for the picture.</summary>
         public ushort AddImage(List<HeifItem> items, List<(string, ushort, ushort[])> references, HeifImageLayer layer,
@@ -231,7 +237,9 @@ public static class HeifImageEncoder
 
         private (HeifItem Item, int Width, int Height) Encode(ushort id, StillPicture picture, string name, bool hidden)
         {
-            byte[] packet = StillImageEncoder.Encode(encoder, picture, settings);
+            if (encoder.IsHardware)
+                device ??= new StillImageEncoder.EncoderDevice(encoder);
+            byte[] packet = StillImageEncoder.Encode(encoder, picture, settings, device);
             byte[] data;
             byte[] configuration;
             int width, height;

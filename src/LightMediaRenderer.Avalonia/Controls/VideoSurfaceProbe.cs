@@ -23,6 +23,10 @@ namespace LightMediaRenderer.Avalonia.Controls;
 /// </remarks>
 public sealed class VideoSurfaceProbe : Control
 {
+    // Bounded, since a raster backend never has a GPU context to wait for.
+    private const int MaximumEvaluationDraws = 120;
+    private int evaluationDraws;
+
     public VideoSurfaceProbe()
     {
         Width = 1;
@@ -45,8 +49,8 @@ public sealed class VideoSurfaceProbe : Control
         context.Custom(new VideoSurfaceProbeOperation(bounds));
 
         // The first draws of a window can be composited without a GPU context, which answers
-        // nothing; keep asking until one of them does.
-        if (!evaluated)
+        // nothing; keep asking for a while until one of them does.
+        if (!evaluated && ++evaluationDraws < MaximumEvaluationDraws)
             Dispatcher.UIThread.Post(InvalidateVisual, DispatcherPriority.Background);
     }
 

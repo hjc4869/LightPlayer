@@ -69,7 +69,17 @@ public sealed class DesktopDialogService : IDialogService
         var dialog = new MediaPropertiesDialog(header);
         var dialogTask = dialog.ShowDialog(owner);
 
-        var (properties, fileName) = await MediaPropertiesBuilder.BuildAsync(media, mediaResolver);
+        IReadOnlyList<MediaPropertyItem> properties;
+        string fileName;
+        try
+        {
+            (properties, fileName) = await MediaPropertiesBuilder.BuildAsync(media, mediaResolver);
+        }
+        catch
+        {
+            dialog.Close();
+            throw;
+        }
         if (!string.IsNullOrWhiteSpace(fileName))
         {
             header = fileName;
@@ -95,7 +105,7 @@ public sealed class DesktopDialogService : IDialogService
         {
             if (TopLevel.GetTopLevel(dialog)?.Clipboard is { } clipboard)
             {
-                await clipboard.SetTextAsync(details);
+                await AppErrorReporter.GuardAsync(() => clipboard.SetTextAsync(details));
             }
         };
 
@@ -215,6 +225,7 @@ public sealed class DesktopDialogService : IDialogService
     public async Task<LyricEditResult?> ShowLyricSearchAsync(
         string title,
         string artist,
+        MediaReference? media,
         ILyricsService lyrics,
         IReadOnlyList<ExternalLrcInfo> initialCandidates)
     {
@@ -223,13 +234,13 @@ public sealed class DesktopDialogService : IDialogService
             return null;
         }
 
-        var viewModel = new LyricSearchDialogViewModel(lyrics, title, artist, initialCandidates);
+        var viewModel = new LyricSearchDialogViewModel(lyrics, title, artist, media, initialCandidates);
         return await new LyricSearchDialog(viewModel).ShowDialog<LyricEditResult?>(owner);
     }
 
     public async Task<bool> ConfirmAsync(string title, string message, string confirmLabel, CancellationToken cancellationToken = default)
     {
-        if (Owner is not { } owner)
+        if (Owner is not { } owner || cancellationToken.IsCancellationRequested)
         {
             return false;
         }

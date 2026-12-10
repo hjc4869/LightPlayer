@@ -1,15 +1,10 @@
-﻿using System;
-using System.Text;
-
-namespace LightStudio.MediaLibraryCore.CueIndex
+﻿namespace LightStudio.MediaLibraryCore.CueIndex
 {
     /// <summary>Represents one data or audio track in a CUE sheet.</summary>
     struct Track
     {
         #region Private Variables
         private string[] m_Comments;
-        private AudioFile m_DataFile;
-        private string[] m_Garbage;
         private Index[] m_Indices;
         private string m_ISRC;
 
@@ -25,38 +20,10 @@ namespace LightStudio.MediaLibraryCore.CueIndex
 
         #region Properties
 
-        /// <summary>Gets or sets an index by its zero-based position.</summary>
-        public Index this[int indexnumber]
-        {
-            get
-            {
-                return m_Indices[indexnumber];
-            }
-            set
-            {
-                m_Indices[indexnumber] = value;
-            }
-        }
-
-
         public string[] Comments
         {
             get { return m_Comments; }
             set { m_Comments = value; }
-        }
-
-
-        public AudioFile DataFile
-        {
-            get { return m_DataFile; }
-            set { m_DataFile = value; }
-        }
-
-        /// <summary>Gets or sets unrecognized lines associated with this track.</summary>
-        public string[] Garbage
-        {
-            get { return m_Garbage; }
-            set { m_Garbage = value; }
         }
 
         public Index[] Indices
@@ -126,7 +93,7 @@ namespace LightStudio.MediaLibraryCore.CueIndex
         {
             m_TrackNumber = tracknumber;
 
-            switch (datatype.Trim().ToUpper())
+            switch (datatype.Trim().ToUpperInvariant())
             {
                 case "AUDIO":
                     m_TrackDataType = DataType.AUDIO;
@@ -163,29 +130,9 @@ namespace LightStudio.MediaLibraryCore.CueIndex
             m_ISRC = "";
             m_Performer = "";
             m_Indices = new Index[0];
-            m_Garbage = new string[0];
             m_Comments = new string[0];
             m_PreGap = new Index(-1, 0, 0, 0);
             m_PostGap = new Index(-1, 0, 0, 0);
-            m_DataFile = new AudioFile();
-        }
-
-        public Track(int tracknumber, DataType datatype)
-        {
-            m_TrackNumber = tracknumber;
-            m_TrackDataType = datatype;
-
-            m_TrackFlags = new Flags[0];
-            m_Songwriter = "";
-            m_Title = "";
-            m_ISRC = "";
-            m_Performer = "";
-            m_Indices = new Index[0];
-            m_Garbage = new string[0];
-            m_Comments = new string[0];
-            m_PreGap = new Index(-1, 0, 0, 0);
-            m_PostGap = new Index(-1, 0, 0, 0);
-            m_DataFile = new AudioFile();
         }
 
         #endregion
@@ -195,14 +142,14 @@ namespace LightStudio.MediaLibraryCore.CueIndex
         {
             if (flag != Flags.NONE && NewFlag(flag) == true)
             {
-                m_TrackFlags = (Flags[])CueSheet.ResizeArray(m_TrackFlags, m_TrackFlags.Length + 1);
+                m_TrackFlags = CueSheet.ResizeArray(m_TrackFlags, m_TrackFlags.Length + 1);
                 m_TrackFlags[m_TrackFlags.Length - 1] = flag;
             }
         }
 
         public void AddFlag(string flag)
         {
-            switch (flag.Trim().ToUpper())
+            switch (flag.Trim().ToUpperInvariant())
             {
                 case "DATA":
                     AddFlag(Flags.DATA);
@@ -224,38 +171,20 @@ namespace LightStudio.MediaLibraryCore.CueIndex
             }
         }
 
-        public void AddGarbage(string garbage)
-        {
-            if (garbage.Trim() != "")
-            {
-                m_Garbage = (string[])CueSheet.ResizeArray(m_Garbage, m_Garbage.Length + 1);
-                m_Garbage[m_Garbage.Length - 1] = garbage;
-            }
-        }
-
         public void AddComment(string comment)
         {
             if (comment.Trim() != "")
             {
-                m_Comments = (string[])CueSheet.ResizeArray(m_Comments, m_Comments.Length + 1);
+                m_Comments = CueSheet.ResizeArray(m_Comments, m_Comments.Length + 1);
                 m_Comments[m_Comments.Length - 1] = comment;
             }
         }
 
-        public void AddIndex(int number, int minutes, int seconds, int frames)
+        public void AddIndex(int number, int minutes, int seconds, int frames, string file)
         {
-            m_Indices = (Index[])CueSheet.ResizeArray(m_Indices, m_Indices.Length + 1);
+            m_Indices = CueSheet.ResizeArray(m_Indices, m_Indices.Length + 1);
 
-            m_Indices[m_Indices.Length - 1] = new Index(number, minutes, seconds, frames);
-        }
-
-        public void RemoveIndex(int indexIndex)
-        {
-            for (int i = indexIndex; i < m_Indices.Length - 1; i++)
-            {
-                m_Indices[i] = m_Indices[i + 1];
-            }
-            m_Indices = (Index[])CueSheet.ResizeArray(m_Indices, m_Indices.Length - 1);
+            m_Indices[m_Indices.Length - 1] = new Index(number, minutes, seconds, frames, file);
         }
 
         private bool NewFlag(Flags new_flag)
@@ -268,70 +197,6 @@ namespace LightStudio.MediaLibraryCore.CueIndex
                 }
             }
             return true;
-        }
-
-        public override string ToString()
-        {
-            StringBuilder output = new StringBuilder();
-
-            if (m_DataFile.Filename != null && m_DataFile.Filename.Trim() != "")
-            {
-                output.Append("FILE \"" + m_DataFile.Filename.Trim() + "\" " + m_DataFile.Filetype.ToString() + Environment.NewLine);
-            }
-
-            output.Append("  TRACK " + m_TrackNumber.ToString().PadLeft(2, '0') + " " + m_TrackDataType.ToString().Replace('_', '/'));
-
-            foreach (string comment in m_Comments)
-            {
-                output.Append(Environment.NewLine + "    REM " + comment);
-            }
-
-            if (m_Performer.Trim() != "")
-            {
-                output.Append(Environment.NewLine + "    PERFORMER \"" + m_Performer + "\"");
-            }
-
-            if (m_Songwriter.Trim() != "")
-            {
-                output.Append(Environment.NewLine + "    SONGWRITER \"" + m_Songwriter + "\"");
-            }
-
-            if (m_Title.Trim() != "")
-            {
-                output.Append(Environment.NewLine + "    TITLE \"" + m_Title + "\"");
-            }
-
-            if (m_TrackFlags.Length > 0)
-            {
-                output.Append(Environment.NewLine + "    FLAGS");
-            }
-
-            foreach (Flags flag in m_TrackFlags)
-            {
-                output.Append(" " + flag.ToString().Replace("CH4", "4CH"));
-            }
-
-            if (m_ISRC.Trim() != "")
-            {
-                output.Append(Environment.NewLine + "    ISRC " + m_ISRC.Trim());
-            }
-
-            if (m_PreGap.Number != -1)
-            {
-                output.Append(Environment.NewLine + "    PREGAP " + m_PreGap.Minutes.ToString().PadLeft(2, '0') + ":" + m_PreGap.Seconds.ToString().PadLeft(2, '0') + ":" + m_PreGap.Frames.ToString().PadLeft(2, '0'));
-            }
-
-            for (int j = 0; j < m_Indices.Length; j++)
-            {
-                output.Append(Environment.NewLine + "    INDEX " + this[j].Number.ToString().PadLeft(2, '0') + " " + this[j].Minutes.ToString().PadLeft(2, '0') + ":" + this[j].Seconds.ToString().PadLeft(2, '0') + ":" + this[j].Frames.ToString().PadLeft(2, '0'));
-            }
-
-            if (m_PostGap.Number != -1)
-            {
-                output.Append(Environment.NewLine + "    POSTGAP " + m_PostGap.Minutes.ToString().PadLeft(2, '0') + ":" + m_PostGap.Seconds.ToString().PadLeft(2, '0') + ":" + m_PostGap.Frames.ToString().PadLeft(2, '0'));
-            }
-
-            return output.ToString();
         }
 
         #endregion Methods

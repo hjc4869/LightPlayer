@@ -107,6 +107,7 @@ public sealed class FileMediaBlockStore : IMediaBlockStore
     public Task WriteAsync(string name, byte[] data) => Task.Run(() =>
     {
         EnsureIndexed();
+        var temporaryName = $"{name}.{Guid.NewGuid():N}.part";
         try
         {
             Directory.CreateDirectory(directory);
@@ -114,16 +115,22 @@ public sealed class FileMediaBlockStore : IMediaBlockStore
             // Write through a temporary file so an interrupted write never leaves a short block
             // that a later session would mistake for a complete one.
             var target = PathFor(name);
-            var temporary = target + ".part";
+            var temporary = PathFor(temporaryName);
             File.WriteAllBytes(temporary, data);
-            File.Move(temporary, target, overwrite: true);
+
+            // Renamed and listed together, so a concurrent clear removes both or neither.
+            lock (gate)
+            {
+                File.Move(temporary, target, overwrite: true);
+                Remember(name, data.Length);
+            }
         }
         catch (Exception exception) when (IsFileSystemFailure(exception))
         {
+            Delete(temporaryName);
             return;
         }
 
-        Remember(name, data.Length);
         foreach (var evicted in Trim())
         {
             Delete(evicted);
@@ -171,12 +178,21 @@ public sealed class FileMediaBlockStore : IMediaBlockStore
 
         foreach (var path in EnumerateFiles())
         {
-            try
+            lock (gate)
             {
-                File.Delete(path);
-            }
-            catch (Exception exception) when (IsFileSystemFailure(exception))
-            {
+                // A block written since the index was emptied is listed again and stays.
+                if (entries.ContainsKey(Path.GetFileName(path)))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    File.Delete(path);
+                }
+                catch (Exception exception) when (IsFileSystemFailure(exception))
+                {
+                }
             }
         }
     });

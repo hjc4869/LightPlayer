@@ -13,6 +13,7 @@ using LightStudio.LightPlayer.Models;
 using LightStudio.LightPlayer.Services;
 using LightStudio.MediaLibraryCore;
 using LightStudio.MediaLibraryCore.Database;
+using LightStudio.MediaLibraryCore.Tools;
 using Microsoft.Extensions.DependencyInjection;
 
 using Strings = LightStudio.LightPlayer.Strings;
@@ -188,7 +189,7 @@ public sealed class KeyValuePlaylistService : IPlaylistService
 
     public async Task<PlaylistModel> ImportAsync(PlaylistFile file)
     {
-        var items = await Task.Run(() => Parse(file)).ConfigureAwait(false);
+        var items = await Task.Run(() => Parse(file));
         var playlist = new PlaylistModel(
             Guid.NewGuid().ToString("N"),
             NormalizeTitle(Path.GetFileNameWithoutExtension(file.Name)),
@@ -292,7 +293,7 @@ public sealed class KeyValuePlaylistService : IPlaylistService
     {
         var media = MediaReferenceUri.TryParse(value, out var parsed)
             ? parsed
-            : new MediaItemKey(MediaReference.Local(ResolvePath(value, baseDirectory)), null);
+            : new MediaItemKey(MediaReference.Local(PathUtils.ResolveRelativeTo(baseDirectory, value)), null);
         return new PlaylistItemModel(
             Path.GetFileNameWithoutExtension(media.Media.Path),
             string.Empty,
@@ -331,23 +332,6 @@ public sealed class KeyValuePlaylistService : IPlaylistService
                         : MediaReferenceUri.Format(item.Media, item.StartTimeMs))))))))
         .ToString();
 
-    private static string ResolvePath(string value, string? baseDirectory)
-    {
-        if (string.IsNullOrEmpty(baseDirectory) || Path.IsPathRooted(value))
-        {
-            return value;
-        }
-
-        try
-        {
-            return Path.GetFullPath(Path.Combine(baseDirectory, value));
-        }
-        catch (ArgumentException)
-        {
-            return value;
-        }
-    }
-
     private static string NormalizeTitle(string? value) =>
         string.IsNullOrWhiteSpace(value) ? Strings.Resources.Playlists_UntitledPlaylist : value.Trim();
 }
@@ -357,6 +341,7 @@ public sealed class KeyValuePlaybackHistoryService(
     IAppSettingsStore settings) : IPlaybackHistoryService
 {
     private const string StorageKey = "history.device.v2";
+    private readonly object gate = new();
     private List<KeyValueHistoryRecord> entries = Load(store);
 
     public event EventHandler<MusicPlaybackItemModel>? NewEntryAdded;
@@ -368,9 +353,12 @@ public sealed class KeyValuePlaybackHistoryService(
             return Task.FromResult<IReadOnlyList<MusicPlaybackItemModel>>([]);
         }
 
-        return Task.FromResult<IReadOnlyList<MusicPlaybackItemModel>>(entries
-            .Take(count > 0 ? count : entries.Count)
-            .Select(value => value.ToModel()).ToArray());
+        lock (gate)
+        {
+            return Task.FromResult<IReadOnlyList<MusicPlaybackItemModel>>(entries
+                .Take(count > 0 ? count : entries.Count)
+                .Select(value => value.ToModel()).ToArray());
+        }
     }
 
     public async Task AddHistoryAsync(MusicPlaybackItemModel item)
@@ -391,20 +379,28 @@ public sealed class KeyValuePlaybackHistoryService(
             }
         }
 
-        entries.Insert(0, KeyValueHistoryRecord.FromModel(item));
-        if (entries.Count > IPlaybackHistoryService.HistoryEntryLimit)
+        lock (gate)
         {
-            entries.RemoveRange(IPlaybackHistoryService.HistoryEntryLimit, entries.Count - IPlaybackHistoryService.HistoryEntryLimit);
+            entries.Insert(0, KeyValueHistoryRecord.FromModel(item));
+            if (entries.Count > IPlaybackHistoryService.HistoryEntryLimit)
+            {
+                entries.RemoveRange(IPlaybackHistoryService.HistoryEntryLimit, entries.Count - IPlaybackHistoryService.HistoryEntryLimit);
+            }
+
+            Save();
         }
 
-        Save();
         NewEntryAdded?.Invoke(this, item);
     }
 
     public Task ClearHistoryAsync()
     {
-        entries.Clear();
-        store.Remove(StorageKey);
+        lock (gate)
+        {
+            entries.Clear();
+            store.Remove(StorageKey);
+        }
+
         return Task.CompletedTask;
     }
 

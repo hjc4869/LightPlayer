@@ -1,3 +1,4 @@
+const textDecoder = new TextDecoder();
 let ordinalCasing;
 
 export function configureOrdinalCasing(pairs) {
@@ -81,6 +82,7 @@ export function libraryFunction(kind, values) {
 }
 
 export function installFunctions(module) {
+    module.textDecoder = textDecoder;
     module.libraryCompare = compareOrdinalIgnoreCase;
     module.libraryFunction = (context, count, pointers, kind) => {
         const textResult = (value, error = false) => {
@@ -100,7 +102,7 @@ export function installFunctions(module) {
                 const text = module._sqlite3_value_text(pointer);
                 const length = module._sqlite3_value_bytes(pointer);
                 values.push(module._sqlite3_value_type(pointer) === 5 ? null : kind === 4 ?
-                    module._sqlite3_value_int64(pointer) : new TextDecoder().decode(module.HEAPU8.subarray(text, text + length)));
+                    module._sqlite3_value_int64(pointer) : textDecoder.decode(module.HEAPU8.subarray(text, text + length)));
             }
             const result = libraryFunction(kind, values);
             if (result === null) module._sqlite3_result_null(context);

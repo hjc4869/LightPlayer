@@ -45,16 +45,6 @@ public sealed class PlaylistItemModel
     /// <summary>Optional cue start offset, in milliseconds, for split-album sources.</summary>
     public int? StartTimeMs { get; }
 
-    /// <summary>Builds a playlist entry from a database media file.</summary>
-    public static PlaylistItemModel FromMediaFile(DbMediaFile file) =>
-        new(
-            file.Title ?? string.Empty,
-            file.Artist ?? string.Empty,
-            file.Album ?? string.Empty,
-            file.Path ?? string.Empty,
-            file.Duration,
-            file.StartTime);
-
     /// <summary>Builds a playlist entry from a queue item.</summary>
     public static PlaylistItemModel FromPlaybackItem(MusicPlaybackItemModel item) =>
         new(item.Title, item.Artist, item.Album, item.FilePath, item.Duration, item.StartTimeMs, item.SourceId);

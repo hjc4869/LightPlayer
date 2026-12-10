@@ -116,6 +116,30 @@
     "optionsPortInvalid": {
         "message": "请输入 1 到 65535 之间的端口。"
     },
+    "optionsReadySitesHeader": {
+        "message": "无需重新加载即可切换"
+    },
+    "optionsReadySitesHint": {
+        "message": "在这些网站上，只能由网页自身播放的视频可以切换到 Light Media Center 并切换回来，无需重新加载网页。为此，网页已加载的媒体会保留在内存中。更改将应用于之后加载的网页。"
+    },
+    "optionsReadySitesLabel": {
+        "message": "添加网站"
+    },
+    "optionsReadySitesAdd": {
+        "message": "添加"
+    },
+    "optionsReadySitesRemove": {
+        "message": "移除"
+    },
+    "optionsReadySitesInvalid": {
+        "message": "请输入网站名称，例如 example.com。"
+    },
+    "optionsReadySitesEmpty": {
+        "message": "列表中没有网站。"
+    },
+    "optionsReadySitesReset": {
+        "message": "恢复默认"
+    },
     "optionsSiteAccessHeader": {
         "message": "网站访问权限"
     },

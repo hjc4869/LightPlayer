@@ -284,23 +284,56 @@ public sealed class SystemLibraryQueryService : ILibraryQueryService, IVideoLibr
             };
         });
 
-    private static IEnumerable<MediaLibraryArtistBrowseItem> Artists(DbMediaFile[] files) =>
-        files.SelectMany(file => new[] { file.Artist, file.AlbumArtist }).Distinct(TextComparer).Select(name =>
+    private static IEnumerable<MediaLibraryArtistBrowseItem> Artists(DbMediaFile[] files)
+    {
+        var artists = new List<(string Name, List<DbMediaFile> Tracks)>();
+        var byName = new Dictionary<string, List<DbMediaFile>>(TextComparer);
+        List<DbMediaFile>? unnamed = null;
+        foreach (var file in files)
         {
-            var tracks = files.Where(file => IsArtist(file, name)).ToArray();
-            var albums = tracks.GroupBy(file => file.AlbumGroupingKey, StringComparer.Ordinal).ToArray();
+            Add(file.Artist, file);
+            if (!TextComparer.Equals(file.Artist, file.AlbumArtist))
+            {
+                Add(file.AlbumArtist, file);
+            }
+        }
+
+        return artists.Select(artist =>
+        {
+            var albums = artist.Tracks.GroupBy(file => file.AlbumGroupingKey, StringComparer.Ordinal).ToArray();
             return new MediaLibraryArtistBrowseItem
             {
                 Artist = new MediaLibraryArtist
                 {
-                    Name = name,
-                    FileCount = tracks.Length,
+                    Name = artist.Name,
+                    FileCount = artist.Tracks.Count,
                     AlbumCount = albums.Length,
-                    DatabaseItemAddedDate = tracks.Max(file => file.DatabaseItemAddedDate),
+                    DatabaseItemAddedDate = artist.Tracks.Max(file => file.DatabaseItemAddedDate),
                 },
                 ArtworkPaths = albums.Take(4).Select(group => group.First().Path).ToArray(),
             };
         });
+
+        void Add(string? name, DbMediaFile file)
+        {
+            var tracks = name is null ? unnamed : byName.GetValueOrDefault(name);
+            if (tracks is null)
+            {
+                tracks = [];
+                artists.Add((name!, tracks));
+                if (name is null)
+                {
+                    unnamed = tracks;
+                }
+                else
+                {
+                    byName.Add(name, tracks);
+                }
+            }
+
+            tracks.Add(file);
+        }
+    }
 
     private static T[] Order<T>(IEnumerable<T> values, IComparer<RankedSourceItem<T>> comparer) =>
         values.Select(value => new RankedSourceItem<T>(LibrarySourceId.System, 0, value))

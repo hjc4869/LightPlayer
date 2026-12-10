@@ -162,7 +162,7 @@ Jint  (JavaScript engine for lyric-source scripts)
 .NET runtime & libraries
 ------------------------
 .NET Runtime and Microsoft.Extensions.*
-  (Caching.Memory, Configuration, Logging, and the .NET base class libraries)
+  (Configuration, Logging, and the .NET base class libraries)
   License: MIT
   https://github.com/dotnet/runtime/blob/main/LICENSE.TXT
 

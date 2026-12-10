@@ -464,6 +464,7 @@
             css(secondary, { display: options.secondaryLabel ? 'inline-block' : 'none' });
             card.setAttribute('role', 'status');
             shown.add(actionAt);
+            document.addEventListener('fullscreenchange', onFullscreenChange);
             if (!frame) {
                 update();
             }
@@ -476,16 +477,17 @@
             cancelAnimationFrame(frame);
             frame = 0;
             shown.delete(actionAt);
+            document.removeEventListener('fullscreenchange', onFullscreenChange);
             setPlace(null);
         }
 
-        document.addEventListener('fullscreenchange', () => {
+        function onFullscreenChange() {
             // Reopening the popover puts it above the element that just entered the top layer.
             if (place === 'top' && usePopover && host.matches(':popover-open')) {
                 host.hidePopover();
                 host.showPopover();
             }
-        });
+        }
 
         return {
             show,

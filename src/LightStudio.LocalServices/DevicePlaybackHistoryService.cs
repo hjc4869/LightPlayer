@@ -7,6 +7,7 @@ using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Models;
 using LightStudio.LightPlayer.Services;
+using LightStudio.Logging;
 using LightStudio.MediaLibraryCore;
 using LightStudio.MediaLibraryCore.Database;
 using Microsoft.Extensions.DependencyInjection;
@@ -62,7 +63,7 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
         {
             await using var scope = await ApplicationServiceBase.App.GetScopeAsync().ConfigureAwait(false);
             var database = scope.ServiceProvider.GetRequiredService<MediaLibraryDatabase>();
-            var isLibraryFile = await database.GetMediaFileByPathAsync(item.FilePath).ConfigureAwait(false) is not null;
+            var isLibraryFile = await database.MediaFileExistsAsync(item.FilePath).ConfigureAwait(false);
             if (!isLibraryFile || !settings.EnablePlaybackHistory || isIndexing?.Invoke() == true)
             {
                 return;
@@ -119,6 +120,7 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
         {
+            AppLog.Warning("PlaybackHistory", $"Could not load playback history at {path}.", exception);
             return [];
         }
     }
@@ -133,7 +135,7 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
                 SchemaVersion = SchemaVersion,
                 Entries = entries,
             };
-            File.WriteAllText(
+            AtomicFile.WriteAllText(
                 filePath,
                 JsonSerializer.Serialize(
                     persisted,
@@ -141,6 +143,7 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            AppLog.Warning("PlaybackHistory", $"Could not save playback history at {filePath}.", exception);
         }
     }
 

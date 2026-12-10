@@ -3,6 +3,10 @@
 // only `source` session traffic of a tab the background reports armed reaches the application, and
 // buffer ids, sequence and command numbers on the link are this script's own. It also shows the
 // placeholder over each taken-over video.
+//
+// In a frame of a site kept ready, the shim takes a video over only when asked: a session starts
+// only while this script waits for an activation it requested, and returning hands the video back
+// to the page's player without a reload.
 (() => {
     const api = globalThis.browser ?? globalThis.chrome;
     const pageVideo = globalThis.LightPlayerPageVideo;
@@ -19,7 +23,12 @@
     const messageRate = 5000;
     const messageBurst = 10000;
     const protectedReloadMs = 3000;
+    // How long a ready frame's shim has to answer an activation or a question about a video.
+    const activateTimeoutMs = 5000;
+    const queryTimeoutMs = 1000;
     const renderRetryMs = 300;
+    // Looks for the element of an ended session before the session is forgotten.
+    const maxEndedRetries = 10;
     const closeReasons = new Set(['stopped', 'sourceChanged', 'replaced', 'disconnected', 'encrypted', 'error']);
     const commandTypes = new Set(['play', 'pause', 'seek', 'rate', 'volume']);
     const bufferTypes = new Set(['removeSourceBuffer', 'changeType', 'configure', 'remove', 'abort']);
@@ -41,6 +50,14 @@
     let port = null;
     // null until the background answered, then whether this tab is armed.
     let armed = null;
+    // Whether the shim greeted in ready mode, and whether the background confirmed that this frame
+    // belongs to a site kept ready.
+    let readyMode = false;
+    let readyFrame = false;
+    // Requests to a ready frame's shim by id, and activations waiting for their session.
+    const requests = new Map();
+    let lastRequest = 0;
+    let activating = 0;
     let tabInfo = { title: null, url: null };
     let protectedMode = false;
     let reloading = false;
@@ -51,6 +68,7 @@
     // (`waiting`, `notPaired`, `otherPort`, `noAnswer`, `failed`) with its status and progress.
     let start = null;
     const sessions = new Map();
+    let lastSid = 0;
     let link = null;
     let tokens = messageBurst;
     let tokensAt = performance.now();
@@ -180,6 +198,7 @@
             this.placeholder = null;
             this.videoRef = null;
             this.retry = 0;
+            this.retries = 0;
         }
 
         // Validates one page-world message against the session's state and returns what to queue.
@@ -262,8 +281,30 @@
         relay.reason = reason;
         relay.queue = [];
         relay.status = reason === 'encrypted' ? 'protected' : 'ended';
-        post({ k: 'closed', sid: relay.sid, reason });
+        post({ k: 'closed', sid: relay.sid, reason: shimReason(reason) });
         render(relay);
+    }
+
+    // In a ready frame, a session that ends for any reason pauses its video, which waits to return
+    // to the page's player, instead of failing it in front of the page.
+    function shimReason(reason) {
+        return readyFrame && reason !== 'replaced' && reason !== 'sourceChanged' ? 'stopped' : reason;
+    }
+
+    // An ended session whose source no element shows any more has nothing left to display.
+    function forget(relay) {
+        relay.placeholder?.hide();
+        clearTimeout(relay.retry);
+        relay.retry = 0;
+        sessions.delete(relay.sid);
+    }
+
+    function sweep() {
+        for (const relay of sessions.values()) {
+            if (relay.closed && link?.owner !== relay && !relay.video()) {
+                forget(relay);
+            }
+        }
     }
 
     // A page-world violation ends that session; the application hears `error` if it was connected.
@@ -328,9 +369,15 @@
         connect(relay);
     }
 
-    async function connect(relay) {
-        const current = { link: null, owner: relay, nextBuffer: 1, command: 0, sequences: new Map(), closing: false };
+    // `opening` settles once the link opened or failed.
+    function connect(relay) {
+        const current = { link: null, owner: relay, nextBuffer: 1, command: 0, sequences: new Map(), closing: false, opening: null };
         link = current;
+        current.opening = open(current);
+    }
+
+    async function open(current) {
+        const relay = current.owner;
         relay.status = 'connecting';
         render(relay);
         let opened;
@@ -346,9 +393,17 @@
             if (start?.phase !== 'waiting') {
                 start = null;
             }
-            endRelay(current.owner, error?.reason ?? 'error');
-            if (error?.reason === 'unreachable') {
-                offerPort().catch((failure) => console.error('Light Media Center: checking the application\'s port failed', failure));
+            if (readyFrame) {
+                // The video goes back to the page's player, and the activation reports the failure.
+                current.owner.closed = true;
+                current.owner.reason = error?.reason ?? 'error';
+                current.owner.status = 'ended';
+                returnReady(current.owner);
+            } else {
+                endRelay(current.owner, error?.reason ?? 'error');
+                if (error?.reason === 'unreachable') {
+                    offerPort().catch((failure) => console.error('Light Media Center: checking the application\'s port failed', failure));
+                }
             }
             if (!error?.reason) {
                 console.error('Light Media Center: connecting a taken-over video failed', error);
@@ -494,7 +549,7 @@
         lastEnd = reason;
         const relay = current.owner;
         if (!relay.closed) {
-            post({ k: 'closed', sid: relay.sid, reason });
+            post({ k: 'closed', sid: relay.sid, reason: shimReason(reason) });
             relay.closed = true;
             relay.reason = reason;
             relay.queue = [];
@@ -531,14 +586,24 @@
 
     function onShimMessage(event) {
         const m = event.data;
-        if (!m || typeof m !== 'object' || !isId(m.sid)) {
+        if (!m || typeof m !== 'object') {
+            return;
+        }
+        if (readyMode && (m.k === 'activated' || m.k === 'refused' || m.k === 'answer')) {
+            onReply(m);
+            return;
+        }
+        if (!isId(m.sid)) {
             return;
         }
         let relay = sessions.get(m.sid);
         try {
             spendToken();
             if (m.k === 'session') {
-                check(!relay, 'session id reused');
+                check(!readyMode || activating > 0, 'session without an activation');
+                check(m.sid > lastSid, 'session id reused');
+                lastSid = m.sid;
+                sweep();
                 relay = new Relay(m.sid);
                 sessions.set(m.sid, relay);
                 return;
@@ -559,6 +624,16 @@
                     return;
                 case 'protected':
                     onProtected(relay);
+                    return;
+                case 'returned':
+                    if (readyMode) {
+                        onReturned(relay);
+                    }
+                    return;
+                case 'returnFailed':
+                    if (readyMode && relay.returning) {
+                        reloadToBrowser();
+                    }
                     return;
                 case 'send':
                 case 'append':
@@ -608,6 +683,16 @@
             console.error('Light Media Center: reading the takeover state failed', error);
         }
         armed = result?.armed === true;
+        if (readyMode) {
+            readyFrame = result?.readySite === true;
+            if (!readyFrame) {
+                armed = false;
+                post({ k: 'standDown' });
+                return;
+            }
+            tabInfo = { title: result.tabTitle ?? null, url: result.tabUrl ?? null };
+            return;
+        }
         if (armed) {
             tabInfo = { title: result.tabTitle ?? null, url: result.tabUrl ?? null };
             if (result.capabilities) {
@@ -639,9 +724,10 @@
     }
 
     // The shim's greeting carries the port of this frame; it is the first window message of the
-    // document, and later greetings are ignored. Page listeners do not see it.
+    // document, and later greetings are ignored. Page listeners do not see it. Only this window,
+    // in this frame's origin, can send it.
     window.addEventListener('message', (event) => {
-        if (event.source !== window) {
+        if (event.source !== window || event.origin !== self.origin) {
             return;
         }
         const data = event.data;
@@ -654,18 +740,28 @@
         }
         port = event.ports[0];
         port.onmessage = onShimMessage;
+        readyMode = data.mode === 'ready';
         verify().catch((error) => console.error('Light Media Center: starting the takeover relay failed', error));
     }, true);
 
     // ---- placeholder ----
 
     function render(relay) {
+        // A forgotten session, such as one whose video returned to the page, shows nothing.
+        if (sessions.get(relay.sid) !== relay) {
+            relay.placeholder?.hide();
+            return;
+        }
         const video = relay.video();
         const visible = video && (relay.attached || relay.closed);
         if (!visible) {
             relay.placeholder?.hide();
             // The native element names the source once its resource selection ran.
             if (!video && relay.url && (relay.attached || relay.closed) && !relay.retry) {
+                if (relay.closed && link?.owner !== relay && ++relay.retries > maxEndedRetries) {
+                    forget(relay);
+                    return;
+                }
                 relay.retry = setTimeout(() => {
                     relay.retry = 0;
                     render(relay);
@@ -797,8 +893,19 @@
         }
     }
 
-    // Ends every session of the frame, disarms the tab and reloads it, so the page plays natively.
+    // Ends every session of the frame and gives its videos back to the page's player: in a ready
+    // frame without a reload, otherwise by disarming the tab and reloading it.
     function returnToBrowser() {
+        if (readyFrame) {
+            for (const relay of sessions.values()) {
+                returnReady(relay);
+            }
+            return;
+        }
+        reloadToBrowser();
+    }
+
+    function reloadToBrowser() {
         if (reloading) {
             return;
         }
@@ -808,6 +915,98 @@
             console.error('Light Media Center: returning the tab to the browser failed', error);
             reloading = false;
         });
+    }
+
+    // ---- ready frames ----
+
+    // Asks the shim of a ready frame and resolves with its reply, or with `refused` for `busy`
+    // when it does not answer in time.
+    function request(message, timeoutMs) {
+        const id = ++lastRequest;
+        return new Promise((resolve) => {
+            const timer = setTimeout(() => {
+                requests.delete(id);
+                resolve({ k: 'refused', reason: 'busy' });
+            }, timeoutMs);
+            requests.set(id, { resolve, timer });
+            post({ ...message, id });
+        });
+    }
+
+    function onReply(m) {
+        const pending = isId(m.id) ? requests.get(m.id) : undefined;
+        if (!pending) {
+            return;
+        }
+        requests.delete(m.id);
+        clearTimeout(pending.timer);
+        if (m.k === 'activated') {
+            pending.resolve({ k: 'activated', sid: isId(m.sid) ? m.sid : 0 });
+        } else {
+            pending.resolve({ k: m.k, reason: typeof m.reason === 'string' && m.reason ? m.reason.slice(0, 40) : null });
+        }
+    }
+
+    // Why the video's source cannot switch to the application without a reload, or null.
+    async function query(video) {
+        if (!readyFrame || !video.currentSrc.startsWith('blob:')) {
+            return 'unavailable';
+        }
+        const answer = await request({ k: 'query', url: video.currentSrc }, queryTimeoutMs);
+        return answer.k === 'answer' ? answer.reason : 'busy';
+    }
+
+    // Switches a video of a ready frame to the application: the background arms the tab for this
+    // frame's origin, and the shim diverts the page's source to a session. Resolves with the reason
+    // it did not, or null once the application plays it.
+    async function activate(video) {
+        if (!readyFrame || !video.currentSrc.startsWith('blob:')) {
+            return 'unavailable';
+        }
+        const url = video.currentSrc;
+        const result = await api.runtime.sendMessage({ k: 'takeoverArmReady' });
+        if (!result?.ok) {
+            return result?.reason ?? 'error';
+        }
+        armed = true;
+        autoConnect = true;
+        let answer;
+        activating++;
+        try {
+            answer = await request({ k: 'activate', url, capabilities: result.capabilities }, activateTimeoutMs);
+        } finally {
+            activating--;
+        }
+        if (answer.k !== 'activated') {
+            return answer.reason ?? 'error';
+        }
+        const relay = sessions.get(answer.sid);
+        if (!relay) {
+            return 'error';
+        }
+        requestLink(relay, true);
+        if (link?.owner === relay && link.opening) {
+            await link.opening;
+        }
+        return relay.closed ? relay.reason ?? 'error' : null;
+    }
+
+    function returnReady(relay) {
+        if (relay.returning) {
+            return;
+        }
+        relay.returning = true;
+        post({ k: 'return', sid: relay.sid });
+    }
+
+    // The shim handed the video back: the application stops, and the session is over.
+    function onReturned(relay) {
+        if (link?.owner === relay) {
+            closeLink('stopped');
+        }
+        relay.closed = true;
+        relay.queue = [];
+        forget(relay);
     }
 
     // Asks the background to arm this tab, which reloads it. Resolves with the failure reason, or
@@ -845,8 +1044,11 @@
     }
 
     globalThis.LightPlayerTakeover = Object.freeze({
-        get armed() { return armed === true; },
+        get armed() { return armed === true && !readyFrame; },
+        get ready() { return readyFrame; },
         statusOf,
+        query,
+        activate,
         arm,
         play,
         returnToBrowser,

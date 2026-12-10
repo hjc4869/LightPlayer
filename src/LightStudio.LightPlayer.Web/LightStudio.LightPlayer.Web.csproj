@@ -66,26 +66,6 @@
         Value="soft-heap-limit=512m,default-allowance-ratio=2" />
   </ItemGroup>
 
-  <Target Name="SelectBrowserGraphicsNativeAssets" BeforeTargets="PrepareForBuild"
-          Condition="$([MSBuild]::VersionGreaterThanOrEquals('$(TargetFrameworkVersion)', '11.0'))">
-    <PropertyGroup>
-      <_BrowserGraphicsNativeFlavor>st</_BrowserGraphicsNativeFlavor>
-      <_BrowserGraphicsNativeFlavor Condition="'$(WasmEnableThreads)' == 'true'">mt</_BrowserGraphicsNativeFlavor>
-      <_BrowserGraphicsNativeFlavor Condition="'$(WasmEnableSIMD)' == 'true'">$(_BrowserGraphicsNativeFlavor),simd</_BrowserGraphicsNativeFlavor>
-    </PropertyGroup>
-    <ItemGroup>
-      <_BrowserGraphicsNative Include="$(SkiaSharpStaticLibraryPath)/5.0.6/$(_BrowserGraphicsNativeFlavor)/libSkiaSharp.a"
-                              Condition="'$(ShouldIncludeNativeSkiaSharp)' == 'true'" />
-      <_BrowserGraphicsNative Include="$(HarfBuzzSharpStaticLibraryPath)/5.0.6/$(_BrowserGraphicsNativeFlavor)/libHarfBuzzSharp.a;$(HarfBuzzSharpStaticLibraryPath)/5.0.6/$(_BrowserGraphicsNativeFlavor)/libHarfBuzzSharp.wasm.a"
-                              Condition="'$(ShouldIncludeNativeHarfBuzzSharp)' == 'true'" />
-      <NativeFileReference Remove="@(NativeFileReference)"
-               Condition="'%(NativeFileReference.Filename)' == 'libSkiaSharp' or '%(NativeFileReference.Filename)' == 'libHarfBuzzSharp' or '%(NativeFileReference.Filename)' == 'libHarfBuzzSharp.wasm'" />
-      <NativeFileReference Include="@(_BrowserGraphicsNative)" />
-    </ItemGroup>
-    <Error Condition="!Exists('%(_BrowserGraphicsNative.Identity)')"
-           Text="Missing .NET 11 browser graphics archive: %(_BrowserGraphicsNative.Identity)." />
-  </Target>
-
   <Target Name="CleanWebPublishDirectory" BeforeTargets="PrepareForPublish" Condition="'$(PublishDir)' != ''">
     <RemoveDir Directories="$(PublishDir)" />
   </Target>

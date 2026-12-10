@@ -5,6 +5,7 @@
              xmlns:controls="using:LightStudio.LightPlayer.Controls"
              xmlns:conv="using:LightStudio.LightPlayer.Converters"
              xmlns:vm="using:LightStudio.LightPlayer.ViewModels.Pages"
+             xmlns:shell="using:LightStudio.LightPlayer.ViewModels"
              xmlns:views="using:LightStudio.LightPlayer.Views.Pages"
              mc:Ignorable="d"
              d:DesignWidth="860"
@@ -154,20 +155,14 @@
             </Style>
         </Style>
         <!--
-            Touch metrics follow the iOS Settings list: 17-point labels, 52-DIP rows, 26-DIP corners, glyphs on
-            28-DIP colored tiles, and dividers from the label to the trailing inset.
+            Touch metrics follow the iOS Settings list: 17-point labels and glyphs on 28-DIP colored tiles in
+            either layout. The single-pane list has 52-DIP rows in groups with 26-DIP corners and dividers
+            from the label to the trailing inset.
         -->
         <Style Selector=":is(TopLevel).appleTouch controls|MasterDetailView">
             <Setter Property="DetailBackground" Value="{DynamicResource AppGroupedBackgroundBrush}" />
         </Style>
-        <Style Selector=":is(TopLevel).appleTouch ListBox.sectionsList.narrow">
-            <Style Selector="^ ListBoxItem">
-                <Setter Property="Background" Value="{DynamicResource AppGroupedCellBrush}" />
-            </Style>
-            <Style Selector="^ ListBoxItem:disabled">
-                <Setter Property="Background" Value="Transparent" />
-                <Setter Property="Margin" Value="0,16,0,0" />
-            </Style>
+        <Style Selector=":is(TopLevel).appleTouch ListBox.sectionsList">
             <Style Selector="^ TextBlock.sectionHeaderTitle">
                 <Setter Property="FontSize" Value="17" />
                 <Setter Property="LetterSpacing" Value="1" />
@@ -183,6 +178,22 @@
             </Style>
             <Style Selector="^ Path.sectionGlyph">
                 <Setter Property="Fill" Value="White" />
+            </Style>
+            <Style Selector="^ TextBlock.sectionTitle">
+                <Setter Property="FontSize" Value="17" />
+            </Style>
+            <Style Selector="^ Viewbox.sectionIcon">
+                <Setter Property="Width" Value="18" />
+                <Setter Property="Height" Value="18" />
+            </Style>
+        </Style>
+        <Style Selector=":is(TopLevel).appleTouch ListBox.sectionsList.narrow">
+            <Style Selector="^ ListBoxItem">
+                <Setter Property="Background" Value="{DynamicResource AppGroupedCellBrush}" />
+            </Style>
+            <Style Selector="^ ListBoxItem:disabled">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="Margin" Value="0,16,0,0" />
             </Style>
             <Style Selector="^ Viewbox.sectionChevron">
                 <Setter Property="Width" Value="14" />
@@ -208,13 +219,6 @@
                 <Setter Property="MinHeight" Value="52" />
                 <Setter Property="Padding" Value="18,12,20,12" />
             </Style>
-            <Style Selector="^ TextBlock.sectionTitle">
-                <Setter Property="FontSize" Value="17" />
-            </Style>
-            <Style Selector="^ Viewbox.sectionIcon">
-                <Setter Property="Width" Value="18" />
-                <Setter Property="Height" Value="18" />
-            </Style>
             <Style Selector="^ Border.sectionDivider">
                 <Setter Property="Margin" Value="60,0,20,0" />
             </Style>
@@ -225,6 +229,38 @@
         </Style>
         <Style Selector="ListBox.sectionsList ListBoxItem:selected:pointerover /template/ ContentPresenter#PART_ContentPresenter">
             <Setter Property="Background" Value="{DynamicResource AppSelectionBrush}" />
+        </Style>
+        <!--
+            Touch metrics beside an open section: the list reads as an iPadOS sidebar, with 44-DIP rows
+            and capsule selection fills under plain headings.
+        -->
+        <Style Selector=":is(TopLevel).appleTouch ListBox.sectionsList:not(.narrow)">
+            <Style Selector="^ StackPanel.sectionItems">
+                <Setter Property="Margin" Value="16,0,16,16" />
+            </Style>
+            <Style Selector="^ ListBoxItem">
+                <Setter Property="Margin" Value="0" />
+                <Setter Property="CornerRadius" Value="22" />
+            </Style>
+            <Style Selector="^ ListBoxItem:disabled">
+                <Setter Property="Margin" Value="0,12,0,0" />
+            </Style>
+            <Style Selector="^ Grid.sectionHeader">
+                <Setter Property="Margin" Value="16,8,16,6" />
+            </Style>
+            <Style Selector="^ Border.sectionHeaderRule">
+                <Setter Property="IsVisible" Value="False" />
+            </Style>
+            <Style Selector="^ Border.sectionRow">
+                <Setter Property="MinHeight" Value="44" />
+                <Setter Property="Padding" Value="16,8" />
+            </Style>
+            <Style Selector="^ ListBoxItem:pointerover /template/ ContentPresenter#PART_ContentPresenter">
+                <Setter Property="Background" Value="{DynamicResource AppSidebarHoverBrush}" />
+            </Style>
+            <Style Selector="^ ListBoxItem:selected /template/ ContentPresenter#PART_ContentPresenter, ^ ListBoxItem:pressed /template/ ContentPresenter#PART_ContentPresenter">
+                <Setter Property="Background" Value="{DynamicResource AppSidebarSelectionBrush}" />
+            </Style>
         </Style>
     </UserControl.Styles>
     <!--
@@ -240,8 +276,9 @@
         scroll viewer so the scroll bar stays hard against the window edge.
     -->
     <Panel controls:SettingRowPanel.IsNarrowLayout="{Binding IsNarrow}">
-        <controls:MasterDetailView CompactThreshold="680"
-                                   MasterLength="250"
+        <controls:MasterDetailView x:Name="SectionsSplit"
+                                   CompactThreshold="{x:Static shell:ShellViewModel.SettingsTwoPaneWidth}"
+                                   MasterLength="{Binding $parent[views:SettingsPageView].SectionListWidth}"
                                    IsVisible="{Binding !IsSidebarLayout}"
                                    ShowDetailBackButton="{Binding !HasShellBackButton}"
                                    DetailBackCommand="{Binding BackCommand}"

@@ -150,8 +150,10 @@ Client logs appear in the browser console. Server logs are available through
 ## Configuration and maintenance
 
 Settings are read from `/config/lightplayer.json`, or the path in `LIGHTPLAYER_CONFIG`.
-Environment variables override saved settings. To let the terminal UI manage a setting, omit
-its corresponding environment variable from Compose.
+The terminal UI saves that file readable only by the user it runs as, because it holds the
+password hash, so run it as the same user as the server. Environment variables override saved
+settings. To let the terminal UI manage a setting, omit its corresponding environment variable
+from Compose.
 
 Stop the server before using the configuration UI, especially before scanning there: both
 processes write the same library database. Restart to apply saved changes:
@@ -176,6 +178,9 @@ Common settings are:
 | `LIGHTPLAYER_ALLOWED_ORIGINS` | Websites allowed to call the API; comma-separated, default empty. |
 | `LIGHTPLAYER_STATIC_PATH` | Published browser-client folder; default `/app/wwwroot` in the image. An empty value serves only the API. |
 | `LIGHTPLAYER_PROXY_ONLY` | Relay to another Light Media Center server instead of hosting a library; default `false`. |
+
+Switches such as `LIGHTPLAYER_SCAN_ON_STARTUP` take `true`/`false` or `1`/`0`. Apart from
+`LIGHTPLAYER_STATIC_PATH`, a variable that is blank or only whitespace leaves the saved setting in place.
 
 ### Transcoding
 

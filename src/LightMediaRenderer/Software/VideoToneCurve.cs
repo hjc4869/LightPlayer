@@ -51,6 +51,19 @@ internal sealed class VideoToneCurve
             1 + 32 * MathF.Pow(targetPeak / 10000, 1 / 2.4f)],
     };
 
+    /// <summary>The spline adapted to the frame's Dolby Vision or HDR10+ scene metadata, in PQ coordinates.</summary>
+    public static VideoToneCurve SceneAdaptive(VideoFrame frame, bool dolbyVision, float sourcePeak, float targetPeak,
+        VideoSdrToneMappingOptions options) => Spline(
+        NitsToPq(dolbyVision ? PqToNits(frame.DolbyVision.SourceMinimumPq) : 0),
+        NitsToPq(dolbyVision ? PqToNits(frame.DolbyVision.SceneAveragePq) : frame.Hdr10Plus.SceneAverageLuminance),
+        NitsToPq(sourcePeak), NitsToPq(targetPeak), options);
+
+    // FFmpeg can carry local selectors, but libplacebo's global color mapping likewise uses
+    // processing window zero. The remaining windows stay on the frame for diagnostics.
+    public static bool HasAuthoredCurve(Hdr10PlusMetadata metadata) =>
+        metadata.Windows[0] is { ToneMapping: true, AnchorCount: > 0 } &&
+        metadata.TargetedSystemDisplayMaximumLuminance > 0;
+
     public static VideoToneCurve Spline(float sourceMinimum, float sceneAverage, float sourceMaximum,
         float targetMaximum, VideoSdrToneMappingOptions options)
     {
@@ -121,7 +134,9 @@ internal sealed class VideoToneCurve
             float amount = MathF.Pow(Math.Clamp(1 - (outputMaximum - targetedMaximum) /
                 (inputMaximum - targetedMaximum), 0, 1), 1.4f);
             kneeY *= targetedMaximum / MathF.Max(outputMaximum, 1e-6f);
-            kneeY = Mix(kneeX * outputMaximum / inputMaximum, kneeY, amount);
+            float beta = degree * kneeX / MathF.Max(1 - kneeX, 1e-6f);
+            float linearKnee = MathF.Min(kneeX * inputMaximum / MathF.Max(outputMaximum, 1e-6f), beta / (beta + 1));
+            kneeY = Mix(linearKnee, kneeY, amount);
             for (int point = 2; point < degree; point++)
                 control[point] = Mix((float)point / degree, control[point], amount);
             control[1] = Mix(Hdr10PlusIntercept(degree, kneeX, kneeY), control[1], amount);

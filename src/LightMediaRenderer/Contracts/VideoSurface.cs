@@ -124,8 +124,4 @@ public readonly record struct VideoTextureRect(
             ? Whole
             : new VideoTextureRect(scaleX, -scaleY, transform[12], scaleY + transform[13]);
     }
-
-    /// <summary>Whether a window transform turns the picture, which a rectangle cannot carry.</summary>
-    public static bool IsRotated(ReadOnlySpan<float> transform) =>
-        transform.Length >= 16 && (transform[1] != 0 || transform[4] != 0);
 }

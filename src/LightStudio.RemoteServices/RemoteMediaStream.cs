@@ -165,37 +165,6 @@ internal sealed class RemoteMediaStream : Stream
 
     public override bool CanWrite => false;
 
-    internal long BufferedStartOffset
-    {
-        get
-        {
-            var current = Math.Clamp(Interlocked.Read(ref position), 0, length);
-            return current >= length ? length : BlockStart(current);
-        }
-    }
-
-    internal long BufferedEndOffset
-    {
-        get
-        {
-            var current = Math.Clamp(Interlocked.Read(ref position), 0, length);
-            if (current >= length)
-            {
-                return length;
-            }
-
-            var windowStart = BlockStart(current);
-            lock (forwardSync)
-            {
-                return forwardRunning
-                    && forwardOffset >= windowStart
-                    && forwardOffset <= ReadAheadWindowEnd(windowStart)
-                    ? Math.Max(current, forwardOffset)
-                    : current;
-            }
-        }
-    }
-
     public override long Length
     {
         get
@@ -252,8 +221,7 @@ internal sealed class RemoteMediaStream : Stream
                 copied += CopyFromBlock(block, offset, buffer[copied..remaining]);
             }
 
-            position += copied;
-            MoveWindow(position);
+            MoveWindow(Interlocked.Add(ref position, copied));
             return copied;
         }
         finally
@@ -301,8 +269,7 @@ internal sealed class RemoteMediaStream : Stream
                 copied += CopyFromBlock(block, offset, buffer.Span[copied..remaining]);
             }
 
-            position += copied;
-            MoveWindow(position);
+            MoveWindow(Interlocked.Add(ref position, copied));
             return copied;
         }
         finally
@@ -332,7 +299,7 @@ internal sealed class RemoteMediaStream : Stream
                 throw new IOException("Cannot seek before the beginning of the media file.");
             }
 
-            position = target;
+            Interlocked.Exchange(ref position, target);
             MoveWindow(Math.Min(target, length));
             return target;
         }

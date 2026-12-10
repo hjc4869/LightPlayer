@@ -117,14 +117,6 @@ internal static class VideoColorGamut
         });
 
     /// <summary>
-    /// The weights that turn linear RGB in these primaries into luminance, which is the Y row of
-    /// their conversion to XYZ. Used wherever a stage has to know how bright a color is before it
-    /// has been moved to the display's primaries, such as the HLG OOTF and the tone curve.
-    /// </summary>
-    public static (double Red, double Green, double Blue) LumaCoefficients(VideoColorPrimaries primaries) =>
-        ToTarget(primaries).Luma;
-
-    /// <summary>
     /// The 3x3 matrix taking linear light in <paramref name="source"/> to linear light in
     /// <paramref name="target"/>, in row-major order. White points that differ are reconciled with
     /// a Bradford adaptation, so a color that was white in the source stays white in the target.

@@ -18,5 +18,5 @@ public static class AppInfo
     /// D-Bus object path derived from <see cref="AppId"/> (dots replaced by
     /// slashes, leading slash added), as required by <c>org.freedesktop.Application</c>.
     /// </summary>
-    public const string ObjectPath = "/com/lightstudio/LightPlayer";
+    public const string ObjectPath = "/im/hjc/LightPlayer";
 }

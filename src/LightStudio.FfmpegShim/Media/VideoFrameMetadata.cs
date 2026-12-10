@@ -62,6 +62,34 @@ public static unsafe partial class VideoFrameMetadata
         or AVPixelFormat.AV_PIX_FMT_YUVJ422P
         or AVPixelFormat.AV_PIX_FMT_YUVJ444P;
 
+    /// <summary>
+    /// Sets the matrix and range swscale reads a <paramref name="format"/> source with, untagged matrices
+    /// following <see cref="MapColorSpace"/> and untagged gray or J formats being full range. Both tables are
+    /// the source's, because an RGB source round-trips through swscale's internal YUV.
+    /// </summary>
+    internal static int ConfigureScaler(SwsContext* scaler, AVPixelFormat format, AVColorSpace colorSpace,
+        AVColorRange range, int height)
+    {
+        int coefficients = colorSpace switch
+        {
+            AVColorSpace.AVCOL_SPC_FCC => 4,
+            AVColorSpace.AVCOL_SPC_SMPTE240M => 7,
+            _ => MapColorSpace(colorSpace, height) switch
+            {
+                VideoColorSpace.Bt709 => 1,
+                VideoColorSpace.Bt2020 => 9,
+                _ => 5,
+            },
+        };
+        AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(format);
+        bool gray = descriptor != null && descriptor->nb_components <= 2 &&
+            (descriptor->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL)) == 0;
+        bool fullRange = range == AVColorRange.AVCOL_RANGE_JPEG || IsFullRangeFormat(format) ||
+            range == AVColorRange.AVCOL_RANGE_UNSPECIFIED && gray;
+        int* table = sws_getCoefficients(coefficients);
+        return sws_setColorspaceDetails(scaler, table, fullRange ? 1 : 0, table, 1, 0, 1 << 16, 1 << 16);
+    }
+
     /// <summary>Untagged content is left-sited: that is what MPEG-2, H.264 and HEVC mean by silence.</summary>
     public static VideoChromaLocation MapChromaLocation(AVChromaLocation location) => location switch
     {
@@ -224,7 +252,8 @@ public static unsafe partial class VideoFrameMetadata
         AVFrameSideData* contentLight = av_frame_get_side_data(
             input,
             AVFrameSideDataType.AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
-        if (contentLight != null && contentLight->data != null)
+        if (contentLight != null && contentLight->data != null &&
+            contentLight->size >= (nuint)sizeof(AVContentLightMetadata))
         {
             var metadata = (AVContentLightMetadata*)contentLight->data;
             if (metadata->MaxCLL > 0)
@@ -242,7 +271,7 @@ public static unsafe partial class VideoFrameMetadata
         AVFrameSideData* masteringDisplay = av_frame_get_side_data(
             input,
             AVFrameSideDataType.AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
-        return masteringDisplay != null
+        return masteringDisplay != null && masteringDisplay->size >= (nuint)sizeof(AVMasteringDisplayMetadata)
             ? ReadHdrMasteringLuminance((AVMasteringDisplayMetadata*)masteringDisplay->data)
             : null;
     }

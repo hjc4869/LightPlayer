@@ -39,13 +39,13 @@
                              ScalingQuality="{Binding ScalingQuality}"
                              DownscalingQuality="{Binding DownscalingQuality}"
                              PreferHardwareProcessing="{Binding PreferHardwareProcessing}"
-                             ShaderPackageOverride="{Binding ShaderPackageOverride}"
+                             ShaderPackageOverride="{Binding ShaderPackages.ShaderPackageOverride}"
                              EnableHdrPassthrough="{Binding EnableHdrPassthrough}"
                              DisplayPanelBitDepth="{Binding DisplayPanelBitDepth}"
                              ToneMapping="{Binding ToneMapping}"
-                             SubtitleBrightnessMode="{Binding SubtitleBrightnessMode}"
-                             PlainTextSubtitleFontSize="{Binding PlainTextSubtitleFontSize}"
-                             PlainTextSubtitleFontFamily="{Binding PlainTextSubtitleFontFamily}"
+                             SubtitleBrightnessMode="{Binding SubtitleStyle.SubtitleBrightnessMode}"
+                             PlainTextSubtitleFontSize="{Binding SubtitleStyle.PlainTextSubtitleFontSize}"
+                             PlainTextSubtitleFontFamily="{Binding SubtitleStyle.PlainTextSubtitleFontFamily}"
                              Background="Black" />
 
             <!-- A window this small has no room for a deck that is always there, so it comes up

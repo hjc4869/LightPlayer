@@ -5,7 +5,10 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using LightStudio.LightPlayer.Models;
+using LightStudio.Logging;
 
 using Strings = LightStudio.LightPlayer.Strings;
 
@@ -20,11 +23,33 @@ namespace LightStudio.LightPlayer.Services;
 public static class SubtitleCache
 {
     private const string DirectoryName = "Subtitles";
+    private const int MaxExtensionLength = 8;
 
-    /// <summary>Writes a copy for <paramref name="videoPath"/> and returns where it went.</summary>
-    public static string Store(string videoPath, string? fileName, byte[] content)
-        => Store(MediaReference.Local(videoPath), fileName, content);
+    private static readonly object gate = new();
+    private static HashSet<string>? importedKeys;
+    private static bool listing;
+    private static int version;
 
+    /// <summary>Changes whenever an answer of <see cref="HasImports"/> may have: once listed, and on every store or drop.</summary>
+    public static int Version => Volatile.Read(ref version);
+
+    /// <summary>Lists the videos with imports off the calling thread, once, so <see cref="HasImports"/> answers from memory.</summary>
+    public static void Preload()
+    {
+        lock (gate)
+        {
+            if (importedKeys is not null || listing)
+            {
+                return;
+            }
+
+            listing = true;
+        }
+
+        _ = AppErrorReporter.GuardAsync(() => Task.Run(ListImports));
+    }
+
+    /// <summary>Writes a copy for <paramref name="video"/> and returns where it went.</summary>
     public static string Store(MediaReference video, string? fileName, byte[] content)
     {
         ArgumentException.ThrowIfNullOrEmpty(video.Path);
@@ -32,22 +57,44 @@ public static class SubtitleCache
 
         var folder = FolderFor(video);
         Directory.CreateDirectory(folder);
-        var path = Path.Combine(folder, ImportName(fileName));
-        File.WriteAllBytes(path, content);
-        return path;
+        var (name, extension) = ImportName(fileName);
+        for (var copy = 1; ; copy++)
+        {
+            // A second import within the same second is numbered rather than written over the first.
+            var path = Path.Combine(folder, copy == 1 ? name + extension : $"{name}_{copy}{extension}");
+            try
+            {
+                using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+                stream.Write(content);
+                Record(KeyOf(video), imported: true);
+                return path;
+            }
+            catch (IOException) when (File.Exists(path))
+            {
+            }
+        }
     }
 
-    /// <summary>Whether anything has been imported for this video, and so is there to drop.</summary>
-    public static bool HasImports(string? videoPath) =>
-        !string.IsNullOrEmpty(videoPath) && HasImports(MediaReference.Local(videoPath));
+    /// <summary>
+    /// Whether anything has been imported for this video, and so is there to drop. Answered from the listing
+    /// <see cref="Preload"/> starts and the stores and drops made since; false until that listing is in.
+    /// </summary>
+    public static bool HasImports(MediaReference video)
+    {
+        if (string.IsNullOrEmpty(video.Path))
+        {
+            return false;
+        }
 
-    public static bool HasImports(MediaReference video) =>
-        !string.IsNullOrEmpty(video.Path) && Directory.Exists(FolderFor(video));
+        Preload();
+        var key = KeyOf(video);
+        lock (gate)
+        {
+            return importedKeys?.Contains(key) == true;
+        }
+    }
 
     /// <summary>Every copy imported for this video, oldest first (the names carry the moment).</summary>
-    public static IReadOnlyList<string> Imports(string? videoPath)
-        => string.IsNullOrEmpty(videoPath) ? [] : Imports(MediaReference.Local(videoPath));
-
     public static IReadOnlyList<string> Imports(MediaReference video)
     {
         if (string.IsNullOrEmpty(video.Path))
@@ -69,14 +116,6 @@ public static class SubtitleCache
     }
 
     /// <summary>Drops every copy imported for this video.</summary>
-    public static void Clear(string? videoPath)
-    {
-        if (!string.IsNullOrEmpty(videoPath))
-        {
-            Clear(MediaReference.Local(videoPath));
-        }
-    }
-
     public static void Clear(MediaReference video)
     {
         if (string.IsNullOrEmpty(video.Path))
@@ -88,8 +127,68 @@ public static class SubtitleCache
         {
             Directory.Delete(FolderFor(video), recursive: true);
         }
+        catch (DirectoryNotFoundException)
+        {
+        }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            AppLog.Warning("Video.Subtitles", $"Could not clear imported subtitles for {video.Path}.", exception);
+            return;
+        }
+
+        Record(KeyOf(video), imported: false);
+    }
+
+    private static void Record(string key, bool imported)
+    {
+        lock (gate)
+        {
+            if (imported)
+            {
+                importedKeys?.Add(key);
+            }
+            else
+            {
+                importedKeys?.Remove(key);
+            }
+
+            version++;
+        }
+    }
+
+    /// <summary>Lists the import folders, again whenever a store or drop lands while it reads.</summary>
+    private static void ListImports()
+    {
+        while (true)
+        {
+            var seen = Version;
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                var root = Path.Combine(AppPaths.CacheDirectory, DirectoryName);
+                if (Directory.Exists(root))
+                {
+                    foreach (var folder in Directory.EnumerateDirectories(root))
+                    {
+                        keys.Add(Path.GetFileName(folder));
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                AppLog.Warning("Video.Subtitles", "Could not list imported subtitles.", exception);
+            }
+
+            lock (gate)
+            {
+                if (version == seen)
+                {
+                    importedKeys = keys;
+                    listing = false;
+                    version++;
+                    return;
+                }
+            }
         }
     }
 
@@ -106,11 +205,11 @@ public static class SubtitleCache
     /// Names a copy after the moment it was imported rather than after the file it came from: the
     /// picked name may be anything at all, and this is what the subtitle picker goes on to show.
     /// </summary>
-    private static string ImportName(string? fileName)
+    private static (string Name, string Extension) ImportName(string? fileName)
     {
         // Kept, so the loader still has an extension to fall back on when the contents are a tie.
-        var extension = Path.GetExtension(fileName);
-        if (string.IsNullOrEmpty(extension))
+        var extension = Path.GetExtension(fileName) ?? string.Empty;
+        if (extension.Length is < 2 or > MaxExtensionLength || !extension.Skip(1).All(char.IsAsciiLetterOrDigit))
         {
             extension = ".srt";
         }
@@ -119,7 +218,7 @@ public static class SubtitleCache
             CultureInfo.CurrentCulture,
             Strings.Resources.VideoPlayer_SubtitleImportedFormat,
             DateTime.Now.ToString("yyyy-MM-dd HH_mm_ss", CultureInfo.InvariantCulture));
-        return SafeName(label) + extension;
+        return (SafeName(label), extension);
     }
 
     /// <summary>Reduces a label to something every file system will take.</summary>

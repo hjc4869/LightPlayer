@@ -1,6 +1,7 @@
 ﻿using System;
 using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
+using System.Globalization;
 using System.Text.Json.Serialization;
 
 namespace LightStudio.MediaLibraryCore.Database.Entities;
@@ -77,23 +78,11 @@ public class DbMediaFile
     {
         if (StartTime.HasValue)
         {
-            return $"{Path.ToLower()}|{StartTime.Value}|{Duration.TotalMilliseconds}";
+            return string.Create(CultureInfo.InvariantCulture, $"{Path.ToLowerInvariant()}|{StartTime.Value}|{Duration.TotalMilliseconds}");
         }
         else
         {
-            return Path.ToLower();
+            return Path.ToLowerInvariant();
         }
     }
-}
-
-/// <summary>
-/// Playback history entity class
-/// </summary>
-public class DbPlaybackHistory
-{
-    [Key]
-    public int Id { get; set; }
-
-    public int RelatedMediaFileId { get; set; }
-    public DbMediaFile RelatedMediaFile { get; set; }
 }

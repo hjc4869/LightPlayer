@@ -164,6 +164,12 @@ public partial class SettingsPageViewModel : PageViewModelBase, IInPageBackHandl
 
     public BrowserLinkSettingsSectionViewModel? BrowserLink { get; }
 
+    /// <summary>
+    /// Whether the side-by-side layout always has a section open beside the list, in place of the
+    /// placeholder. Set by a host that presents the page as a sheet.
+    /// </summary>
+    public bool OpensSectionBesideList { get; set; }
+
     /// <summary>Clears the selected section, returning to the section list on narrow layouts.</summary>
     public IRelayCommand BackCommand { get; }
 
@@ -213,6 +219,18 @@ public partial class SettingsPageViewModel : PageViewModelBase, IInPageBackHandl
     }
 
     partial void OnIsCompactChanged(bool value) => UpdateTitle();
+
+    /// <summary>
+    /// Opens the first section when the view has laid the list and the section out side by side
+    /// with none open, for hosts that set <see cref="OpensSectionBesideList"/>.
+    /// </summary>
+    public void OpenSectionBesideList()
+    {
+        if (OpensSectionBesideList && !IsSidebarLayout && !IsCompact && SelectedSection is null)
+        {
+            SelectedSection = Sections.FirstOrDefault(section => !section.IsCategory);
+        }
+    }
 
     // A section open in the single-pane layout covers the section list, so the page takes its title.
     private void UpdateTitle()

@@ -37,12 +37,6 @@ internal static class MediaPropertiesBuilder
     /// <summary>Tag values longer than this are elided: some containers store whole documents.</summary>
     private const int MaxTagLength = 512;
 
-    public static async Task<(IReadOnlyList<MediaPropertyItem> Items, string FileName)> BuildAsync(string filePath)
-    {
-        var resolver = new CapturedPlatformMediaResolver(IMultiMediaPlatformIO.Instance);
-        return await BuildAsync(MediaReference.Local(filePath), resolver).ConfigureAwait(true);
-    }
-
     public static async Task<(IReadOnlyList<MediaPropertyItem> Items, string FileName)> BuildAsync(
         MediaReference media,
         IClientMediaResolver mediaResolver)
@@ -55,44 +49,34 @@ internal static class MediaPropertiesBuilder
         }
 
         var platform = await mediaResolver.ResolvePlatformAsync(media).ConfigureAwait(true);
-        MediaInfo? info = null;
-        try
-        {
-            info = await platform.GetMediaInfoAsync(filePath).ConfigureAwait(true);
-        }
-        catch
-        {
-            // Metadata is best-effort; the file properties and the probe below stand on their own.
-        }
-
-        MediaFileProperties? properties = null;
-        try
-        {
-            properties = await platform
-                .GetMediaFilePropertiesAsync(filePath)
-                .ConfigureAwait(true);
-        }
-        catch
-        {
-            // File properties are independently best-effort.
-        }
-
-        MediaProbeReport? probe = null;
-        try
-        {
-            probe = await platform.InspectMediaAsync(filePath).ConfigureAwait(true);
-        }
-        catch
-        {
-            // A server too old to inspect, or a file FFmpeg cannot open, still shows the rest.
-        }
+        // Metadata, file properties, and the container inspection are each best-effort and independent:
+        // a server too old to inspect, or a file FFmpeg cannot open, still shows the rest.
+        Task<MediaInfo?> infoTask = ReadOrDefaultAsync(() => platform.GetMediaInfoAsync(filePath),
+            $"Could not read media metadata for {filePath}.");
+        Task<MediaFileProperties?> propertiesTask = ReadOrDefaultAsync(() => platform.GetMediaFilePropertiesAsync(filePath),
+            $"Could not read file properties for {filePath}.");
+        Task<MediaProbeReport?> probeTask = ReadOrDefaultAsync(() => platform.InspectMediaAsync(filePath),
+            $"Could not inspect the container of {filePath}.");
+        MediaInfo? info = await infoTask.ConfigureAwait(true);
+        MediaFileProperties? properties = await propertiesTask.ConfigureAwait(true);
+        MediaProbeReport? probe = await probeTask.ConfigureAwait(true);
 
         bool isPhoto = MediaContainerFormats.IsImage(properties?.Name ?? filePath);
         AppendGeneral(items, filePath, properties, info, probe, isPhoto);
         if (isPhoto)
         {
-            await AppendPhotoAsync(items, platform, filePath, probe).ConfigureAwait(true);
-            await AppendExifAsync(items, platform, filePath, properties?.Name).ConfigureAwait(true);
+            // Both readers seek from the start and restore the position, so they share one opened file.
+            Task<Stream> photo = OpenAsync(platform, filePath);
+            try
+            {
+                await AppendPhotoAsync(items, platform, filePath, probe, photo).ConfigureAwait(true);
+                await AppendExifAsync(items, photo, filePath, properties?.Name).ConfigureAwait(true);
+            }
+            finally
+            {
+                if (photo.IsCompletedSuccessfully)
+                    await photo.Result.DisposeAsync().ConfigureAwait(true);
+            }
         }
         else
         {
@@ -102,6 +86,22 @@ internal static class MediaPropertiesBuilder
         }
 
         return (items, properties?.Name ?? Path.GetFileName(filePath));
+    }
+
+    private static async Task<Stream> OpenAsync(IMultiMediaPlatformIO platform, string filePath) =>
+        await platform.OpenMediaFileAsync(filePath).ConfigureAwait(false);
+
+    private static async Task<T?> ReadOrDefaultAsync<T>(Func<Task<T>> read, string failure)
+    {
+        try
+        {
+            return await read().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AppLog.Warning("Media.Properties", failure, exception);
+            return default;
+        }
     }
 
     private static void AppendGeneral(
@@ -143,12 +143,12 @@ internal static class MediaPropertiesBuilder
     }
 
     private static async Task AppendPhotoAsync(List<MediaPropertyItem> items, IMultiMediaPlatformIO platform,
-        string filePath, MediaProbeReport? probe)
+        string filePath, MediaProbeReport? probe, Task<Stream> file)
     {
         ImageProbeInfo? photo = null;
         try
         {
-            await using Stream stream = await platform.OpenMediaFileAsync(filePath).ConfigureAwait(true);
+            Stream stream = await file.ConfigureAwait(true);
             var size = await StillImage.ReadContainerPixelSizeAsync(stream).ConfigureAwait(true);
             if (size is { Width: > 0, Height: > 0 })
                 photo = new ImageProbeInfo(size.Width, size.Height, null);
@@ -249,7 +249,7 @@ internal static class MediaPropertiesBuilder
     /// </summary>
     private static async Task AppendExifAsync(
         List<MediaPropertyItem> items,
-        IMultiMediaPlatformIO platform,
+        Task<Stream> file,
         string filePath,
         string? fileName)
     {
@@ -261,7 +261,7 @@ internal static class MediaPropertiesBuilder
         IReadOnlyList<ExifEntry> exif;
         try
         {
-            await using Stream stream = await platform.OpenMediaFileAsync(filePath).ConfigureAwait(true);
+            Stream stream = await file.ConfigureAwait(true);
             exif = await ExifMetadata.ReadAsync(stream).ConfigureAwait(true);
         }
         catch (Exception exception)

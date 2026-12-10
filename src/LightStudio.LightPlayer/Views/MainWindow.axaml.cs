@@ -229,6 +229,11 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        if (themeService is not null)
+        {
+            themeService.ThemesChanged -= ApplyBackdrop;
+        }
+
         DataContextChanged -= OnDataContextChanged;
         if (shell is not null)
         {
@@ -267,6 +272,11 @@ public partial class MainWindow : Window
             return;
         }
 
+        await AppErrorReporter.GuardAsync(() => OpenFilesAsync(shell));
+    }
+
+    private async Task OpenFilesAsync(ShellViewModel shell)
+    {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
             Title = Strings.Resources.Shell_OpenMediaFilesPickerTitle,

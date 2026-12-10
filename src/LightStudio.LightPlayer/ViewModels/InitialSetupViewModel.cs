@@ -2,6 +2,7 @@ using LightMediaRenderer.Avalonia.Audio;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Controls;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -21,11 +22,14 @@ namespace LightStudio.LightPlayer.ViewModels;
 /// This device's folders and any remote library are used together, so setup asks for both in one
 /// library section rather than making the user choose between them.
 /// </remarks>
-public partial class InitialSetupViewModel : ViewModelBase, IShellOverlayHost
+public partial class InitialSetupViewModel : ViewModelBase, IShellOverlayHost, IDisposable
 {
     private readonly IAppSettingsStore settingsStore;
     private readonly ILyricSourceService? lyricSourceService;
+    private readonly CancellationTokenSource offerCancellation = new();
+    private readonly Task defaultFolders = Task.CompletedTask;
     private TaskCompletionSource? overlayClosed;
+    private bool disposed;
 
     /// <summary>
     /// Setup runs before any shell exists, so it hosts the modal dialogs its sections open the same
@@ -64,7 +68,7 @@ public partial class InitialSetupViewModel : ViewModelBase, IShellOverlayHost
         };
         if (PlatformServices.CanManageLibraryFolders)
         {
-            Library.EnsureDefaultFolders();
+            defaultFolders = AppErrorReporter.GuardAsync(Library.EnsureDefaultFoldersAsync);
         }
 
         Preferences = new AppearancePreferencesViewModel(settingsStore, themeService);
@@ -81,7 +85,7 @@ public partial class InitialSetupViewModel : ViewModelBase, IShellOverlayHost
         ContinueCommand = new AsyncRelayCommand(ContinueAsync);
         if (Library.RemoteLibraries is { } remoteLibraries && PlatformServices.WebHostAddress is { Length: > 0 })
         {
-            _ = OfferWebHostLibraryAsync(remoteLibraries);
+            _ = OfferWebHostLibraryAsync(remoteLibraries, offerCancellation.Token);
         }
     }
 
@@ -91,14 +95,16 @@ public partial class InitialSetupViewModel : ViewModelBase, IShellOverlayHost
     /// user had pressed "Add remote library". Closing it skips the step. Hosts that only relay to
     /// servers the user names cannot guess an address, so they are left alone.
     /// </summary>
-    private static async Task OfferWebHostLibraryAsync(RemoteLibrariesSettingsSectionViewModel remoteLibraries)
+    private static async Task OfferWebHostLibraryAsync(
+        RemoteLibrariesSettingsSectionViewModel remoteLibraries,
+        CancellationToken cancellationToken)
     {
         if (PlatformServices.WebHostProbe is { } probe)
         {
             await probe;
         }
 
-        if (PlatformServices.WebHostProxyOnly == false)
+        if (!cancellationToken.IsCancellationRequested && PlatformServices.WebHostProxyOnly == false)
         {
             await remoteLibraries.OpenEditorAsync(null);
         }
@@ -148,6 +154,7 @@ public partial class InitialSetupViewModel : ViewModelBase, IShellOverlayHost
 
     private async Task ContinueAsync()
     {
+        await defaultFolders;
         var settings = PlatformServices.LocalServicesFactory?.Invoke().Settings ?? settingsStore;
         var selectedSources = LyricSources.Where(source => source.IsEnabled).ToArray();
         settings.EnableThirdPartyLyrics = selectedSources.Length > 0;
@@ -165,6 +172,23 @@ public partial class InitialSetupViewModel : ViewModelBase, IShellOverlayHost
 
         settings.InitialSetupCompleted = true;
         SetupCompleted?.Invoke();
+    }
+
+    /// <summary>Releases the sections' subscriptions to app-lifetime services once setup is replaced by the shell.</summary>
+    public void Dispose()
+    {
+        if (disposed)
+        {
+            return;
+        }
+
+        disposed = true;
+        offerCancellation.Cancel();
+        offerCancellation.Dispose();
+        CloseOverlay();
+        Library.RemoteLibraries?.Dispose();
+        Preferences.Dispose();
+        SampleRate.Dispose();
     }
 }
 

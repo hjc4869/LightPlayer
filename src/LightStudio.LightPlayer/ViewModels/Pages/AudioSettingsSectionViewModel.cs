@@ -9,6 +9,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using LightStudio.LightPlayer.Services;
 using LightStudio.LightPlayer.Services.Playback;
+using LightStudio.Logging;
 using Strings = LightStudio.LightPlayer.Strings;
 
 namespace LightStudio.LightPlayer.ViewModels.Pages;
@@ -21,6 +22,7 @@ public partial class AudioSettingsSectionViewModel : SettingsSectionViewModel, I
     private readonly IAudioOutputSettings audioSettings;
     private bool isLoaded;
     private bool disposed;
+    private int refreshVersion;
 
     [ObservableProperty]
     private AudioOutputDeviceInfo? selectedDevice;
@@ -104,17 +106,19 @@ public partial class AudioSettingsSectionViewModel : SettingsSectionViewModel, I
 
     private async Task RefreshDevicesAsync()
     {
+        var version = ++refreshVersion;
         IReadOnlyList<AudioOutputDeviceInfo> devices;
         try
         {
             devices = await Task.Run(audioSettings.GetDevices);
         }
-        catch
+        catch (Exception exception)
         {
+            AppLog.Warning("Audio.Output", "Could not list the audio output devices.", exception);
             devices = [];
         }
 
-        if (disposed)
+        if (disposed || version != refreshVersion)
         {
             return;
         }

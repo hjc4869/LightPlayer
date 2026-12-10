@@ -1,4 +1,6 @@
-﻿namespace LightStudio.MediaLibraryCore.CueIndex
+﻿using System;
+
+namespace LightStudio.MediaLibraryCore.CueIndex
 {
     /// <summary>
     /// Represents an INDEX entry in a CUE track.
@@ -10,6 +12,7 @@
         int m_minutes;
         int m_seconds;
         int m_frames;
+        string m_file;
 
         /// <summary>Gets or sets the index number, clamped to 0-99.</summary>
         public int Number
@@ -95,13 +98,20 @@
             }
         }
 
-        public Index(int number, int minutes, int seconds, int frames)
+        /// <summary>Gets the FILE the index position refers to.</summary>
+        public string File => m_file;
+
+        /// <summary>Gets the index position, truncated to whole milliseconds.</summary>
+        public TimeSpan Time => new TimeSpan(0, 0, m_minutes, m_seconds, m_frames * 40 / 3);
+
+        public Index(int number, int minutes, int seconds, int frames, string file = null)
         {
             m_number = number;
 
             m_minutes = minutes;
             m_seconds = seconds;
             m_frames = frames;
+            m_file = file;
         }
     }
 }

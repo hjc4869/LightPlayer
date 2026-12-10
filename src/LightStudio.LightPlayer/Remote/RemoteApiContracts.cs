@@ -4,7 +4,6 @@ using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LightMediaRenderer.Contracts;
-using LightStudio.LightPlayer.Models;
 using LightStudio.LightPlayer.Services;
 using LightStudio.MediaLibraryCore.Database;
 using LightStudio.MediaLibraryCore.Database.Entities;
@@ -178,31 +177,6 @@ public sealed record RemoteMediaInfo(
     };
 }
 
-public sealed record RemoteHistoryItem(
-    string Title,
-    string Artist,
-    string Album,
-    long DurationMilliseconds,
-    string FilePath,
-    int? StartTimeMs)
-{
-    public static RemoteHistoryItem FromModel(MusicPlaybackItemModel value) => new(
-        value.Title,
-        value.Artist,
-        value.Album,
-        (long)value.Duration.TotalMilliseconds,
-        value.FilePath,
-        value.StartTimeMs);
-
-    public MusicPlaybackItemModel ToModel() => new(
-        Title,
-        Artist,
-        Album,
-        TimeSpan.FromMilliseconds(DurationMilliseconds),
-        FilePath,
-        StartTimeMs);
-}
-
 /// <param name="Cursor">Scan event cursor taken before the scan was requested; its <c>completed</c> event follows it.</param>
 public sealed record RemoteScanStarted(long Cursor);
 
@@ -242,8 +216,6 @@ public sealed record RemoteScanEvents(RemoteScanEvent[] Events, long Cursor);
 [JsonSerializable(typeof(RemoteMediaInfo))]
 [JsonSerializable(typeof(MediaFileProperties))]
 [JsonSerializable(typeof(MediaProbeReport))]
-[JsonSerializable(typeof(RemoteHistoryItem))]
-[JsonSerializable(typeof(RemoteHistoryItem[]))]
 [JsonSerializable(typeof(RemoteScanStarted))]
 [JsonSerializable(typeof(RemoteScanEvent))]
 [JsonSerializable(typeof(RemoteScanEvents))]

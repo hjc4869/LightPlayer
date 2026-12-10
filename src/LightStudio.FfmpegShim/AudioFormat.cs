@@ -10,21 +10,6 @@ namespace LightStudio.FfmpegShim
 
         public int ByteRate => checked((int)SampleRate * BlockAlign);
 
-        public static AudioFormat FromPcmEncodingProperties(PcmEncodingProperties properties)
-        {
-            return new AudioFormat(properties.SampleRate, properties.ChannelCount, properties.BitsPerSample);
-        }
-
-        public PcmEncodingProperties ToPcmEncodingProperties()
-        {
-            return new PcmEncodingProperties
-            {
-                SampleRate = SampleRate,
-                ChannelCount = ChannelCount,
-                BitsPerSample = BitsPerSample
-            };
-        }
-
         public TimeSpan GetDuration(long byteCount)
         {
             return ByteRate == 0

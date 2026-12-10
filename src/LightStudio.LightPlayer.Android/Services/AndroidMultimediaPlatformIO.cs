@@ -98,7 +98,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
                 return File.OpenRead(path);
             }
 
-            var uri = ToDocumentUri(path)
+            using var uri = ToDocumentUri(path)
                 ?? throw new FileNotFoundException($"Invalid content URI: {path}");
 
             // A file descriptor yields a seekable FileStream, which FFmpeg needs for format probing
@@ -122,7 +122,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
 
             try
             {
-                var uri = ToDocumentUri(path);
+                using var uri = ToDocumentUri(path);
                 if (uri is null)
                 {
                     return false;
@@ -130,6 +130,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
 
                 string[] projection = [DocumentsContract.Document.ColumnMimeType];
                 using var cursor = context.ContentResolver!.Query(uri, projection, null, null, null);
+                using var closeCursor = cursor.CloseOnDispose();
                 return cursor?.MoveToFirst() == true
                     && cursor.GetString(0) == DocumentsContract.Document.MimeTypeDir;
             }
@@ -158,7 +159,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
 
             try
             {
-                var uri = ToDocumentUri(path);
+                using var uri = ToDocumentUri(path);
                 if (uri is null)
                 {
                     return null;
@@ -172,6 +173,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
                     DocumentsContract.Document.ColumnLastModified,
                 ];
                 using var cursor = context.ContentResolver!.Query(uri, projection, null, null, null);
+                using var closeCursor = cursor.CloseOnDispose();
                 if (cursor?.MoveToFirst() != true)
                 {
                     return null;
@@ -283,26 +285,34 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
         return Task.Run(() =>
         {
             using var retriever = new MediaMetadataRetriever();
-            SetDataSource(retriever, mediaFilePath);
-
-            string? Read(MetadataKey key) => retriever.ExtractMetadata(key);
-            var durationMs = long.TryParse(Read(MetadataKey.Duration), out var ms) ? ms : 0L;
-
-            return new MediaInfo
+            try
             {
-                Title = Read(MetadataKey.Title) ?? string.Empty,
-                Artist = Read(MetadataKey.Artist) ?? string.Empty,
-                Album = Read(MetadataKey.Album) ?? string.Empty,
-                AlbumArtist = Read(MetadataKey.Albumartist) ?? string.Empty,
-                Composer = Read(MetadataKey.Composer) ?? string.Empty,
-                Date = Read(MetadataKey.Year) ?? string.Empty,
-                Genre = Read(MetadataKey.Genre) ?? string.Empty,
-                DiscNumber = Read(MetadataKey.DiscNumber) ?? string.Empty,
-                TrackNumber = Read(MetadataKey.CdTrackNumber) ?? string.Empty,
-                TotalTracks = Read(MetadataKey.NumTracks) ?? string.Empty,
-                Duration = TimeSpan.FromMilliseconds(durationMs),
-                AllProperties = new Dictionary<string, string>(),
-            };
+                SetDataSource(retriever, mediaFilePath);
+
+                string? Read(MetadataKey key) => retriever.ExtractMetadata(key);
+                var durationMs = long.TryParse(Read(MetadataKey.Duration), out var ms) ? ms : 0L;
+
+                return new MediaInfo
+                {
+                    Title = Read(MetadataKey.Title) ?? string.Empty,
+                    Artist = Read(MetadataKey.Artist) ?? string.Empty,
+                    Album = Read(MetadataKey.Album) ?? string.Empty,
+                    AlbumArtist = Read(MetadataKey.Albumartist) ?? string.Empty,
+                    Composer = Read(MetadataKey.Composer) ?? string.Empty,
+                    Date = Read(MetadataKey.Year) ?? string.Empty,
+                    Genre = Read(MetadataKey.Genre) ?? string.Empty,
+                    DiscNumber = Read(MetadataKey.DiscNumber) ?? string.Empty,
+                    TrackNumber = Read(MetadataKey.CdTrackNumber) ?? string.Empty,
+                    TotalTracks = Read(MetadataKey.NumTracks) ?? string.Empty,
+                    Duration = TimeSpan.FromMilliseconds(durationMs),
+                    AllProperties = new Dictionary<string, string>(),
+                };
+            }
+            finally
+            {
+                // Dispose only drops the JNI reference; release frees the platform retriever and its open file.
+                retriever.Release();
+            }
         });
     }
 
@@ -354,6 +364,10 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
             catch (Exception)
             {
                 return null;
+            }
+            finally
+            {
+                retriever.Release();
             }
         }, cancellationToken).ConfigureAwait(false);
         if (embedded is not null)
@@ -522,6 +536,10 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
         {
             return null;
         }
+        finally
+        {
+            retriever.Release();
+        }
     }
 
     private static byte[]? ExtractFrame(
@@ -646,6 +664,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
             using var nativeAncestor = AndroidUri.Parse(ancestorUri)!;
             using var cursor = context.ContentResolver!.Query(
                 nativeAncestor, [DocumentsContract.Document.ColumnDisplayName], null, null, null);
+            using var closeCursor = cursor.CloseOnDispose();
             if (cursor?.MoveToFirst() != true || cursor.GetString(0) is not { Length: > 0 } name)
             {
                 throw new FileNotFoundException($"Could not read a document on the path to '{path}'.");
@@ -668,7 +687,13 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
             }
 
             var native = AndroidUri.Parse(path);
-            return native?.Scheme == ContentResolver.SchemeContent ? native : null;
+            if (native?.Scheme == ContentResolver.SchemeContent)
+            {
+                return native;
+            }
+
+            native?.Dispose();
+            return null;
         }
 
         if (storagePath.ExternalDocumentId() is { } externalId)
@@ -690,6 +715,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
                 ?? throw new IOException($"Could not address the children of '{currentPath}'.");
             using var cursor = context.ContentResolver!.Query(childrenUri, ChildProjection, null, null, null)
                 ?? throw new IOException($"Could not list storage folder '{currentPath}'.");
+            using var closeCursor = cursor.CloseOnDispose();
             string? childId = null;
             while (cursor.MoveToNext())
             {
@@ -737,6 +763,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
 
         using var uri = AndroidUri.Parse(path)!;
         using var cursor = context.ContentResolver!.Query(uri, ["_data"], null, null, null);
+        using var closeCursor = cursor.CloseOnDispose();
         return cursor?.MoveToFirst() == true ? cursor.GetString(0) : null;
     }
 
@@ -800,7 +827,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
             return;
         }
 
-        var uri = ToDocumentUri(mediaFilePath)
+        using var uri = ToDocumentUri(mediaFilePath)
             ?? throw new FileNotFoundException($"Invalid content URI: {mediaFilePath}");
         retriever.SetDataSource(context, uri);
     }
@@ -811,7 +838,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
         Action<string, string, DateTime, long>? onFile = null)
     {
         var normalizedPath = NormalizePath(path);
-        var uri = ToDocumentUri(normalizedPath);
+        using var uri = ToDocumentUri(normalizedPath);
         if (uri is null)
         {
             throw new DirectoryNotFoundException($"Invalid storage folder: {path}");
@@ -824,6 +851,7 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
             ?? throw new IOException($"Could not address the children of '{path}'.");
         using var cursor = context.ContentResolver!.Query(childrenUri, ChildProjection, null, null, null)
             ?? throw new IOException($"Could not list storage folder '{path}'.");
+        using var closeCursor = cursor.CloseOnDispose();
 
         var names = new HashSet<string>(StringComparer.Ordinal);
         while (cursor.MoveToNext())

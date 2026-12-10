@@ -15,6 +15,9 @@ public interface IShellStateStore
     /// <summary>The persisted now-playing queue, or <c>null</c> when none was saved.</summary>
     PlaybackQueuePersistedState? PlaybackQueue { get; set; }
 
+    /// <summary>The application's own playback volume, or <c>null</c> when none was saved.</summary>
+    double? PlaybackVolume { get; set; }
+
     /// <summary>The persisted desktop main-window placement, or <c>null</c> when none was saved.</summary>
     WindowPlacement? WindowPlacement { get; set; }
 

@@ -91,11 +91,11 @@ internal sealed class StreamSession : IDisposable
     /// <param name="transcode">
     /// Exact tracks the client asked to have re-encoded, or null to send every track as it is.
     /// </param>
-    public static StreamSession Create(
+    public static async Task<StreamSession> CreateAsync(
         string mainPath,
         IReadOnlyList<string> sidecarPaths,
         string revision,
-        Func<string, Stream> openSource,
+        Func<string, Task<Stream>> openSource,
         VideoMediaKind mainMediaKind = VideoMediaKind.File,
         int discTitle = 0,
         RemoteTranscodeRequest? transcode = null,
@@ -111,7 +111,7 @@ internal sealed class StreamSession : IDisposable
         try
         {
             opened.Add(new SourceEntry(
-                OpenMainDemuxer(mainPath, mainMediaKind, discTitle, openSource),
+                await OpenMainDemuxerAsync(mainPath, mainMediaKind, discTitle, openSource).ConfigureAwait(false),
                 mainPath,
                 LiveSourceStamp(mainPath, revision)));
 
@@ -119,7 +119,10 @@ internal sealed class StreamSession : IDisposable
             {
                 try
                 {
-                    opened.Add(new SourceEntry(OpenDemuxer(sidecar, openSource), sidecar, LiveSourceStamp(sidecar, revision)));
+                    opened.Add(new SourceEntry(
+                        await OpenDemuxerAsync(sidecar, openSource).ConfigureAwait(false),
+                        sidecar,
+                        LiveSourceStamp(sidecar, revision)));
                 }
                 catch (Exception exception)
                 {
@@ -383,6 +386,9 @@ internal sealed class StreamSession : IDisposable
         }
     }
 
+    /// <summary>Throws <see cref="ArgumentException"/> unless the IDs name tracks of this media, at least one.</summary>
+    public void ValidateSelection(IReadOnlyList<int>? selectedTrackIds) => ResolveSelection(selectedTrackIds ?? []);
+
     private TrackEntry[] ResolveSelection(IReadOnlyList<int> selectedTrackIds)
     {
         if (selectedTrackIds.Count == 0)
@@ -404,10 +410,10 @@ internal sealed class StreamSession : IDisposable
         return selected.ToArray();
     }
 
-    private static FfmpegDemuxer OpenDemuxer(string path, Func<string, Stream> openSource)
+    private static async Task<FfmpegDemuxer> OpenDemuxerAsync(string path, Func<string, Task<Stream>> openSource)
     {
         AppLog.Information("RemoteApi.Stream", $"Opening indexed media source '{path}'.");
-        Stream stream = openSource(path)
+        Stream stream = await openSource(path).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"'{path}' could not be opened.");
         try
         {
@@ -420,15 +426,15 @@ internal sealed class StreamSession : IDisposable
         }
     }
 
-    private static FfmpegDemuxer OpenMainDemuxer(
+    private static async Task<FfmpegDemuxer> OpenMainDemuxerAsync(
         string path,
         VideoMediaKind mediaKind,
         int discTitle,
-        Func<string, Stream> openSource)
+        Func<string, Task<Stream>> openSource)
     {
         if (mediaKind == VideoMediaKind.File)
         {
-            return OpenDemuxer(path, openSource);
+            return await OpenDemuxerAsync(path, openSource).ConfigureAwait(false);
         }
 
         AppLog.Information("RemoteApi.Stream", $"Opening indexed {mediaKind} source '{path}'.");

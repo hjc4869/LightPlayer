@@ -47,7 +47,7 @@ internal static unsafe class VideoCpuPreview
                     if (row != cachedRow)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        ReadRow(frame, row, r, g, b, alpha);
+                        SampleRow(frame, 0, row, r, g, b, alpha);
                         if (frame.DolbyVision.EnhancementLayerResidual && frame.EnhancementLayer is { } enhancement)
                         {
                             for (int x = 0; x < sourceWidth; x++)
@@ -120,12 +120,6 @@ internal static unsafe class VideoCpuPreview
         }
     }
 
-    private static void ReadRow(VideoFrame frame, int row, Span<float> r, Span<float> g, Span<float> b, Span<float> alpha)
-    {
-        for (int x = 0; x < r.Length; x++)
-            Sample(frame, x, row, out r[x], out g[x], out b[x], out alpha[x]);
-    }
-
     internal static void Sample(VideoFrame frame, float x, float y, out float r, out float g, out float b, out float alpha)
     {
         VideoPlanarLayout layout = frame.Layout;
@@ -160,7 +154,8 @@ internal static unsafe class VideoCpuPreview
         }
         r = Plane(0, x, y, false, 0);
         float shiftX = 1 << layout.ChromaShiftX, shiftY = 1 << layout.ChromaShiftY;
-        (float sitingX, float sitingY) = ChromaSiting(frame.ChromaLocation, shiftX, shiftY);
+        (double chromaX, double chromaY) = layout.ChromaSiting(frame.ChromaLocation);
+        float sitingX = (float)chromaX, sitingY = (float)chromaY;
         float cx = (x + 0.5f) / shiftX + sitingX - 0.5f;
         float cy = (y + 0.5f) / shiftY + sitingY - 0.5f;
         g = Plane(1, cx, cy, true, layout.SwappedChroma ? 1 : 0);
@@ -207,7 +202,8 @@ internal static unsafe class VideoCpuPreview
         int bytes = layout.BytesPerSample, shift = layout.MsbAligned ? 16 - layout.BitDepth : 0;
         float maximum = (1 << layout.BitDepth) - 1;
         float shiftX = 1 << layout.ChromaShiftX, shiftY = 1 << layout.ChromaShiftY;
-        (float sitingX, float sitingY) = ChromaSiting(frame.ChromaLocation, shiftX, shiftY);
+        (double chromaX, double chromaY) = layout.ChromaSiting(frame.ChromaLocation);
+        float sitingX = (float)chromaX, sitingY = (float)chromaY;
         int chromaWidth = layout.ChromaWidth(frame.Width), chromaHeight = layout.ChromaHeight(frame.Height);
         float cy = Math.Clamp((row + 0.5f) / shiftY + sitingY - 0.5f, 0, chromaHeight - 1);
         int top = (int)cy, bottom = Math.Min(top + 1, chromaHeight - 1);
@@ -241,18 +237,5 @@ internal static unsafe class VideoCpuPreview
 
         float Read(byte* address, int index) =>
             bytes == 1 ? address[index] / 255f : (((ushort*)address)[index] >> shift) / maximum;
-    }
-
-    private static (float X, float Y) ChromaSiting(VideoChromaLocation location, float shiftX, float shiftY)
-    {
-        float x = location is VideoChromaLocation.Left or VideoChromaLocation.TopLeft or VideoChromaLocation.BottomLeft
-            ? (shiftX - 1) / (2 * shiftX) : 0;
-        float y = location switch
-        {
-            VideoChromaLocation.TopLeft or VideoChromaLocation.Top => (shiftY - 1) / (2 * shiftY),
-            VideoChromaLocation.BottomLeft or VideoChromaLocation.Bottom => -(shiftY - 1) / (2 * shiftY),
-            _ => 0,
-        };
-        return (x, y);
     }
 }

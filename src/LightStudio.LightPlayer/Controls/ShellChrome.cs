@@ -43,6 +43,12 @@ public static class ShellChrome
     public static readonly AttachedProperty<Thickness> ScrollUnderInsetsProperty =
         AvaloniaProperty.RegisterAttached<Control, Thickness>("ScrollUnderInsets", typeof(ShellChrome));
 
+    /// <summary>
+    /// Marks content that follows sideways touch drags itself, which the shell's back swipe leaves to it.
+    /// </summary>
+    public static readonly AttachedProperty<bool> OwnsSidewaysDragProperty =
+        AvaloniaProperty.RegisterAttached<Control, bool>("OwnsSidewaysDrag", typeof(ShellChrome));
+
     private static readonly ConditionalWeakTable<Control, ScrollUnderHost> Hosts = new();
 
     static ShellChrome()
@@ -50,6 +56,10 @@ public static class ShellChrome
         ScrollUnderInsetsProperty.Changed.AddClassHandler<Control>(static (host, _) =>
             Hosts.GetValue(host, static control => new ScrollUnderHost(control)).Update());
     }
+
+    public static bool GetOwnsSidewaysDrag(Control control) => control.GetValue(OwnsSidewaysDragProperty);
+
+    public static void SetOwnsSidewaysDrag(Control control, bool value) => control.SetValue(OwnsSidewaysDragProperty, value);
 
     public static Thickness GetWindowControlsInset(Control control) => control.GetValue(WindowControlsInsetProperty);
 

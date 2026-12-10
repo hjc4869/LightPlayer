@@ -132,9 +132,6 @@ public interface IUnifiedVideoLibraryQueryService
         LibrarySourceId sourceId, string folderPath, CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<Sourced<DbImageFile>>>([]);
 
-    Task<GroupedLibraryQuery<Sourced<DbVideoFile>>> GetGroupedVideosAsync(
-        LibraryViewSettings settings, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-
     Task<UnifiedPage<Sourced<DbVideoFile>>> GetVideosPageAsync(
         PageRequest request,
         CancellationToken cancellationToken = default);

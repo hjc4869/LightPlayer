@@ -45,7 +45,7 @@ public sealed class DemuxerPump : IDisposable
 
     public bool IsFaulted => faulted;
 
-    /// <summary>The last read found nothing yet from a source that is still live.</summary>
+    /// <summary>The last read found nothing yet from a source that is still live, or has to be retried.</summary>
     public bool IsWaitingForSource { get; private set; }
 
     /// <summary>Routes <paramref name="streamIndex"/> to <paramref name="link"/>, or stops reading it.</summary>
@@ -158,7 +158,8 @@ public sealed class DemuxerPump : IDisposable
             return PumpResult.Finished;
         }
 
-        IsWaitingForSource = status == PacketReadStatus.WouldBlock;
+        // A recoverable read is FFmpeg's EAGAIN, so it waits like a live source rather than spinning.
+        IsWaitingForSource = status is PacketReadStatus.WouldBlock or PacketReadStatus.Recoverable;
 
         switch (status)
         {
@@ -181,7 +182,7 @@ public sealed class DemuxerPump : IDisposable
             case PacketReadStatus.Recoverable:
                 next.Recycle();
                 Interlocked.Increment(ref recoverableErrors);
-                return PumpResult.Progressed;
+                return PumpResult.Idle;
 
             case PacketReadStatus.WouldBlock:
                 next.Recycle();

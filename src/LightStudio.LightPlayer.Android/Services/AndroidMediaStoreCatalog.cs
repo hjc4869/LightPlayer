@@ -204,6 +204,7 @@ internal sealed class AndroidMediaStoreCatalog : ISystemLibraryCatalog
                 "is_pending = 0 AND is_trashed = 0" + (selection is null ? string.Empty : $" AND ({selection})"),
                 null, "_id ASC", signal)
                 ?? throw new IOException($"The system media library could not query {collection}.");
+            using var closeCursor = cursor.CloseOnDispose();
             var row = new MediaRow(cursor, projection);
             while (cursor.MoveToNext())
             {

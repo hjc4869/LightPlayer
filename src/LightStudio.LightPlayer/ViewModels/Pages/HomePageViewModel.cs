@@ -750,6 +750,7 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
         }
         catch (Exception exception)
         {
+            AppLog.Warning("Library.Query", "Could not load the album picks.", exception);
             failures.Add(new UnifiedSourceFailure(
                 LibrarySourceId.Local,
                 Localized(nameof(Strings.Resources.Nav_Albums), "Albums"),
@@ -844,6 +845,7 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 // An album whose tracks cannot be read drops out of the session; the rest still plays.
+                AppLog.Warning("Library.Query", $"Could not read the tracks of {picks[i].Album}.", exception);
             }
 
             if (cancellationToken.IsCancellationRequested)
@@ -871,6 +873,7 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             // Same as playing a pick: leave the queue untouched when the album cannot be read.
+            AppLog.Warning("Library.Query", $"Could not read the tracks of {pick.Album}.", exception);
         }
     }
 
@@ -1090,6 +1093,7 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             // The folder can no longer be listed; the video is still there to open on its own.
+            AppLog.Warning("Library.Query", $"Could not list the folder of {video.Value.Path}.", exception);
         }
 
         var indexed = siblings.FirstOrDefault(candidate => string.Equals(
@@ -1204,7 +1208,7 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
                     tile));
             }
 
-            var photos = SpotlightPhotos(VideoSourceNames());
+            var photos = await SpotlightPhotosAsync(VideoSourceNames(), cancellationToken);
             foreach (var photo in photos)
             {
                 var tile = VideoTileModel.ForPhoto(photo);
@@ -1263,8 +1267,9 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
         return (artwork?.Cover, artwork?.Backdrop);
     }
 
-    private IReadOnlyList<PhotoFileReference> SpotlightPhotos(
-        IReadOnlyDictionary<LibrarySourceId, string> sources)
+    private async Task<IReadOnlyList<PhotoFileReference>> SpotlightPhotosAsync(
+        IReadOnlyDictionary<LibrarySourceId, string> sources,
+        CancellationToken cancellationToken)
     {
         var services = media!;
         if (services.Callbacks.OpenPhoto is null || services.History is null)
@@ -1283,7 +1288,7 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
             // A picture that has left the disk since it was opened has nothing left to show.
             if (entry.Kind == VideoHistoryEntryKind.Photo &&
                 sources.ContainsKey(entry.Source) &&
-                services.Photos.Describe(entry.Source, entry.Path) is { } photo)
+                await services.Photos.DescribeAsync(entry.Source, entry.Path, cancellationToken) is { } photo)
             {
                 photos.Add(photo);
             }

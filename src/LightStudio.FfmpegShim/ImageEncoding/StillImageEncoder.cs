@@ -32,33 +32,54 @@ public static unsafe class StillImageEncoder
     {
         ArgumentNullException.ThrowIfNull(encoder);
         ArgumentNullException.ThrowIfNull(picture);
+        using EncoderDevice? device = encoder.Hardware is null ? null : new EncoderDevice(encoder);
+        return Encode(encoder, picture, settings, device);
+    }
+
+    /// <summary>Encodes with an already opened device, which hardware encoders need.</summary>
+    internal static byte[] Encode(StillImageEncoderInfo encoder, StillPicture picture, StillEncodeSettings settings,
+        EncoderDevice? device)
+    {
         if (encoder.Hardware is null)
             return EncodeCore(encoder, picture, SoftwareOptions(encoder, settings), settings, null, constantQuality: true);
 
-        AVBufferRef* device = FfmpegTranscodeCapabilities.TryCreateDevice(encoder.Hardware.DeviceType, null);
-        if (device == null)
-            throw new NotSupportedException($"The {encoder.DisplayName} device is unavailable.");
-        try
+        ArgumentNullException.ThrowIfNull(device);
+        if (HardwareOptions(encoder, settings) is { } options)
         {
-            if (HardwareOptions(encoder, settings) is { } options)
+            try
             {
-                try
-                {
-                    return EncodeCore(encoder, picture, options, settings, device, constantQuality: true);
-                }
-                catch (FfmpegException exception)
-                {
-                    // Constant-quality modes depend on the driver; a target size works everywhere.
-                    AppLog.Warning("FFmpeg.StillEncode",
-                        $"{encoder.Name} rejected constant-quality encoding; retrying with a bit rate.", exception);
-                }
+                return EncodeCore(encoder, picture, options, settings, device.Reference, constantQuality: true);
             }
-
-            return EncodeCore(encoder, picture, [], settings, device, constantQuality: false);
+            catch (FfmpegException exception)
+            {
+                // Constant-quality modes depend on the driver; a target size works everywhere.
+                AppLog.Warning("FFmpeg.StillEncode",
+                    $"{encoder.Name} rejected constant-quality encoding; retrying with a bit rate.", exception);
+            }
         }
-        finally
+
+        return EncodeCore(encoder, picture, [], settings, device.Reference, constantQuality: false);
+    }
+
+    /// <summary>A hardware encoder's device, which the pictures of one file share.</summary>
+    internal sealed class EncoderDevice : IDisposable
+    {
+        private AVBufferRef* device;
+
+        internal EncoderDevice(StillImageEncoderInfo encoder)
         {
-            av_buffer_unref(&device);
+            device = FfmpegTranscodeCapabilities.TryCreateDevice(encoder.Hardware!.DeviceType, null);
+            if (device == null)
+                throw new NotSupportedException($"The {encoder.DisplayName} device is unavailable.");
+        }
+
+        internal AVBufferRef* Reference => device != null ? device : throw new ObjectDisposedException(nameof(EncoderDevice));
+
+        public void Dispose()
+        {
+            AVBufferRef* released = device;
+            device = null;
+            av_buffer_unref(&released);
         }
     }
 
@@ -107,6 +128,8 @@ public static unsafe class StillImageEncoder
             FfmpegError.ThrowIfError(avcodec_open2(context, codec, &dictionary), $"Opening {info.Name}");
 
             packet = av_packet_alloc();
+            if (packet == null)
+                throw new OutOfMemoryException();
             using var output = new MemoryStream();
             AVFrame* frame = upload != null ? upload : source;
             frame->pts = 0;
@@ -155,6 +178,8 @@ public static unsafe class StillImageEncoder
             context->hw_frames_ctx = av_buffer_ref(frames);
 
             AVFrame* uploaded = av_frame_alloc();
+            if (uploaded == null)
+                throw new OutOfMemoryException();
             try
             {
                 FfmpegError.ThrowIfError(av_hwframe_get_buffer(frames, uploaded, 0), "av_hwframe_get_buffer");

@@ -3,10 +3,10 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
 
     <Flatpak Condition="'$(Flatpak)' == ''">false</Flatpak>
-    <LightStudioFfmpegVersion Condition="'$(LightStudioFfmpegVersion)' == ''">9.0.2.2</LightStudioFfmpegVersion>
-    <AvaloniaVersion>12.1.6</AvaloniaVersion>
-    <AvaloniaForkVersion>12.1.7-custom.35</AvaloniaForkVersion>
-    <AvaloniaForkSha256>be9fa6c2bd5cab5de34dd7fbfee37aac508cf8a55d713611e684606e73ba5e78</AvaloniaForkSha256>
+    <LightStudioFfmpegVersion Condition="'$(LightStudioFfmpegVersion)' == ''">9.1.0.1</LightStudioFfmpegVersion>
+    <AvaloniaVersion>12.2.1</AvaloniaVersion>
+    <AvaloniaForkVersion>12.2.2-custom.40</AvaloniaForkVersion>
+    <AvaloniaForkSha256>834f94409ecaf8db78069b6180e7e9ed0c5cf90a19c07d2959960d556d053f76</AvaloniaForkSha256>
     <AvaloniaPlatformVersion Condition="'$(UseAvaloniaFork)' == 'true'">$(AvaloniaForkVersion)</AvaloniaPlatformVersion>
     <AvaloniaPlatformVersion Condition="'$(UseAvaloniaFork)' != 'true'">$(AvaloniaVersion)</AvaloniaPlatformVersion>
   </PropertyGroup>
@@ -29,20 +29,25 @@
     <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
     <PackageVersion Include="Net.Codecrete.QrCodeGenerator" Version="3.1.0" />
     <!-- Must match the SkiaSharp/HarfBuzzSharp that Avalonia.Skia $(AvaloniaVersion) binds to. -->
-    <PackageVersion Include="SkiaSharp" Version="4.153.1" />
-    <PackageVersion Include="SkiaSharp.NativeAssets.Linux" Version="4.153.1" />
-    <PackageVersion Include="SkiaSharp.NativeAssets.WebAssembly" Version="4.153.1" />
-    <PackageVersion Include="HarfBuzzSharp" Version="14.2.1.301" />
-    <PackageVersion Include="HarfBuzzSharp.NativeAssets.Linux" Version="14.2.1.301" />
-    <PackageVersion Include="HarfBuzzSharp.NativeAssets.WebAssembly" Version="14.2.1.301" />
-    <PackageVersion Include="LightStudio.AvaloniaStatic" Version="12.1.4" />
+    <PackageVersion Include="SkiaSharp" Version="4.159.0" />
+    <PackageVersion Include="SkiaSharp.NativeAssets.Linux" Version="4.159.0" />
+    <PackageVersion Include="SkiaSharp.NativeAssets.WebAssembly" Version="4.159.0" />
+    <PackageVersion Include="HarfBuzzSharp" Version="15.0.0.100" />
+    <PackageVersion Include="HarfBuzzSharp.NativeAssets.Linux" Version="15.0.0.100" />
+    <PackageVersion Include="HarfBuzzSharp.NativeAssets.WebAssembly" Version="15.0.0.100" />
+    <PackageVersion Include="LightStudio.AvaloniaStatic" Version="12.2.1" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageVersion Include="LightStudio.Ffmpeg" Version="$(LightStudioFfmpegVersion)" />
     <PackageVersion Include="LightStudio.Fonts" Version="1.0.0" />
     <PackageVersion Include="LightStudio.GeoNames" Version="1.0.0" />
-    <PackageVersion Include="LightStudio.Photos" Version="1.0.0" />
+    <PackageVersion Include="LightStudio.Photos" Version="1.0.1" />
+  </ItemGroup>
+
+  <!-- Build-time C bindings for every project (target selection, binding generation, and native link inputs). -->
+  <ItemGroup>
+    <GlobalPackageReference Include="LightStudio.NativeBindings" Version="1.0.0" />
   </ItemGroup>
 
   <!-- Audio backends -->
@@ -69,13 +74,10 @@
 
   <!-- Microsoft.Extensions.* -->
   <ItemGroup>
-    <PackageVersion Include="Microsoft.Extensions.Caching.Memory" Version="10.0.9" />
     <PackageVersion Include="Microsoft.Extensions.Configuration" Version="10.0.9" />
     <PackageVersion Include="Microsoft.Extensions.Configuration.Abstractions" Version="10.0.9" />
     <PackageVersion Include="Microsoft.Extensions.Configuration.EnvironmentVariables" Version="10.0.9" />
     <PackageVersion Include="Microsoft.Extensions.Logging" Version="10.0.9" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.Debug" Version="10.0.9" />
-    <PackageVersion Include="Microsoft.Extensions.Logging.TraceSource" Version="10.0.9" />
   </ItemGroup>
 
   <!-- Platform integration -->
@@ -97,9 +99,9 @@
     <GitHubNuGetAsset Include="Avalonia-NuGet-$(AvaloniaForkVersion).zip" Condition="'$(UseAvaloniaFork)' == 'true'"
                      Url="https://github.com/hjc4869/Avalonia/releases/download/$(AvaloniaForkVersion)/Avalonia-NuGet-$(AvaloniaForkVersion).zip"
                      Sha256="$(AvaloniaForkSha256)" />
-    <GitHubNuGetAsset Include="LightStudio.AvaloniaStatic.12.1.4.nupkg"
-                     Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/avalonia-static-v12.1.4/LightStudio.AvaloniaStatic.12.1.4.nupkg"
-                     Sha256="3e46882ec65d504daa78ad8cdcbb80159774cbd32891c55ed1dd0007f753626e" />
+    <GitHubNuGetAsset Include="LightStudio.AvaloniaStatic.12.2.1.nupkg"
+                     Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/avalonia-static-v12.2.1/LightStudio.AvaloniaStatic.12.2.1.nupkg"
+                     Sha256="379d2c8c37f8fcc2d5cb2810949e2621732b6790aa39f99a623f02a7668ab948" />
     <GitHubNuGetAsset Include="LightStudio.WebGPU.156.0.0.nupkg"
                      Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/webgpu-v156.0.0/LightStudio.WebGPU.156.0.0.nupkg"
                      Sha256="f210ff8f7ece16efb0a8d99d52f152c659901347439cafa53ec2f698d2b8d663" />
@@ -114,10 +116,13 @@
                      Sha256="7bcd692380ce09a3340d6c40b98c253a9af73b9090472ef546a8276d66037968" />
     <GitHubNuGetAsset Include="LightStudio.Ffmpeg.$(LightStudioFfmpegVersion).nupkg"
                      Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/ffmpeg-v$(LightStudioFfmpegVersion)/LightStudio.Ffmpeg.$(LightStudioFfmpegVersion).nupkg"
-                     Sha256="d01aa095cf6647ca97d0a179407d4b85ff940f9caec925d898b798c9e5432c72" />
-    <GitHubNuGetAsset Include="LightStudio.Photos.1.0.0.nupkg"
-                     Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/photos-v1.0.0/LightStudio.Photos.1.0.0.nupkg"
-                     Sha256="3136ce572ed7f48c231e5a3b2a23993db6d340bd336d29ddcaa5c1974b6f489a" />
+                     Sha256="0122aa51e943031f05b21796808b2a22c81ef04192a7fda1f81561542964f3e2" />
+    <GitHubNuGetAsset Include="LightStudio.Photos.1.0.1.nupkg"
+                     Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/photos-v1.0.1/LightStudio.Photos.1.0.1.nupkg"
+                     Sha256="3d33a51a5eb1b555d9203677110f78545634778a1019dc0923f00630638fb4b9" />
+    <GitHubNuGetAsset Include="LightStudio.NativeBindings.1.0.0.nupkg"
+                     Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/native-bindings-v1.0.0/LightStudio.NativeBindings.1.0.0.nupkg"
+                     Sha256="3e90daab38ca9c87681a47565d1cedc4a1ed1cd8def84c5baaa4cead3a2448f4" />
     <GitHubNuGetAsset Include="LightStudio.sqlite-vec.0.1.9.nupkg"
                      Url="https://github.com/hjc4869/LightPlayer-Packages/releases/download/sqlite-vec-v0.1.9/LightStudio.sqlite-vec.0.1.9.nupkg"
                      Sha256="fed9f65a3d0fdb967fc387ccbaefc2ce44aa5d268a51bc397bb3e00b3c85ba5a" />

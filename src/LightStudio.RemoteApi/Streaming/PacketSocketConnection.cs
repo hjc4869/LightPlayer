@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Net.WebSockets;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using System.Threading;
@@ -34,10 +35,14 @@ internal sealed class PacketSocketConnection : IDisposable
     /// </summary>
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>How long an ending run may take before its socket is aborted to release a stalled send.</summary>
+    private static readonly TimeSpan RunStopTimeout = TimeSpan.FromSeconds(5);
+
     private readonly long requestId;
     private readonly WebSocket socket;
     private readonly Func<RemoteStreamHello, Task<StreamSession>> openSession;
     private readonly Func<string?, bool> isAuthorized;
+    private readonly Action abortConnection;
     private readonly CancellationTokenSource lifetime = new();
     private readonly PacketSocketReader reader;
     private readonly PacketSocketWriter writer;
@@ -51,12 +56,14 @@ internal sealed class PacketSocketConnection : IDisposable
         long requestId,
         WebSocket socket,
         Func<RemoteStreamHello, Task<StreamSession>> openSession,
-        Func<string?, bool> isAuthorized)
+        Func<string?, bool> isAuthorized,
+        Action abortConnection)
     {
         this.requestId = requestId;
         this.socket = socket;
         this.openSession = openSession;
         this.isAuthorized = isAuthorized;
+        this.abortConnection = abortConnection;
         reader = new PacketSocketReader(socket, PacketStreamProtocol.MaximumRequestSize);
 
         // The writer outlives every run, so it takes the socket's lifetime rather than a run's:
@@ -70,6 +77,8 @@ internal sealed class PacketSocketConnection : IDisposable
         using var stopping = cancellationToken.Register(
             static state => ((CancellationTokenSource)state!).Cancel(),
             lifetime);
+        Exception? failure = null;
+        var aborted = false;
         try
         {
             if (!await OpeningMessageAsync(cancellationToken).ConfigureAwait(false))
@@ -93,26 +102,33 @@ internal sealed class PacketSocketConnection : IDisposable
             AppLog.Information(
                 "RemoteApi.Socket",
                 $"#{requestId} packet socket ended without a closing handshake: {exception.Message}");
+            aborted = true;
         }
         catch (Exception exception)
         {
             AppLog.Error("RemoteApi.Socket", $"#{requestId} packet socket failed.", exception);
+            failure = exception;
+        }
+
+        // The run is over before anything else is sent: a socket allows one sender at a time.
+        await EndRunAsync(aborted).ConfigureAwait(false);
+        if (failure is not null)
+        {
             try
             {
                 await writer.WriteErrorAsync(
-                    exception is RemoteStreamNegotiationException negotiation ? negotiation.Code : "stream_failed",
-                    exception.Message)
+                    failure is RemoteStreamNegotiationException negotiation ? negotiation.Code : "stream_failed",
+                    failure.Message)
                     .ConfigureAwait(false);
             }
-            catch
+            catch (Exception exception) when (exception is WebSocketException or OperationCanceledException)
             {
             }
 
-            await TryCloseAsync(WebSocketCloseStatus.InternalServerError, exception.Message).ConfigureAwait(false);
+            await TryCloseAsync(WebSocketCloseStatus.InternalServerError, failure.Message).ConfigureAwait(false);
             return;
         }
 
-        await StopRunAsync().ConfigureAwait(false);
         await TryCloseAsync(WebSocketCloseStatus.NormalClosure, "Done.").ConfigureAwait(false);
         AppLog.Information("RemoteApi.Socket", $"#{requestId} packet socket closed.");
     }
@@ -251,6 +267,42 @@ internal sealed class PacketSocketConnection : IDisposable
         }
     }
 
+    /// <summary>
+    /// Ends the run for good. A send stalled on an unresponsive peer does not observe cancellation,
+    /// so the socket is aborted to release it rather than leaving the run, and its slot, held.
+    /// </summary>
+    private async Task EndRunAsync(bool abort)
+    {
+        runLifetime?.Cancel();
+        if (!abort)
+        {
+            try
+            {
+                await runTask.WaitAsync(RunStopTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                AppLog.Warning("RemoteApi.Socket", $"#{requestId} packet run did not stop; aborting the socket.");
+                abort = true;
+            }
+        }
+
+        if (abort)
+        {
+            lifetime.Cancel();
+            Abort();
+        }
+
+        await StopRunAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>An HTTP listener may leave a stalled send pending after the WebSocket aborts, so the connection goes too.</summary>
+    private void Abort()
+    {
+        socket.Abort();
+        abortConnection();
+    }
+
     private async Task StopRunAsync()
     {
         runLifetime?.Cancel();
@@ -275,9 +327,25 @@ internal sealed class PacketSocketConnection : IDisposable
         }
     }
 
-    /// <summary>A close reason is capped at 123 bytes on the wire.</summary>
-    private static string Truncate(string description) =>
-        description.Length <= 100 ? description : description[..100];
+    /// <summary>A close reason is capped at 123 UTF-8 bytes on the wire.</summary>
+    private static string Truncate(string description)
+    {
+        const int MaximumBytes = 123;
+        int bytes = 0;
+        int length = 0;
+        foreach (Rune rune in description.EnumerateRunes())
+        {
+            bytes += rune.Utf8SequenceLength;
+            if (bytes > MaximumBytes)
+            {
+                return description[..length];
+            }
+
+            length += rune.Utf16SequenceLength;
+        }
+
+        return description;
+    }
 
     private static string DescribeTranscode(RemoteTranscodeRequest? transcode) =>
         transcode?.Tracks is not { Length: > 0 } tracks
@@ -302,12 +370,11 @@ internal sealed class PacketSocketConnection : IDisposable
         disposed = true;
         lifetime.Cancel();
         runLifetime?.Cancel();
-        try
+        if (!runTask.IsCompleted)
         {
-            runTask.Wait(TimeSpan.FromSeconds(5));
-        }
-        catch
-        {
+            // A run still reading holds the session's native containers, so they must outlive it.
+            Abort();
+            runTask.GetAwaiter().GetResult();
         }
 
         runLifetime?.Dispose();

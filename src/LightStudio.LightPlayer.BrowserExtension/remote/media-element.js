@@ -137,6 +137,8 @@
       this.presentedFrames = 0;
       this.playedList = [];
       this.playedSegment = null;
+      // While an adopted source waits for the application: the readyState the element holds.
+      this.adopting = false;
     }
 
     // ---- helpers ----
@@ -479,6 +481,7 @@
     // ---- loading ----
 
     load() {
+      this.adopting = false;
       const hadDuration = !Number.isNaN(this.duration);
       if (this.networkState === NETWORK_LOADING || this.networkState === NETWORK_IDLE) this.queue(['abort']);
       if (this.networkState !== NETWORK_EMPTY) {
@@ -567,6 +570,41 @@
       this.invalidateBuffered();
       this.session.openSource(this);
       return true;
+    }
+
+    // Continues a source that another sink played so far, such as the page's native element: the
+    // element keeps its position, play state and metadata, and the application starts at
+    // `fields.time`. Until the application can play there, the element holds its picture: its
+    // readyState stays at most HAVE_CURRENT_DATA, and the position, seeking and ended state the
+    // application reports meanwhile are not taken as changes.
+    adopt(mediaSource, url, fields) {
+      this.mediaSource = mediaSource;
+      this.currentSrc = url;
+      this.networkState = mediaSource.readyState === 'ended' ? NETWORK_IDLE : NETWORK_LOADING;
+      this.error = null;
+      this.paused = fields.paused;
+      this.playbackRate = fields.playbackRate;
+      this.defaultPlaybackRate = fields.defaultPlaybackRate;
+      this.volume = fields.volume;
+      this.muted = fields.muted;
+      this.readyState = Math.max(HAVE_METADATA, Math.min(fields.readyState | 0, HAVE_ENOUGH_DATA));
+      this.loadedData = this.readyState >= HAVE_CURRENT_DATA;
+      this.videoWidth = fields.videoWidth | 0;
+      this.videoHeight = fields.videoHeight | 0;
+      this.ended = fields.ended;
+      this.endPending = false;
+      this.appSeeking = false;
+      this.seeking = fields.seeking;
+      this.seekTarget = fields.time;
+      this.defaultStart = 0;
+      this.canAutoplay = false;
+      this.adopting = fields.seeking ? HAVE_METADATA : Math.min(this.readyState, HAVE_CURRENT_DATA);
+      this.st = snapshot(fields.time, fields.paused, fields.playbackRate, fields.volume, fields.muted);
+      this.st.readyState = this.readyState;
+      this.baseline = { paused: fields.paused, rate: fields.playbackRate, volume: fields.volume, muted: fields.muted };
+      this.invalidateBuffered();
+      this.session.openAdopted(this, fields.time);
+      this.updateTimer();
     }
 
     // Values the application starts the source with; later `state` messages are compared to them.
@@ -693,6 +731,19 @@
       } else if (this.paused && ack < this.own.paused) {
         next.time = prev.time;
         next.at = prev.at;
+      }
+      if (this.adopting !== false) {
+        if (!seekOwned && !next.seeking && (next.readyState >= HAVE_FUTURE_DATA || next.ended)) {
+          this.adopting = false;
+        } else {
+          if (!seekOwned) {
+            next.time = prev.time;
+            next.at = t;
+            next.seeking = this.seeking;
+            next.ended = prev.ended;
+          }
+          next.readyState = this.adopting;
+        }
       }
 
       const oldRs = this.readyState;

@@ -33,6 +33,9 @@ internal sealed class LibraryScanTab : View
     /// <summary>Writes the pending edits of every page into the configuration, or returns why it cannot.</summary>
     public Func<string?>? PrepareConfiguration { get; set; }
 
+    /// <summary>Whether a scan is still writing the library, which leaving now would cut short.</summary>
+    public bool IsScanning => scanning;
+
     public LibraryScanTab(IApplication app, ServerConfiguration config)
     {
         this.app = app;

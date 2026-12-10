@@ -7,8 +7,9 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Restore uses this project's own selection; heads that select a package runtime themselves reference the package directly. -->
-    <PackageReference Include="LightStudio.Ffmpeg" GeneratePathProperty="true" Condition="'$(UseFfmpegPackage)' == 'true'" />
+    <!-- Restore sees only this project's own runtime; heads that select another package runtime reference the package directly. -->
+    <PackageReference Include="LightStudio.Ffmpeg" GeneratePathProperty="true"
+                      Condition="('$(RuntimeIdentifier)' != '' and !$(RuntimeIdentifier.StartsWith('linux'))) or ('$(RuntimeIdentifier)' == '' and !$([MSBuild]::IsOSPlatform('Linux')))" />
     <ProjectReference Include="..\LightMediaRenderer\LightMediaRenderer.csproj" />
     <ProjectReference Include="..\LightStudio.Logging\LightStudio.Logging.csproj" />
   </ItemGroup>

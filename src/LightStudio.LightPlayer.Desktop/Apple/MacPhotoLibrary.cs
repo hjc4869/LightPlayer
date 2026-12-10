@@ -68,6 +68,11 @@ internal static unsafe class MacPhotoLibrary
         {
             ObjC.Send(PhotoLibraryClass, ObjC.Sel("requestAuthorizationForAccessLevel:handler:"), ReadWriteAccess, block);
         }
+        catch
+        {
+            handle.Free();
+            throw;
+        }
         finally
         {
             ObjC.FreeContextBlock(block);
@@ -252,9 +257,15 @@ internal static unsafe class MacPhotoLibrary
             ObjC.PopAutoreleasePool(pool);
         }
 
-        return result.Object != IntPtr.Zero
-            ? new DataStream(result.Object)
-            : throw new IOException($"Could not read {path} from the photo library: {result.Error}");
+        if (result.Object == IntPtr.Zero)
+            throw new IOException($"Could not read {path} from the photo library: {result.Error}");
+        if ((long)ObjC.Send(result.Object, ObjC.Sel("length")) == 0)
+        {
+            ObjC.Send(result.Object, ObjC.Sel("release"));
+            return new MemoryStream([], writable: false);
+        }
+
+        return new DataStream(result.Object);
     }
 
     /// <summary>A JPEG preview of an asset from the photo library's own derivatives.</summary>
@@ -535,6 +546,8 @@ internal static unsafe class MacPhotoLibrary
         {
             this.data = data;
         }
+
+        ~DataStream() => Dispose(false);
 
         protected override void Dispose(bool disposing)
         {

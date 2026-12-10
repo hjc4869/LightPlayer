@@ -1,4 +1,5 @@
 ﻿using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 
 namespace LightStudio.MediaLibraryCore.Lyrics;
@@ -51,13 +52,13 @@ public class ParsedLrc
         if (!string.IsNullOrWhiteSpace(Author)) builder.AppendLine($"[au:{Author}]");
         if (!string.IsNullOrWhiteSpace(Title)) builder.AppendLine($"[ti:{Title}]");
         if (!string.IsNullOrWhiteSpace(LrcAuthor)) builder.AppendLine($"[by:{LrcAuthor}]");
-        if (Offset != 0) builder.AppendLine($"[offset:{Offset:+#;-#;0}]");
+        if (Offset != 0) builder.AppendLine(CultureInfo.InvariantCulture, $"[offset:{Offset:+#;-#;0}]");
         foreach (var sentence in Sentences)
         {
             var hundredthSec = (sentence.Time / 10) % 100;
             var sec = (sentence.Time / 1000) % 60;
             var min = sentence.Time / 60000;
-            builder.AppendLine($"[{min:00}:{sec:00}.{hundredthSec:00}]{sentence.Content}");
+            builder.AppendLine(CultureInfo.InvariantCulture, $"[{min:00}:{sec:00}.{hundredthSec:00}]{sentence.Content}");
         }
 
         return builder.ToString();

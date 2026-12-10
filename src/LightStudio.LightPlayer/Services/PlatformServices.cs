@@ -210,6 +210,12 @@ public static class PlatformServices
     public static bool HostProvidesBackNavigation => OperatingSystem.IsAndroid() || OperatingSystem.IsBrowser();
 
     /// <summary>
+    /// Whether a touch drag to the right across a page goes back, where the pages slide sideways. Set by
+    /// the iOS head, whose system has no back gesture of its own.
+    /// </summary>
+    public static bool SupportsBackSwipe { get; set; }
+
+    /// <summary>
     /// Whether the shell offers its Apple layout here: a pinned sidebar, a toolbar with the navigation
     /// and view controls, and a floating playback bar. Selected by the native Apple UI style preference.
     /// </summary>

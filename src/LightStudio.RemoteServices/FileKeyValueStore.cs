@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using LightStudio.LightPlayer.Services;
+using LightStudio.Logging;
 
 namespace LightStudio.RemoteServices;
 
@@ -12,9 +14,9 @@ namespace LightStudio.RemoteServices;
 /// </summary>
 /// <remarks>
 /// The whole document is kept in memory and rewritten on every change; the state stored here is a
-/// handful of kilobytes (a playback queue and twenty history entries at most). Writes are
-/// best-effort so a read-only or full disk degrades to an in-memory store rather than failing
-/// playback.
+/// handful of kilobytes (a playback queue and twenty history entries at most). Reads and writes
+/// are best-effort and log their failures, so a read-only or full disk degrades to an in-memory
+/// store rather than failing playback.
 /// </remarks>
 public sealed class FileKeyValueStore : IKeyValueStore
 {
@@ -83,6 +85,7 @@ public sealed class FileKeyValueStore : IKeyValueStore
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
         {
+            AppLog.Warning("Remote.State", $"Could not read '{path}'; starting with empty state.", exception);
         }
 
         return new Dictionary<string, string>(StringComparer.Ordinal);
@@ -93,14 +96,14 @@ public sealed class FileKeyValueStore : IKeyValueStore
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(values, KeyValueJsonContext.Default.DictionaryStringString));
-            if (ownerOnly && !OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
+            AtomicFile.WriteAllText(
+                path,
+                JsonSerializer.Serialize(values, KeyValueJsonContext.Default.DictionaryStringString),
+                ownerOnly);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            AppLog.Warning("Remote.State", $"Could not save '{path}'; the change is kept in memory only.", exception);
         }
     }
 }

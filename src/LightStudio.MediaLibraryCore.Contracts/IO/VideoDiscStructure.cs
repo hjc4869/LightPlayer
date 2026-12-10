@@ -80,20 +80,20 @@ public static class VideoDiscStructure
 
         long size = 0;
         DateTimeOffset lastModified = DateTimeOffset.MinValue;
-        var pending = new Stack<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        pending.Push(rootPath);
+        var pending = new Stack<(string Path, string? Parent)>();
+        var walk = new FolderWalkSet(StringComparer.Ordinal);
+        pending.Push((rootPath, null));
 
         while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            string folder = pending.Pop();
-            if (!seen.Add(folder))
+            (string folder, string? parent) = pending.Pop();
+            if (!await walk.TryEnterAsync(folder, parent, cancellationToken).ConfigureAwait(false))
             {
                 continue;
             }
 
-            foreach (IFile file in await platform.ListFilesFullNameInPathAsync(folder).ConfigureAwait(false))
+            foreach (IFile file in await platform.ListFilesFullNameInPathAsync(folder, cancellationToken).ConfigureAwait(false))
             {
                 size = file.SizeInBytes > long.MaxValue - size ? long.MaxValue : size + file.SizeInBytes;
                 if (file.LastModifiedUtc > lastModified)
@@ -102,9 +102,9 @@ public static class VideoDiscStructure
                 }
             }
 
-            foreach (string child in await platform.ListFoldersFullNameInPathAsync(folder).ConfigureAwait(false))
+            foreach (string child in await platform.ListFoldersFullNameInPathAsync(folder, cancellationToken).ConfigureAwait(false))
             {
-                pending.Push(child);
+                pending.Push((child, folder));
             }
         }
 

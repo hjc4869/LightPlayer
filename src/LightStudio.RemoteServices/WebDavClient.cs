@@ -425,7 +425,10 @@ internal sealed class WebDavClient : IDisposable, IRemoteMediaRangeClient
     private static HttpClient CreateClient(HttpClient client, TimeSpan timeout, string? username, string? password)
     {
         client.Timeout = timeout;
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("LightPlayer/1.0");
+        if (!OperatingSystem.IsBrowser())
+        {
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("LightPlayer/1.0");
+        }
         if (!string.IsNullOrEmpty(username) || !string.IsNullOrEmpty(password))
         {
             var value = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{username}:{password}"));

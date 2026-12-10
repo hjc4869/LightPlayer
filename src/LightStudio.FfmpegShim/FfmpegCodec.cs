@@ -21,47 +21,59 @@ namespace LightStudio.FfmpegShim
                 throw new Exception("Failed to allocate IO context");
             }
             var pFormatContext = avformat_alloc_context();
+            if (pFormatContext == null)
+                throw new Interop.FfmpegException("avformat_alloc_context returned null", 0);
             pFormatContext->pb = io;
             ret = avformat_open_input(&pFormatContext, "", null, null);
-            if (ret < 0)
+            AVDictionary* metadata = null;
+            try
             {
-                avformat_close_input(&pFormatContext);
-                throw new Exception($"avformat_open_input failed with {ret:X}");
-            }
-            ret = avformat_find_stream_info(pFormatContext, null);
-            if (ret < 0)
-            {
-                avformat_close_input(&pFormatContext);
-                throw new Exception($"avformat_find_stream_info failed with {ret:X}");
-            }
-            var nAudioStream = -1;
-            for (int i = 0; i < pFormatContext->nb_streams; i++)
-            {
-                if (pFormatContext->streams[i]->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO)
+                if (ret < 0)
+                    throw new Exception($"avformat_open_input failed with {ret:X}");
+                ret = avformat_find_stream_info(pFormatContext, null);
+                if (ret < 0)
+                    throw new Exception($"avformat_find_stream_info failed with {ret:X}");
+                var nAudioStream = -1;
+                var hasPicture = false;
+                for (int i = 0; i < pFormatContext->nb_streams; i++)
                 {
-                    nAudioStream = i;
-                    break;
+                    AVStream* stream = pFormatContext->streams[i];
+                    if (stream->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_VIDEO &&
+                        (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0)
+                    {
+                        hasPicture = true;
+                    }
+                    else if (nAudioStream == -1 && stream->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO)
+                    {
+                        nAudioStream = i;
+                    }
                 }
-            }
-            var metadata = pFormatContext->metadata;
-            var AudiofileDuration = 1L;
-            if (nAudioStream!= -1)
-            {
-                AVStream* audio = pFormatContext->streams[nAudioStream];
-                // Containers such as Matroska leave the stream duration unset and only state the file's.
-                AudiofileDuration = audio->duration != AV_NOPTS_VALUE
-                    ? (long)(audio->duration * Utils.RationalToDouble(audio->time_base) * 10000000L)
-                    : pFormatContext->duration != AV_NOPTS_VALUE
-                        ? pFormatContext->duration * (10000000L / AV_TIME_BASE)
-                        : 1L;
-                if (metadata == null)
+                Interop.FfmpegError.ThrowIfError(av_dict_copy(&metadata, pFormatContext->metadata, 0), "av_dict_copy");
+                var AudiofileDuration = 1L;
+                if (nAudioStream!= -1)
                 {
-                    metadata = audio->metadata;
+                    AVStream* audio = pFormatContext->streams[nAudioStream];
+                    // Containers such as Matroska leave the stream duration unset and only state the file's.
+                    AudiofileDuration = audio->duration != AV_NOPTS_VALUE
+                        ? (long)(audio->duration * Utils.RationalToDouble(audio->time_base) * 10000000L)
+                        : pFormatContext->duration != AV_NOPTS_VALUE
+                            ? pFormatContext->duration * (10000000L / AV_TIME_BASE)
+                            : 1L;
+                    // Ogg and Matroska keep a sound file's tags on its stream, beside any container tags;
+                    // a video's sound track only names itself there.
+                    if (!hasPicture || pFormatContext->metadata == null)
+                    {
+                        Interop.FfmpegError.ThrowIfError(
+                            av_dict_copy(&metadata, audio->metadata, AV_DICT_DONT_OVERWRITE), "av_dict_copy");
+                    }
                 }
+                return new FfmpegMediaInfo(AudiofileDuration, metadata);
             }
-            var r = new FfmpegMediaInfo(AudiofileDuration, metadata);
-            avformat_close_input(&pFormatContext);
-            return r;
+            finally
+            {
+                av_dict_free(&metadata);
+                avformat_close_input(&pFormatContext);
+            }
         }
 
         static private T InternalGetAlbumCover<T>(FfmpegStreamIO io, Func<ReadOnlySpan<byte>, T> read) where T : class
@@ -72,6 +84,8 @@ namespace LightStudio.FfmpegShim
                 throw new Exception("Failed to allocate IO context");
             }
             var pFormatContext = avformat_alloc_context();
+            if (pFormatContext == null)
+                throw new Interop.FfmpegException("avformat_alloc_context returned null", 0);
             pFormatContext->pb = io.Context;
             ret = avformat_open_input(&pFormatContext, "", null, null);
             try

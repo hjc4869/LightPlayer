@@ -2,6 +2,7 @@ using System;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Input;
+using LightStudio.Logging;
 
 namespace LightStudio.LightPlayer.Behaviors;
 
@@ -86,30 +87,30 @@ internal sealed class DragInitiator
         HasStarted = true;
         Disarm();
 
-        var data = dataFactory();
-        if (data is null)
-        {
-            return;
-        }
-
-        if (OperatingSystem.IsMacOS())
-        {
-            foreach (var item in data.Items)
-            {
-                if (item is DataTransferItem mutableItem)
-                {
-                    mutableItem.Set(MacOsDragMarker, "1");
-                }
-            }
-        }
-
         try
         {
+            var data = dataFactory();
+            if (data is null)
+            {
+                return;
+            }
+
+            if (OperatingSystem.IsMacOS())
+            {
+                foreach (var item in data.Items)
+                {
+                    if (item is DataTransferItem mutableItem)
+                    {
+                        mutableItem.Set(MacOsDragMarker, "1");
+                    }
+                }
+            }
+
             await DragDrop.DoDragDropAsync(trigger, data, effects);
         }
-        catch
+        catch (Exception exception)
         {
-            // The drag may be canceled or the platform source unavailable; ignore.
+            AppLog.Warning("DragDrop", "Could not start a drag.", exception);
         }
     }
 }

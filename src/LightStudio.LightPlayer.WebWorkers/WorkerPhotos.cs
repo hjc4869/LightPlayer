@@ -32,7 +32,6 @@ internal static partial class WorkerPhotos
 
     private static readonly ConcurrentDictionary<int, Session> sessions = [];
     private static int nextSession;
-    internal static int Count => sessions.Count;
 
     public static string Open(WirePhotoRequest request)
     {

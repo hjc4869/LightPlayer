@@ -1,14 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace LightStudio.MediaLibraryCore.Lyrics;
 
 public static class LrcParser
 {
-    static Lazy<LrcSentenceComparer> Comparer = new Lazy<LrcSentenceComparer>();
-
     public static ParsedLrc Parse(string lrcText)
     {
         return Parse(new StringReader(lrcText));
@@ -33,7 +33,7 @@ public static class LrcParser
     public static ParsedLrc Parse(Stream lrcStream, bool leaveOpen = true)
     {
         using (var reader = new StreamReader(lrcStream,
-            Encoding.UTF8, false, 1024, leaveOpen))
+            Encoding.UTF8, true, 1024, leaveOpen))
         {
             return Parse(reader);
         }
@@ -44,38 +44,57 @@ public static class LrcParser
         ParsedLrc lrc = new ParsedLrc();
         List<string> plainLines = new List<string>();
 
-        string line;
+        string line = reader.ReadLine()?.TrimStart('\uFEFF');
+        var times = new List<long>(4);
 
-        while ((line = reader.ReadLine()?.Trim()) != null)
+        for (; line != null; line = reader.ReadLine())
         {
+            line = line.Trim();
             if (line.Length > 0)
             {
                 plainLines.Add(line);
             }
 
-            var parts = ExtractMorpheme(line);
-            if (parts == null || parts.Length < 1) continue;
-            if (!TryParseTime(parts[0], out _))
+            // Leading time tags apply to the rest of the line; a leading metadata tag makes it a metadata line.
+            times.Clear();
+            int pos = 0;
+            while (pos < line.Length && line[pos] == '[')
             {
-                TryParseMetadata(parts[0], lrc);
-                continue;
+                int close = line.IndexOf(']', pos + 1);
+                if (close < 0)
+                {
+                    break;
+                }
+
+                string tag = line.Substring(pos + 1, close - pos - 1);
+                if (!TryParseTime(tag, out var time))
+                {
+                    if (times.Count == 0)
+                    {
+                        TryParseMetadata(tag, lrc);
+                    }
+
+                    break;
+                }
+
+                times.Add(time);
+                pos = close + 1;
             }
 
-            var content = parts[parts.Length - 1];
-            for (int i = 0; i < parts.Length - 1; i++)
+            var content = RemoveWordTimes(line.Substring(pos));
+            foreach (var time in times)
             {
-                if (TryParseTime(parts[i], out var time))
-                {
-                    lrc.Sentences.Add(new LrcSentence(time, content));
-                }
+                lrc.Sentences.Add(new LrcSentence(time, content));
             }
         }
 
-        // Reuse the comparer to avoid allocating a Comparison<T> wrapper.
         lrc.IsSynced = lrc.Sentences.Count > 0;
         if (lrc.IsSynced)
         {
-            lrc.Sentences.Sort(Comparer.Value);
+            // A stable sort keeps lines that share a timestamp, such as translations, in file order.
+            var ordered = lrc.Sentences.OrderBy(sentence => sentence.Time).ToArray();
+            lrc.Sentences.Clear();
+            lrc.Sentences.AddRange(ordered);
         }
         else
         {
@@ -88,101 +107,115 @@ public static class LrcParser
         return lrc;
     }
 
-    static string[] ExtractMorpheme(string line)
-    {
-        List<string> parts = new List<string>(4);
-
-        if (line.Length < 3 || line[0] != '[') return null;
-        int borderPos;
-        if ((borderPos = line.IndexOf(']')) < 2) return null;
-        parts.Add(line.Substring(1, borderPos - 1));
-
-        int lastBorderPos;
-        if (borderPos != (lastBorderPos = line.LastIndexOf(']')))
-        {
-            int nextPos;
-            do
-            {
-                nextPos = line.IndexOf(']', borderPos + 1);
-                // Skip the adjacent "][" delimiters.
-                parts.Add(line.Substring(borderPos + 2, nextPos - borderPos - 2));
-                borderPos = nextPos;
-            } while (nextPos < lastBorderPos);
-        }
-        if (lastBorderPos != line.Length - 1)
-        {
-            parts.Add(line.Substring(lastBorderPos + 1));
-        }
-        else
-        {
-            parts.Add(string.Empty);
-        }
-
-        return parts.ToArray();
-    }
-
     static void TryParseMetadata(string part, ParsedLrc lrc)
     {
         var s = part.IndexOf(':');
         if (s == -1) return;
-        switch (part.Substring(0, s))
+        var value = part.Substring(s + 1).Trim();
+        switch (part.Substring(0, s).Trim().ToLowerInvariant())
         {
             case "al":
-                lrc.Album = part.Substring(s + 1);
+                lrc.Album = value;
                 break;
             case "ar":
-                lrc.Artist = part.Substring(s + 1);
+                lrc.Artist = value;
                 break;
             case "au":
-                lrc.Author = part.Substring(s + 1);
+                lrc.Author = value;
                 break;
             case "by":
-                lrc.LrcAuthor = part.Substring(s + 1);
+                lrc.LrcAuthor = value;
                 break;
             case "offset":
-                if (long.TryParse(part.Substring(s + 1), out var offset))
+                if (long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var offset))
                 {
                     lrc.Offset = offset;
                 }
                 break;
             case "ti":
-                lrc.Title = part.Substring(s + 1);
+                lrc.Title = value;
                 break;
         }
     }
 
+    // Accepts [mm:ss], [mm:ss.xx], [mm:ss:xx] and [hh:mm:ss.xx] with up to three fraction digits.
     static bool TryParseTime(string time, out long parsedTime)
     {
         parsedTime = 0;
-        string[] timeParts = time.Split(':', '.');
-        if (timeParts == null || timeParts.Length < 3 || timeParts[2].Length > 3)
+        string[] fields = time.Trim().Split(':');
+        string fraction = null;
+        int dot = fields[^1].IndexOf('.');
+        if (dot >= 0)
+        {
+            fraction = fields[^1].Substring(dot + 1);
+            fields[^1] = fields[^1].Substring(0, dot);
+        }
+        else if (fields.Length == 3)
+        {
+            fraction = fields[2];
+            fields = [fields[0], fields[1]];
+        }
+
+        if (fields.Length is < 2 or > 3 || fraction is { Length: 0 or > 3 })
         {
             return false;
         }
 
-        if (int.TryParse(timeParts[0], out var minute) &&
-            int.TryParse(timeParts[1], out var second) &&
-            int.TryParse(timeParts[2].PadRight(3, '0'), out var milliSeconds))
+        long seconds = 0;
+        for (int i = 0; i < fields.Length; i++)
         {
-            parsedTime = minute * 60000L + second * 1000L + milliSeconds;
-            return true;
+            if (!int.TryParse(fields[i], NumberStyles.None, CultureInfo.InvariantCulture, out var value) ||
+                (i > 0 && value >= 60))
+            {
+                return false;
+            }
+
+            seconds = seconds * 60 + value;
         }
 
-        return false;
+        int milliseconds = 0;
+        if (fraction is not null &&
+            !int.TryParse(fraction.PadRight(3, '0'), NumberStyles.None, CultureInfo.InvariantCulture, out milliseconds))
+        {
+            return false;
+        }
+
+        parsedTime = seconds * 1000 + milliseconds;
+        return true;
     }
 
-    class LrcSentenceComparer : IComparer<LrcSentence>
+    // Removes Enhanced LRC word timings such as <mm:ss.xx> from the lyric text.
+    static string RemoveWordTimes(string content)
     {
-        public int Compare(LrcSentence x, LrcSentence y)
+        int start = content.IndexOf('<');
+        int copied = 0;
+        var builder = start < 0 ? null : new StringBuilder(content.Length);
+        while (start >= 0)
         {
-            if (y == null && x == null)
-                return 0;
-            if (y == null)
-                return 1;
-            if (x == null)
-                return -1;
+            int end = content.IndexOf('>', start + 1);
+            if (end < 0)
+            {
+                break;
+            }
 
-            return x.Time.CompareTo(y.Time);
+            if (TryParseTime(content.Substring(start + 1, end - start - 1), out _))
+            {
+                builder.Append(content, copied, start - copied);
+                copied = end + 1;
+                start = content.IndexOf('<', copied);
+            }
+            else
+            {
+                start = content.IndexOf('<', start + 1);
+            }
         }
+
+        if (copied == 0)
+        {
+            return content;
+        }
+
+        builder.Append(content, copied, content.Length - copied);
+        return builder.ToString().Trim();
     }
 }

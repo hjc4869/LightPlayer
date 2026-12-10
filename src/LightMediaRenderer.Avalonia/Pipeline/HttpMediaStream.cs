@@ -84,7 +84,7 @@ public static class HttpMediaStream
                 long length = range?.Length ?? -1;
                 if (!empty && (length <= 0 || range?.From != 0 ||
                     !string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
-                    range.To != Math.Min(responseBytes ?? long.MaxValue, length) - 1))
+                    range.To is not { } to || to < 0 || to > Math.Min(responseBytes ?? long.MaxValue, length) - 1))
                 {
                     throw new InvalidDataException("The HTTP server returned an invalid byte-range probe.");
                 }
@@ -101,6 +101,7 @@ public static class HttpMediaStream
                     entityTag,
                     lastModified,
                     new HttpResponseBodyStream(response, content, cancellationToken),
+                    empty ? 0 : range!.To!.Value + 1,
                     cancellationToken,
                     validateResponse,
                     readAheadBytes,
@@ -238,6 +239,7 @@ public sealed class HttpRangeStream : Stream
     private readonly SemaphoreSlim readGate = new(1, 1);
     private readonly object bufferSync = new();
     private readonly LinkedList<BufferedChunk> buffers = new();
+    private readonly Dictionary<long, LinkedListNode<BufferedChunk>> currentRunChunks = new();
     private readonly int readAheadBytes;
     private readonly int? responseBytes;
     private TaskCompletionSource changed = NewSignal();
@@ -245,6 +247,8 @@ public sealed class HttpRangeStream : Stream
     private Task? readerTask;
     private Exception? readerFault;
     private long generation;
+    private int earlierRunChunks;
+    private LinkedListNode<BufferedChunk>? lastFound;
     private long bufferedStart;
     private long bufferedEnd;
     private long bufferedBytes;
@@ -259,6 +263,7 @@ public sealed class HttpRangeStream : Stream
         string? entityTag,
         DateTimeOffset? lastModified,
         Stream response,
+        long responseEnd,
         CancellationToken cancellationToken,
         Action<HttpResponseMessage>? validateResponse,
         int readAheadBytes,
@@ -277,7 +282,7 @@ public sealed class HttpRangeStream : Stream
             : new CancellationTokenSource();
         lifetimeToken = lifetime.Token;
         lock (bufferSync)
-            StartReaderLocked(0, response);
+            StartReaderLocked(0, response, responseEnd);
     }
 
     public override bool CanRead => !disposed;
@@ -524,17 +529,31 @@ public sealed class HttpRangeStream : Stream
         return copied;
     }
 
+    /// <summary>The most recently used chunk holding <paramref name="offset"/>.</summary>
     private LinkedListNode<BufferedChunk>? FindBufferedLocked(long offset)
     {
+        // The chunks of one reader run never overlap, so while no earlier run's chunks remain the
+        // chunk holding the offset is the only one the scan could return.
+        if (earlierRunChunks == 0)
+        {
+            if (lastFound is { List: not null } last && Contains(last.Value, offset))
+                return last;
+            if (currentRunChunks.TryGetValue(offset, out LinkedListNode<BufferedChunk>? starting))
+                return lastFound = starting;
+        }
+
         for (var node = buffers.Last; node is not null; node = node.Previous)
         {
-            if (offset >= node.Value.Offset && offset - node.Value.Offset < node.Value.Length)
-                return node;
+            if (Contains(node.Value, offset))
+                return lastFound = node;
         }
         return null;
     }
 
-    private void StartReaderLocked(long offset, Stream? response = null)
+    private static bool Contains(BufferedChunk chunk, long offset) =>
+        offset >= chunk.Offset && offset - chunk.Offset < chunk.Length;
+
+    private void StartReaderLocked(long offset, Stream? response = null, long responseEnd = 0)
     {
         CancellationTokenSource? previousLifetime = readerLifetime;
         Task? previousTask = readerTask;
@@ -542,12 +561,14 @@ public sealed class HttpRangeStream : Stream
         readerLifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
         CancellationToken cancellationToken = readerLifetime.Token;
         long run = ++generation;
+        earlierRunChunks = buffers.Count;
+        currentRunChunks.Clear();
         bufferedStart = bufferedEnd = readPosition = offset;
         TrimHistoryLocked();
         readerFault = null;
         var start = NewSignal();
         readerTask = ReceiveAsync(
-            run, offset, response, previousTask, previousLifetime, cancellationToken, start.Task);
+            run, offset, response, responseEnd, previousTask, previousLifetime, cancellationToken, start.Task);
         start.SetResult();
         SignalLocked();
     }
@@ -556,6 +577,7 @@ public sealed class HttpRangeStream : Stream
         long run,
         long offset,
         Stream? response,
+        long responseEnd,
         Task? previousTask,
         CancellationTokenSource? previousLifetime,
         CancellationToken cancellationToken,
@@ -570,7 +592,6 @@ public sealed class HttpRangeStream : Stream
             previousLifetime = null;
 
             int attempts = 0;
-            long responseEnd = ResponseEnd(offset);
             while (offset < length)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -595,10 +616,7 @@ public sealed class HttpRangeStream : Stream
                     }
 
                     if (response is null)
-                    {
-                        responseEnd = ResponseEnd(offset);
-                        response = await OpenResponseAsync(offset, responseEnd, cancellationToken).ConfigureAwait(false);
-                    }
+                        (response, responseEnd) = await OpenResponseAsync(offset, ResponseEnd(offset), cancellationToken).ConfigureAwait(false);
 
                     count = (int)Math.Min(count, responseEnd - offset);
                     byte[] content = ArrayPool<byte>.Shared.Rent(BufferSize);
@@ -616,7 +634,7 @@ public sealed class HttpRangeStream : Stream
                         {
                             if (run != generation || disposed)
                                 return;
-                            buffers.AddLast(new BufferedChunk(offset, content, received));
+                            currentRunChunks[offset] = buffers.AddLast(new BufferedChunk(offset, content, received, run));
                             bufferedBytes += content.Length;
                             content = null!;
                             offset += received;
@@ -675,7 +693,8 @@ public sealed class HttpRangeStream : Stream
 
     private long ResponseEnd(long offset) => offset + Math.Min(responseBytes ?? long.MaxValue, length - offset);
 
-    private async Task<Stream> OpenResponseAsync(long offset, long end, CancellationToken cancellationToken)
+    /// <returns>The body and its exclusive end, which a server may set before the requested end.</returns>
+    private async Task<(Stream Body, long End)> OpenResponseAsync(long offset, long end, CancellationToken cancellationToken)
     {
         using var request = HttpMediaStream.CreateRequest(
             source,
@@ -698,7 +717,7 @@ public sealed class HttpRangeStream : Stream
             ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;
             if (response.StatusCode != HttpStatusCode.PartialContent ||
                 !string.Equals(range?.Unit, "bytes", StringComparison.OrdinalIgnoreCase) ||
-                range?.From != offset || range.To != end - 1 || range.Length != length)
+                range?.From != offset || range.To is not { } to || to < offset || to > end - 1 || range.Length != length)
             {
                 throw new InvalidDataException($"The HTTP server did not honor byte range {offset}-{end - 1}.");
             }
@@ -711,7 +730,7 @@ public sealed class HttpRangeStream : Stream
             }
 
             Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            return new HttpResponseBodyStream(response, body, cancellationToken);
+            return (new HttpResponseBodyStream(response, body, cancellationToken), to + 1);
         }
         catch
         {
@@ -742,6 +761,10 @@ public sealed class HttpRangeStream : Stream
             if (!requested && !upcoming)
             {
                 buffers.Remove(node);
+                if (chunk.Run == generation)
+                    currentRunChunks.Remove(chunk.Offset);
+                else
+                    earlierRunChunks--;
                 bufferedBytes -= chunk.Content.Length;
                 ArrayPool<byte>.Shared.Return(chunk.Content);
                 if (end > bufferedStart && chunk.Offset < bufferedEnd)
@@ -756,6 +779,9 @@ public sealed class HttpRangeStream : Stream
         foreach (BufferedChunk chunk in buffers)
             ArrayPool<byte>.Shared.Return(chunk.Content);
         buffers.Clear();
+        currentRunChunks.Clear();
+        earlierRunChunks = 0;
+        lastFound = null;
         bufferedBytes = 0;
     }
 
@@ -768,7 +794,7 @@ public sealed class HttpRangeStream : Stream
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private sealed record BufferedChunk(long Offset, byte[] Content, int Length);
+    private sealed record BufferedChunk(long Offset, byte[] Content, int Length, long Run);
 }
 
 /// <summary>Owns an HTTP response whose body can only be read forward.</summary>

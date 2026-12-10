@@ -29,11 +29,6 @@ public sealed class VideoPreviewService(IUnifiedVideoLibraryQueryService videoLi
     /// Returns the decoded preview for a video, or null when none could be produced (the tile then
     /// keeps its placeholder).
     /// </summary>
-    public async Task<IImage?> GetPreviewAsync(string? path, CancellationToken cancellationToken = default)
-        => string.IsNullOrEmpty(path)
-            ? null
-            : await GetPreviewAsync(MediaReference.Local(path), cancellationToken).ConfigureAwait(false);
-
     public async Task<IImage?> GetPreviewAsync(
         MediaReference media,
         CancellationToken cancellationToken = default)

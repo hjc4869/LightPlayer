@@ -168,7 +168,7 @@ internal static class BrowserLinkMessageReader
                     NullableNumber(root, "end")),
                 "abort" => new AbortMessage(RequiredBuffer(root)),
                 "duration" => new DurationMessage(NullableNumber(root, "value")),
-                "endOfStream" => new EndOfStreamMessage(OptionalString(root, "error")),
+                "endOfStream" => new EndOfStreamMessage(NullableString(root, "error")),
                 "timeline" => new TimelineMessage(
                     OptionalBoolean(root, "live") ?? false,
                     RequiredNumber(root, "seekableStart"),
@@ -242,6 +242,13 @@ internal static class BrowserLinkMessageReader
         root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()
             : null;
+
+    private static string? NullableString(JsonElement root, string name)
+    {
+        if (!root.TryGetProperty(name, out JsonElement value) || value.ValueKind == JsonValueKind.Null)
+            return null;
+        return OptionalString(root, name) ?? throw new BrowserLinkProtocolException($"'{name}' is not a string.");
+    }
 
     private static double RequiredNumber(JsonElement root, string name) =>
         OptionalNumber(root, name) ?? throw new BrowserLinkProtocolException($"'{name}' is missing.");

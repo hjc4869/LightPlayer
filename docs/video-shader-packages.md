@@ -158,7 +158,7 @@ half4 main(float2 position) {
 - Child images use clamp tile modes and linear sampling.
 - Inputs are named `input0`, `input1`, and so on in manifest order.
 - Set `sizeUniforms` when the shader declares `outputSize` and one `inputNSize` per input.
-- The stage runs before transfer decoding because Anime4K-style models are trained on normalized nonlinear RGB. PQ, HLG, and explicitly linear sources currently skip `signal-rgb` packages.
+- The stage runs before transfer decoding because Anime4K-style models are trained on normalized nonlinear RGB. PQ (including Dolby Vision, whatever its base layer is tagged), HLG, and explicitly linear sources currently skip `signal-rgb` packages.
 - The final `MAIN` image is transfer-decoded and handed to the user's ordinary Bilinear, Mitchell, Lanczos, or other display scaler.
 
 ## Selection behavior

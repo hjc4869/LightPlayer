@@ -171,8 +171,7 @@ public sealed class RemoteMultimediaPlatformIO : IMultiMediaPlatformIO, IMediaSo
         var bytes = imageCache is null
             ? await client.GetBytesAsync(path, cancellationToken).ConfigureAwait(false)
             : await imageCache
-                .GetAlbumArtAsync(mediaFilePath, token => client.GetBytesAsync(path, token))
-                .WaitAsync(cancellationToken)
+                .GetAlbumArtAsync(mediaFilePath, token => client.GetBytesAsync(path, token), cancellationToken)
                 .ConfigureAwait(false);
         return bytes.Length == 0 ? null : bytes;
     }

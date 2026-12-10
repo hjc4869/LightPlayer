@@ -241,6 +241,9 @@ public static unsafe partial class StillImage
                 bounds.X == 0 && bounds.Y == 0 && bounds.Width == width && bounds.Height == height;
             foreach (EncodedTile tile in tiles)
                 EncodedBytes += ((AVPacket*)tile.Packet)->size + ((AVCodecParameters*)tile.Parameters)->extradata_size;
+            // Browser native memory is released only by explicit disposal.
+            if (OperatingSystem.IsBrowser())
+                GC.SuppressFinalize(this);
         }
 
         public int Width { get; }
@@ -411,6 +414,10 @@ public static unsafe partial class StillImage
             finally { av_frame_free(&decoded); }
         }
 
+        // A photo frame dropped without its last release would otherwise strand the encoded tiles and decoder contexts.
+        // Every native access holds the tiles lock, so this cannot free them under a decode.
+        ~TileSource() => Dispose();
+
         public void Dispose()
         {
             lock (tiles)
@@ -424,6 +431,7 @@ public static unsafe partial class StillImage
                 foreach (EncodedTile tile in tiles)
                     tile.Dispose();
             }
+            GC.SuppressFinalize(this);
         }
 
         private void ReleaseHardware()

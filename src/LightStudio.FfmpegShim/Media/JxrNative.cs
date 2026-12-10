@@ -55,9 +55,9 @@ internal static unsafe class JxrNative
     }
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int CreateWS_Memory(void** stream, void* data, nuint length);
+    internal static extern CLong CreateWS_Memory(void** stream, void* data, nuint length);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int CloseWS_Memory(void** stream);
+    internal static extern CLong CloseWS_Memory(void** stream);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ImageStrDecGetInfo(ImageInfo* image, CodecParameters* parameters);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]

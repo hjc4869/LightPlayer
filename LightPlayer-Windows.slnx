@@ -61,11 +61,4 @@
   <Folder Name="/tools/">
     <Project Path="tools/LightStudio.LightPlayer.Generators/LightStudio.LightPlayer.Generators.csproj" />
   </Folder>
-  <Folder Name="/tools/NativeBindings/" />
-  <Folder Name="/tools/NativeBindings/Generator/">
-    <Project Path="tools/NativeBindings/Generator/NativeBindings.Generator.csproj" />
-  </Folder>
-  <Folder Name="/tools/NativeBindings/Parser/">
-    <Project Path="tools/NativeBindings/Parser/NativeBindings.Parser.csproj" />
-  </Folder>
 </Solution>

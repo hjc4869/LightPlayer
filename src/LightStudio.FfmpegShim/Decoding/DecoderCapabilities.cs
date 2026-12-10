@@ -33,34 +33,13 @@ public static unsafe class DecoderCapabilities
         foreach (string deviceName in FfmpegHardwareDevices.GetPreferredTypesForCurrentPlatform())
         {
             AVHWDeviceType deviceType = FfmpegHardwareDevices.FindType(deviceName);
-            if (deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE || !Advertises(descriptor->id, deviceType))
+            if (deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE ||
+                FfmpegHardwareDevices.FindDecoder(descriptor->id, deviceType, null, out _) == null)
+            {
                 continue;
+            }
             if (devices.GetOrAdd(deviceName, static (_, type) => DeviceOpens(type), deviceType))
                 return true;
-        }
-
-        return false;
-    }
-
-    private static bool Advertises(AVCodecID codecId, AVHWDeviceType deviceType)
-    {
-        void* iterator = null;
-        AVCodec* codec;
-        while ((codec = av_codec_iterate(&iterator)) != null)
-        {
-            if (codec->id != codecId || av_codec_is_decoder(codec) == 0)
-                continue;
-
-            for (int index = 0; ; index++)
-            {
-                AVCodecHWConfig* config = avcodec_get_hw_config(codec, index);
-                if (config == null)
-                    break;
-
-                // AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX
-                if (config->device_type == deviceType && ((int)config->methods & 1) != 0)
-                    return true;
-            }
         }
 
         return false;

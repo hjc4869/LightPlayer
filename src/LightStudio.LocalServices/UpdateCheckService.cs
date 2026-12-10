@@ -86,7 +86,9 @@ public sealed class GitHubUpdateCheckService : IUpdateCheckService
             if (asset.TryGetProperty("name", out var nameElement)
                 && string.Equals(nameElement.GetString(), assetName, StringComparison.OrdinalIgnoreCase)
                 && asset.TryGetProperty("browser_download_url", out var urlElement)
-                && urlElement.GetString() is { Length: > 0 } url)
+                && urlElement.GetString() is { Length: > 0 } url
+                && Uri.TryCreate(url, UriKind.Absolute, out var uri)
+                && uri.Scheme == Uri.UriSchemeHttps)
             {
                 downloadUrl = url;
                 return true;
@@ -96,7 +98,10 @@ public sealed class GitHubUpdateCheckService : IUpdateCheckService
         return false;
     }
 
-    /// <summary>Parses a "vX.Y.Z" release tag into a comparable version and its display text.</summary>
+    /// <summary>
+    /// Parses a "vX.Y.Z" release tag into a comparable version and its display text. Pre-release and
+    /// build suffixes ("-rc1", "+build") are kept for display and ignored in comparisons.
+    /// </summary>
     private static bool TryParseTagVersion(string tag, out Version version, out string displayText)
     {
         version = new Version(0, 0);
@@ -108,7 +113,8 @@ public sealed class GitHubUpdateCheckService : IUpdateCheckService
             trimmed = trimmed[1..];
         }
 
-        if (!Version.TryParse(trimmed, out var parsed))
+        var suffixIndex = trimmed.IndexOfAny(['-', '+']);
+        if (!Version.TryParse(suffixIndex < 0 ? trimmed : trimmed[..suffixIndex], out var parsed))
         {
             return false;
         }

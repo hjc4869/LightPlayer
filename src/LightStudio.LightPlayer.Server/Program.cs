@@ -112,29 +112,41 @@ internal static partial class Program
             ? "Re-encoding is offered to clients that ask for it."
             : "Re-encoding is off; every track is sent as it is stored.");
 
-        if (config.ScanOnStartup)
-        {
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var result = await services.LibraryScan.ScanAsync().ConfigureAwait(false);
-                    Console.WriteLine(
-                        $"Library scan finished: {result.IndexedCount} tracks, {result.VideoIndexedCount} videos, and {result.ImageIndexedCount} photos indexed.");
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Error("Server.LibraryScan", "Startup library scan failed.", ex);
-                    Console.Error.WriteLine($"Library scan failed: {ex.GetBaseException().Message}");
-                }
-            });
-        }
+        using var startupScanCancellation = new CancellationTokenSource();
+        var startupScan = config.ScanOnStartup
+            ? Task.Run(() => ScanOnStartupAsync(services, startupScanCancellation.Token))
+            : Task.CompletedTask;
 
         await WaitForShutdownAsync().ConfigureAwait(false);
         Console.WriteLine("Shutting down.");
+        server.Dispose();
+        startupScanCancellation.Cancel();
+        // Also cancels a scan a client started, which nothing here awaits.
+        (services.LibraryScan as IDisposable)?.Dispose();
+        await startupScan.ConfigureAwait(false);
+        await ServerLibraryHost.ClosePhotoIndexAsync(services).ConfigureAwait(false);
         AppLog.Information("Server.Startup", "Standalone server stopped.");
         AppLog.Shutdown();
         return 0;
+    }
+
+    private static async Task ScanOnStartupAsync(LocalServices.LocalServices services, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var result = await services.LibraryScan.ScanAsync(cancellationToken).ConfigureAwait(false);
+            Console.WriteLine(
+                $"Library scan finished: {result.IndexedCount} tracks, {result.VideoIndexedCount} videos, and {result.ImageIndexedCount} photos indexed.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            AppLog.Information("Server.LibraryScan", "Startup library scan canceled for shutdown.");
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Server.LibraryScan", "Startup library scan failed.", ex);
+            Console.Error.WriteLine($"Library scan failed: {ex.GetBaseException().Message}");
+        }
     }
 
     /// <summary>

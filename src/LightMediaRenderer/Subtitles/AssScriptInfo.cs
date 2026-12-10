@@ -6,8 +6,8 @@ namespace LightMediaRenderer.Subtitles;
 internal sealed class AssScriptInfo
 {
     /// <summary>Width of the coordinate system every position and size in the script is expressed in.</summary>
-    /// <remarks>384x288 is what VSFilter assumes when the script does not say; scripts written for it
-    /// rely on that default, so it must not be changed to the video size.</remarks>
+    /// <remarks>384x288 is what VSFilter assumes when the script gives neither dimension; scripts
+    /// written for it rely on that default, so it must not be changed to the video size.</remarks>
     public int PlayResX { get; set; } = 384;
 
     public int PlayResY { get; set; } = 288;
@@ -16,10 +16,8 @@ internal sealed class AssScriptInfo
     /// <remarks>
     /// VSFilter worked in video pixels, so <c>\frx</c>, <c>\fry</c> and <c>\blur</c> came out
     /// stronger on a script written for a small <c>PlayRes</c>. Scripts that want to pin that down
-    /// say so with <c>LayoutResX</c> / <c>LayoutResY</c>; otherwise the video's own size is used.
+    /// say so with <c>LayoutResY</c>; otherwise the video's own size is used.
     /// </remarks>
-    public int LayoutResX { get; set; }
-
     public int LayoutResY { get; set; }
 
     public string? Title { get; set; }

@@ -28,6 +28,9 @@ internal sealed class PhotoTileCache(VideoFrame frame, Action invalidate, Action
     private readonly Dictionary<Work, Tile> details = [];
     private readonly HashSet<Work> failed = [];
     private readonly HashSet<int> overviewTiles = [];
+    private readonly HashSet<Work> wanted = [];
+    private readonly List<Work> stale = [];
+    private readonly List<Work> work = [];
     private List<Decoded>? ready;
     private bool working;
     private int recovering;
@@ -129,7 +132,7 @@ internal sealed class PhotoTileCache(VideoFrame frame, Action invalidate, Action
             }
             return;
         }
-        var wanted = new HashSet<Work>();
+        wanted.Clear();
         int detailReduction = preferThroughput ? 1 : reduction;
         while (preferThroughput || detailReduction < overviewReduction)
         {
@@ -149,10 +152,14 @@ internal sealed class PhotoTileCache(VideoFrame frame, Action invalidate, Action
         }
         if (!preferThroughput && detailReduction >= overviewReduction)
             wanted.Clear();
-        foreach (Work key in new List<Work>(details.Keys))
+        stale.Clear();
+        foreach (Work key in details.Keys)
         {
-            if (wanted.Contains(key))
-                continue;
+            if (!wanted.Contains(key))
+                stale.Add(key);
+        }
+        foreach (Work key in stale)
+        {
             details[key].Dispose();
             details.Remove(key);
             revision++;
@@ -193,7 +200,7 @@ internal sealed class PhotoTileCache(VideoFrame frame, Action invalidate, Action
                 maximumPixels = maximumPixels * preferredBatch / maximumBatch;
             maximumBatch = preferredBatch;
         }
-        var work = new List<Work>(maximumBatch);
+        work.Clear();
         long pendingPixels = 0;
         foreach (Work candidate in wanted)
         {
@@ -210,8 +217,11 @@ internal sealed class PhotoTileCache(VideoFrame frame, Action invalidate, Action
 
         bool AddWork(Work candidate)
         {
-            if (work.Exists(item => item.Index == candidate.Index))
-                return true;
+            foreach (Work item in work)
+            {
+                if (item.Index == candidate.Index)
+                    return true;
+            }
             PhotoTileBounds bounds = source.GetBounds(candidate.Index);
             int divisor = HasScaledOverview ? Math.Min(8, candidate.Reduction) : 1;
             long pixels = (long)((bounds.Width + divisor - 1) / divisor) * ((bounds.Height + divisor - 1) / divisor);
@@ -223,16 +233,18 @@ internal sealed class PhotoTileCache(VideoFrame frame, Action invalidate, Action
         }
     }
 
-    private void Queue(List<Work> work)
+    private void Queue(List<Work> pending)
     {
         lock (sync)
         {
-            if (disposed || working || recovering > 0 || ready is not null || work.Count == 0)
+            if (disposed || working || recovering > 0 || ready is not null || pending.Count == 0)
                 return;
             if (loadStarted == 0)
                 loadStarted = Stopwatch.GetTimestamp();
             working = true;
         }
+        // The decode reads its batch after the next pass has refilled the pending list.
+        var work = new List<Work>(pending);
         CancellationToken token = cancellation.Token;
         frame.AddRef();
         _ = DecodeAsync();

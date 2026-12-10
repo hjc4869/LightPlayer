@@ -36,7 +36,7 @@ sealed class Program
 {
 #if WINDOWS
     // The one instance Avalonia reads: the color mode is chosen at startup, the menu blur clip per menu.
-    private static readonly Win32PlatformOptions Win32Options = new Win32PlatformOptions { UseWinUICompositionSwapChain = true };
+    private static readonly Win32PlatformOptions Win32Options = new Win32PlatformOptions { UseCompositionSwapChain = true };
 #endif
 
     internal static void InitializeSqlite()

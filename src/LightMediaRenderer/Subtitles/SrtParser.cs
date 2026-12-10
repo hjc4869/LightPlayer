@@ -122,7 +122,7 @@ internal static class SrtParser
     /// Recognizes <c>00:00:20,000 --&gt; 00:00:24,400</c>, with or without SubRip's trailing
     /// <c>X1:... Y1:...</c> display coordinates.
     /// </summary>
-    private static bool TryParseTiming(string line, out TimeSpan start, out TimeSpan end)
+    internal static bool TryParseTiming(ReadOnlySpan<char> line, out TimeSpan start, out TimeSpan end)
     {
         start = default;
         end = default;
@@ -131,8 +131,8 @@ internal static class SrtParser
         if (arrow < 0)
             return false;
 
-        return AssParser.TryParseTime(LastToken(line.AsSpan(0, arrow)), out start) &&
-               AssParser.TryParseTime(FirstToken(line.AsSpan(arrow + 3)), out end);
+        return AssParser.TryParseTime(LastToken(line[..arrow]), out start) &&
+               AssParser.TryParseTime(FirstToken(line[(arrow + 3)..]), out end);
     }
 
     private static ReadOnlySpan<char> FirstToken(ReadOnlySpan<char> span)
@@ -255,22 +255,23 @@ internal static class SrtParser
         if (end < 0)
             return false;
 
-        ReadOnlySpan<char> content = line.AsSpan(start + 1, end - start - 1).Trim();
-        if (content.IsEmpty)
+        // A tag name follows the bracket, or its slash, immediately; anything else is a literal "<".
+        ReadOnlySpan<char> content = line.AsSpan(start + 1, end - start - 1);
+        if (content.Contains('<'))
             return false;
 
-        if (content[0] == '/')
+        if (!content.IsEmpty && content[0] == '/')
         {
             closing = true;
-            content = content[1..].TrimStart();
+            content = content[1..];
         }
 
-        int length = 0;
+        if (content.IsEmpty || !char.IsAsciiLetter(content[0]))
+            return false;
+
+        int length = 1;
         while (length < content.Length && char.IsAsciiLetterOrDigit(content[length]))
             length++;
-
-        if (length == 0)
-            return false;
 
         name = content[..length].ToString().ToLowerInvariant();
         attributes = content[length..].Trim().TrimEnd('/').ToString();

@@ -1,8 +1,8 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Models;
@@ -204,8 +204,8 @@ public sealed partial class UnifiedLibraryQueryService : IUnifiedLibraryQuerySer
             files = FilterCompleteDuplicates(files, FederatedLibraryOrdering.TrackDuplicateKey);
         }
 
-        albums.Sort(SearchComparer<MediaLibraryAlbum>(normalizedKeyword, album => album.Title));
-        files.Sort(SearchComparer<DbMediaFile>(normalizedKeyword, file => file.Title));
+        albums = SortBySimilarity(albums, normalizedKeyword, album => album.Title);
+        files = SortBySimilarity(files, normalizedKeyword, file => file.Title);
         var artists = successful
             .SelectMany(response => response.Result!.Artists.Select(value =>
                 new RankedSourceItem<MediaLibraryArtist>(response.Source.Source.Id, response.Source.Priority, value)))
@@ -267,19 +267,37 @@ public sealed partial class UnifiedLibraryQueryService : IUnifiedLibraryQuerySer
         var artist = await services.LibraryQuery.GetArtistByTrackPathAsync(media.Path)
             .WaitAsync(cancellationToken).ConfigureAwait(false);
         var name = artist.Name ?? string.Empty;
-        return new UnifiedArtistReference(
-            FederatedLibraryOrdering.NormalizeArtistName(name),
-            name,
-            [media.SourceId],
-            new Dictionary<LibrarySourceId, string> { [media.SourceId] = name });
+        var normalizedName = FederatedLibraryOrdering.NormalizeArtistName(name);
+
+        // Other sources contribute the artist the way browsing coalesces it: by normalized name.
+        var merged = (await SearchAsync(name, cancellationToken).ConfigureAwait(false)).Artists
+            .FirstOrDefault(candidate => string.Equals(candidate.NormalizedName, normalizedName, StringComparison.OrdinalIgnoreCase));
+        if (merged is null)
+        {
+            return new UnifiedArtistReference(
+                normalizedName,
+                name,
+                [media.SourceId],
+                new Dictionary<LibrarySourceId, string> { [media.SourceId] = name });
+        }
+
+        return merged.SourceIds.Contains(media.SourceId)
+            ? merged
+            : merged with
+            {
+                SourceIds = [.. merged.SourceIds, media.SourceId],
+                SourceNames = new Dictionary<LibrarySourceId, string>(merged.SourceNames) { [media.SourceId] = name },
+            };
     }
 
     public async Task<UnifiedCollection<Sourced<DbMediaFile>>> GetArtistTracksAsync(
         UnifiedArtistReference artist,
         CancellationToken cancellationToken = default)
     {
-        var responses = await Task.WhenAll(artist.SourceIds.Select(async (sourceId, priority) =>
+        var priorities = CurrentPriorities();
+        var responses = await Task.WhenAll(artist.SourceIds.Select(async sourceId =>
         {
+            var priority = priorities.GetValueOrDefault(sourceId, int.MaxValue);
             try
             {
                 var services = await ResolveSourceAsync(sourceId, cancellationToken).ConfigureAwait(false);
@@ -316,8 +334,10 @@ public sealed partial class UnifiedLibraryQueryService : IUnifiedLibraryQuerySer
         UnifiedArtistReference artist,
         CancellationToken cancellationToken = default)
     {
-        var responses = await Task.WhenAll(artist.SourceIds.Select(async (sourceId, priority) =>
+        var priorities = CurrentPriorities();
+        var responses = await Task.WhenAll(artist.SourceIds.Select(async sourceId =>
         {
+            var priority = priorities.GetValueOrDefault(sourceId, int.MaxValue);
             try
             {
                 var services = await ResolveSourceAsync(sourceId, cancellationToken).ConfigureAwait(false);
@@ -346,6 +366,19 @@ public sealed partial class UnifiedLibraryQueryService : IUnifiedLibraryQuerySer
         return new UnifiedCollection<Sourced<MediaLibraryAlbum>>(
             values.Select(item => new Sourced<MediaLibraryAlbum>(item.SourceId, item.Value)).ToArray(),
             responses.Where(response => response.Failure is not null).Select(response => response.Failure!).ToArray());
+    }
+
+    /// <summary>Each source's rank in the order the registry holds them now.</summary>
+    private Dictionary<LibrarySourceId, int> CurrentPriorities()
+    {
+        var sources = registry.Sources;
+        var priorities = new Dictionary<LibrarySourceId, int>(sources.Count);
+        for (var priority = 0; priority < sources.Count; priority++)
+        {
+            priorities.TryAdd(sources[priority].Id, priority);
+        }
+
+        return priorities;
     }
 
     private async Task<LibrarySourceServices> ResolveSourceAsync(
@@ -448,25 +481,30 @@ public sealed partial class UnifiedLibraryQueryService : IUnifiedLibraryQuerySer
         return items.Where(item => keySelector(item.Value) is not { } key || owners[key] == item.SourceId).ToList();
     }
 
-    private static IComparer<RankedSourceItem<T>> SearchComparer<T>(
+    private static List<RankedSourceItem<T>> SortBySimilarity<T>(
+        List<RankedSourceItem<T>> items,
         string keyword,
-        Func<T, string?> value) =>
-        Comparer<RankedSourceItem<T>>.Create((first, second) =>
+        Func<T, string?> value)
+    {
+        var scored = items.Select(item =>
+            (Score: Similarity(value(item.Value)?.ToLowerInvariant() ?? string.Empty, keyword), Item: item)).ToList();
+        scored.Sort(static (first, second) =>
         {
-            var result = Similarity(value(second.Value)?.ToLowerInvariant() ?? string.Empty, keyword)
-                .CompareTo(Similarity(value(first.Value)?.ToLowerInvariant() ?? string.Empty, keyword));
+            var result = second.Score.CompareTo(first.Score);
             if (result == 0)
             {
-                result = first.Priority.CompareTo(second.Priority);
+                result = first.Item.Priority.CompareTo(second.Item.Priority);
             }
 
             if (result == 0)
             {
-                result = string.Compare(first.SourceId.Value, second.SourceId.Value, StringComparison.Ordinal);
+                result = string.Compare(first.Item.SourceId.Value, second.Item.SourceId.Value, StringComparison.Ordinal);
             }
 
             return result;
         });
+        return scored.ConvertAll(entry => entry.Item);
+    }
 
     private static double Similarity(string first, string second)
     {
@@ -516,8 +554,8 @@ public sealed partial class UnifiedVideoLibraryQueryService : IUnifiedVideoLibra
     private readonly ILibrarySourceRegistry registry;
     private readonly UnifiedQuerySessionStore sessions = new();
 
-    /// <summary>Stands in for a source that cannot be browsed, keyed so its tree is built once.</summary>
-    private readonly ConcurrentDictionary<LibrarySourceId, IVideoFolderBrowser> indexedBrowsers = new();
+    /// <summary>Stands in for a source that cannot be browsed, kept per connection so its tree is built once.</summary>
+    private readonly ConditionalWeakTable<IVideoLibraryQueryService, IVideoFolderBrowser> indexedBrowsers = new();
 
     public UnifiedVideoLibraryQueryService(ILibrarySourceRegistry registry)
     {
@@ -662,9 +700,9 @@ public sealed partial class UnifiedVideoLibraryQueryService : IUnifiedVideoLibra
         CancellationToken cancellationToken = default)
     {
         var services = await ResolveSourceAsync(sourceId, cancellationToken).ConfigureAwait(false);
-        var browser = services.VideoFolders ?? indexedBrowsers.GetOrAdd(
-            sourceId,
-            _ => new IndexedVideoFolderBrowser(services.VideoLibraryQuery));
+        var browser = services.VideoFolders ?? indexedBrowsers.GetValue(
+            services.VideoLibraryQuery,
+            static query => new IndexedVideoFolderBrowser(query));
         return await browser.ListAsync(folderPath, cancellationToken).ConfigureAwait(false);
     }
 

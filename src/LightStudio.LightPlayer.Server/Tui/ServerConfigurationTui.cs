@@ -53,7 +53,7 @@ internal static class ServerConfigurationTui
         quit.Accepting += (_, e) =>
         {
             e.Handled = true;
-            Leave(app, window, config, path, tabs);
+            Leave(app, window, config, path, tabs, scanTab);
         };
 
         // Escape is the toolkit's quit key and would otherwise drop the edits without asking.
@@ -62,7 +62,7 @@ internal static class ServerConfigurationTui
             if (key == Key.Esc)
             {
                 key.Handled = true;
-                Leave(app, window, config, path, tabs);
+                Leave(app, window, config, path, tabs, scanTab);
             }
         };
 
@@ -87,8 +87,15 @@ internal static class ServerConfigurationTui
         Window window,
         ServerConfiguration config,
         string path,
-        IReadOnlyList<IConfigurationTab> tabs)
+        IReadOnlyList<IConfigurationTab> tabs,
+        LibraryScanTab scanTab)
     {
+        if (scanTab.IsScanning)
+        {
+            MessageBox.ErrorQuery(app, "Scan running", "Wait for the library scan to finish before leaving.", "OK");
+            return;
+        }
+
         switch (MessageBox.Query(app, "Leave", "Save the configuration before leaving?", "_Save", "_Discard", "_Cancel"))
         {
             case 0:

@@ -45,7 +45,7 @@ EM_JS(void, library_function, (sqlite3_context *context, int count, sqlite3_valu
 });
 
 EM_JS(int, library_compare, (int left_length, const void *left, int right_length, const void *right), {
-    const decoder = new TextDecoder();
+    const decoder = Module.textDecoder;
     return Module.libraryCompare(decoder.decode(HEAPU8.subarray(left, left + left_length)),
         decoder.decode(HEAPU8.subarray(right, right + right_length)));
 });

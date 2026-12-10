@@ -32,12 +32,13 @@ internal static class VideoPhotoGainMap
             float3 logarithm = mix(photoGainMin, photoGainMax, pow(encoded, float3(1.0) / photoGainGamma));
             if (photoGainWeight.y > 0.0)
                 logarithm = log2(float3(1.0) + (photoGainWeight.y - 1.0) * pow(encoded, float3(1.961)));
-            if (photoGainWeight.z > 0.0)
-                base = (base + photoOffsetHdr) * exp2(-logarithm) - photoOffsetSdr;
-            float3 adapted = photoGainWeight.x > 0.0
-                ? (max(base, float3(0.0)) + photoOffsetSdr)
-                    * exp2(logarithm * photoGainWeight.x) - photoOffsetHdr
-                : base;
+            float3 adapted = base;
+            if (photoGainWeight.z > 0.0) {
+                if (photoGainWeight.x < 1.0)
+                    adapted = (base + photoOffsetHdr) * exp2(logarithm * (photoGainWeight.x - 1.0)) - photoOffsetSdr;
+            } else if (photoGainWeight.x > 0.0) {
+                adapted = (max(base, float3(0.0)) + photoOffsetSdr) * exp2(logarithm * photoGainWeight.x) - photoOffsetHdr;
+            }
             return float3(dot(photoToBt2020[0], adapted),
                           dot(photoToBt2020[1], adapted),
                           dot(photoToBt2020[2], adapted));

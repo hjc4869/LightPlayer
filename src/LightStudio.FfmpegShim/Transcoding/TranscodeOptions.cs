@@ -269,12 +269,6 @@ public static class VaapiEncoderOptions
 
     public static string NormalizeQualityPreset(string? value) => EncoderQualityPresets.Normalize(value);
 
-    public static bool UsesVariableBitrate(HardwareDecoderSettings settings, string deviceType) =>
-        string.Equals(deviceType, DeviceType, StringComparison.OrdinalIgnoreCase) &&
-        settings.QueryOptions(deviceType, HardwareEncoderApis.EncoderOpen, HardwareEncoderParameters.Options)
-            .TryGetValue("rc_mode", out string? mode) &&
-        string.Equals(mode, VariableBitrateRateControl, StringComparison.OrdinalIgnoreCase);
-
     private static string QualityLevel(string? preset) => NormalizeQualityPreset(preset) switch
     {
         QualityPreset => "1",

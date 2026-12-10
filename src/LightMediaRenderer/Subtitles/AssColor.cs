@@ -35,13 +35,11 @@ internal readonly struct AssColor : IEquatable<AssColor>
 
     public static AssColor Black => new(0, 0, 0);
 
-    public static AssColor Transparent => new(0, 0, 0, 0);
-
     public AssColor WithAlpha(byte alpha) => new(Red, Green, Blue, alpha);
 
     /// <summary>
     /// Parses <c>&amp;HAABBGGRR&amp;</c>, the shorter <c>&amp;HBBGGRR&amp;</c>, or a plain decimal
-    /// integer (which some tools emit for style rows).
+    /// integer, possibly signed (which some tools emit for style rows).
     /// </summary>
     public static bool TryParse(ReadOnlySpan<char> text, out AssColor color)
     {
@@ -79,7 +77,12 @@ internal readonly struct AssColor : IEquatable<AssColor>
             if (!uint.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value))
                 return false;
         }
-        else if (!uint.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+        else if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long number))
+        {
+            // Older tools write signed 32-bit integers; like libass, wrap them modulo 2^32.
+            value = unchecked((uint)number);
+        }
+        else
         {
             return false;
         }
@@ -95,16 +98,16 @@ internal readonly struct AssColor : IEquatable<AssColor>
     public static bool TryParseAlpha(ReadOnlySpan<char> text, out byte alpha)
     {
         alpha = 255;
-        text = text.Trim().TrimStart('&').TrimStart("Hh").TrimEnd('&').Trim();
-        if (text.IsEmpty)
+        text = text.Trim().TrimStart('&').TrimStart("Hh").TrimStart();
+        int digits = 0;
+        while (digits < text.Length && char.IsAsciiHexDigit(text[digits]))
+            digits++;
+
+        if (digits == 0)
             return false;
 
-        if (text.Length > 2)
-            text = text[..2];
-
-        if (!byte.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte transparency))
-            return false;
-
+        // As in VSFilter and libass, only the low byte of a longer number counts.
+        byte transparency = byte.Parse(text[Math.Max(0, digits - 2)..digits], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
         alpha = (byte)(255 - transparency);
         return true;
     }

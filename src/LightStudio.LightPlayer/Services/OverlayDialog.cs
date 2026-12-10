@@ -7,7 +7,6 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
-using Avalonia.VisualTree;
 
 using Strings = LightStudio.LightPlayer.Strings;
 
@@ -78,6 +77,9 @@ internal static class OverlayDialog
         string confirmLabel,
         CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+            return false;
+
         var confirmed = false;
         var body = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap };
 
@@ -96,12 +98,14 @@ internal static class OverlayDialog
         buttons.Children.Add(cancel);
         buttons.Children.Add(confirm);
 
-        Control content = BuildContent(title, body, buttons);
+        // The overlay task completes once this card is dismissed or replaced by another overlay.
+        Task shown = host.ShowOverlayAsync(BuildContent(title, body, buttons));
         using CancellationTokenRegistration registration = cancellationToken.Register(() => Dispatcher.UIThread.Post(() =>
         {
-            if (content.IsAttachedToVisualTree())
+            if (!shown.IsCompleted)
                 host.CloseOverlay();
         }));
-        return await ShowForResultAsync(host, content, () => confirmed);
+        await shown;
+        return confirmed;
     }
 }

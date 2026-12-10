@@ -736,7 +736,7 @@
             <Setter Property="Theme" Value="{StaticResource IosSlider}" />
         </Style>
         <!-- Progress sliders in bars keep a slimmer thumb within their row. -->
-        <Style Selector="^ controls|PlaybackProgressSlider">
+        <Style Selector="^ Slider.playbackProgress">
             <Style Selector="^ /template/ Track#PART_Track">
                 <Setter Property="MinHeight" Value="22" />
             </Style>

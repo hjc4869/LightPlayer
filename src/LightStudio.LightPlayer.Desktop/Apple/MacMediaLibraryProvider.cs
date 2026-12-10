@@ -407,17 +407,38 @@ internal sealed class MacPhotoLibraryReader : ISystemMediaReader
         var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + Path.GetExtension(resource.FileName));
         try
         {
-            await MacPhotoLibrary.ExportAsync(resource, file).WaitAsync(cancellationToken).ConfigureAwait(false);
-            return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.DeleteOnClose);
-        }
-        catch
-        {
-            File.Delete(file);
-            throw;
+            var export = MacPhotoLibrary.ExportAsync(resource, file);
+            try
+            {
+                await export.WaitAsync(cancellationToken).ConfigureAwait(false);
+                return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.DeleteOnClose);
+            }
+            catch
+            {
+                DeleteWhenWritten(export, file);
+                throw;
+            }
         }
         finally
         {
             ObjC.Send(resource.Resource, ObjC.Sel("release"));
         }
     }
+
+    // Photos cannot cancel a write, so the copy is deleted once the write ends.
+    private static void DeleteWhenWritten(Task export, string file) => export.ContinueWith(
+        _ =>
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                AppLog.Warning("macOS.MediaLibrary", $"Could not delete the copy {file}.", exception);
+            }
+        },
+        CancellationToken.None,
+        TaskContinuationOptions.ExecuteSynchronously,
+        TaskScheduler.Default);
 }

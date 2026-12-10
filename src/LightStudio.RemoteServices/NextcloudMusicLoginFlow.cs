@@ -35,7 +35,7 @@ internal static class NextcloudMusicLoginFlow
         var requestedServer = ServerRoot(serverAddress);
         var flow = await BeginAsync(client, requestedServer, cancellationToken).ConfigureAwait(false);
         await openBrowser(flow.LoginUri, cancellationToken).ConfigureAwait(false);
-        var credentials = await PollAsync(client, flow, cancellationToken).ConfigureAwait(false);
+        var credentials = await PollAsync(client, requestedServer, flow, cancellationToken).ConfigureAwait(false);
 
         MusicKey? musicKey = null;
         var musicKeyDescription = $"Light Media Center {Guid.NewGuid():N}";
@@ -118,13 +118,14 @@ internal static class NextcloudMusicLoginFlow
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
         var poll = document.RootElement.GetProperty("poll");
         return new LoginFlow(
-            new Uri(RequiredString(document.RootElement, "login"), UriKind.Absolute),
-            new Uri(RequiredString(poll, "endpoint"), UriKind.Absolute),
+            RequireServerHost(server, new Uri(RequiredString(document.RootElement, "login"), UriKind.Absolute)),
+            RequireServerHost(server, new Uri(RequiredString(poll, "endpoint"), UriKind.Absolute)),
             RequiredString(poll, "token"));
     }
 
     private static async Task<LoginCredentials> PollAsync(
         HttpClient client,
+        Uri requestedServer,
         LoginFlow flow,
         CancellationToken cancellationToken)
     {
@@ -147,7 +148,7 @@ internal static class NextcloudMusicLoginFlow
             response.EnsureSuccessStatusCode();
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-            var server = ServerRoot(RequiredString(document.RootElement, "server"));
+            var server = RequireServerHost(requestedServer, ServerRoot(RequiredString(document.RootElement, "server")));
             if (server.Scheme != Uri.UriSchemeHttps)
             {
                 throw new InvalidDataException("Nextcloud Login Flow returned a non-HTTPS server address.");
@@ -297,6 +298,24 @@ internal static class NextcloudMusicLoginFlow
         }
         builder.Path = path + "/";
         return builder.Uri;
+    }
+
+    // Login Flow addresses must stay on the requested server; only an upgrade from HTTP to HTTPS is accepted.
+    private static Uri RequireServerHost(Uri requestedServer, Uri address)
+    {
+        var sameOrigin = address.Scheme == requestedServer.Scheme && address.Port == requestedServer.Port;
+        var upgraded = requestedServer.Scheme == Uri.UriSchemeHttp
+            && address.Scheme == Uri.UriSchemeHttps
+            && requestedServer.IsDefaultPort
+            && address.IsDefaultPort;
+        if (!(sameOrigin || upgraded)
+            || (address.Scheme != Uri.UriSchemeHttp && address.Scheme != Uri.UriSchemeHttps)
+            || !string.Equals(address.IdnHost, requestedServer.IdnHost, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"Nextcloud Login Flow returned an address outside {requestedServer.GetLeftPart(UriPartial.Authority)}.");
+        }
+        return address;
     }
 
     private static string RequiredString(JsonElement value, string propertyName) =>

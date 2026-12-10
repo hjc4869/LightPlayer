@@ -108,37 +108,58 @@ public sealed class DesktopMultimediaPlatformIO : IMultiMediaPlatformIO, IVideoD
         return Task.Run(() => ResolveFileRelativeTo(sourceFilePath, referencedFileName), cancellationToken);
     }
 
-    public Task<IFile[]> ListFilesFullNameInPathAsync(string path)
+    public Task<IFile[]> ListFilesFullNameInPathAsync(string path) =>
+        ListFilesFullNameInPathAsync(path, CancellationToken.None);
+
+    public Task<IFile[]> ListFilesFullNameInPathAsync(string path, CancellationToken cancellationToken)
     {
-        return Task.Run(() => ListAccessibleEntries<IFile>(path, Directory.EnumerateFiles,
-            file => new FileSystemFile(new FileInfo(file))));
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.Run(() => ListAccessibleEntries<IFile>(path, Directory.EnumerateFiles, file =>
+        {
+            var info = new FileInfo(file);
+            var entry = new FileSystemFile(info);
+            return (info.Attributes & FileAttributes.Hidden) != 0 ? null : entry;
+        }, cancellationToken), cancellationToken);
     }
 
-    public Task<string[]> ListFoldersFullNameInPathAsync(string path)
+    public Task<string[]> ListFoldersFullNameInPathAsync(string path) =>
+        ListFoldersFullNameInPathAsync(path, CancellationToken.None);
+
+    public Task<string[]> ListFoldersFullNameInPathAsync(string path, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         return Task.Run(() => ListAccessibleEntries(path, Directory.EnumerateDirectories, folder =>
         {
+            if ((File.GetAttributes(folder) & FileAttributes.Hidden) != 0)
+            {
+                return null;
+            }
             using var entries = Directory.EnumerateFileSystemEntries(folder).GetEnumerator();
             entries.MoveNext();
             return folder;
-        }));
+        }, cancellationToken), cancellationToken);
     }
 
-    private static T[] ListAccessibleEntries<T>(string path, Func<string, IEnumerable<string>> enumerate, Func<string, T> read)
+    /// <summary>Lists the visible entries <paramref name="read"/> accepts; it returns null for a hidden entry.</summary>
+    private static T[] ListAccessibleEntries<T>(
+        string path,
+        Func<string, IEnumerable<string>> enumerate,
+        Func<string, T?> read,
+        CancellationToken cancellationToken)
+        where T : class
     {
         var result = new List<T>();
         try
         {
             foreach (var entry in enumerate(path))
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
-                    if (Path.GetFileName(entry).StartsWith('.') ||
-                        (File.GetAttributes(entry) & FileAttributes.Hidden) != 0)
+                    if (!Path.GetFileName(entry).StartsWith('.') && read(entry) is { } value)
                     {
-                        continue;
+                        result.Add(value);
                     }
-                    result.Add(read(entry));
                 }
                 catch (Exception exception) when (FileAccessErrors.IsAccessDenied(exception))
                 {
@@ -153,8 +174,12 @@ public sealed class DesktopMultimediaPlatformIO : IMultiMediaPlatformIO, IVideoD
         return result.ToArray();
     }
 
-    public Task<MediaInfo> GetMediaInfoAsync(string mediaFilePath)
+    public Task<MediaInfo> GetMediaInfoAsync(string mediaFilePath) =>
+        GetMediaInfoAsync(mediaFilePath, CancellationToken.None);
+
+    public Task<MediaInfo> GetMediaInfoAsync(string mediaFilePath, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         return Task.Run(() =>
         {
             string fullPath = Path.GetFullPath(mediaFilePath);
@@ -168,7 +193,7 @@ public sealed class DesktopMultimediaPlatformIO : IMultiMediaPlatformIO, IVideoD
 
             var mediaInfo = FfmpegCodec.GetMediaInfoFromStream(File.OpenRead(fullPath));
             return FfmpegMediaInfoMapper.Create(mediaInfo);
-        });
+        }, cancellationToken);
     }
 
     public Task<VideoProbeInfo?> ProbeVideoAsync(

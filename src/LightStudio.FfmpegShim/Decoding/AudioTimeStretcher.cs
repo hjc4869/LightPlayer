@@ -98,6 +98,35 @@ internal sealed class AudioTimeStretcher
 
     public void ClearOutput() => outputFrames = 0;
 
+    /// <summary>
+    /// Emits what is still held as though silence followed it, for the end of the stream, and
+    /// starts over afterwards.
+    /// </summary>
+    public void Flush()
+    {
+        if (inputFrames == 0)
+            return;
+
+        long end = consumedFrames + inputFrames;
+        int limit = outputFrames + (int)Math.Ceiling(inputFrames / speed);
+        while (consumedFrames < end)
+        {
+            if (inputFrames < requiredFrames)
+            {
+                EnsureLength(ref input, requiredFrames * channels);
+                Array.Clear(input, inputFrames * channels, (requiredFrames - inputFrames) * channels);
+                inputFrames = requiredFrames;
+            }
+
+            Step();
+        }
+
+        int emitted = Math.Min(outputFrames, limit);
+        Reset();
+        outputFrames = emitted;
+        consumedFrames = end;
+    }
+
     /// <summary>Drops everything held, for a seek or a break in the source.</summary>
     public void Reset()
     {

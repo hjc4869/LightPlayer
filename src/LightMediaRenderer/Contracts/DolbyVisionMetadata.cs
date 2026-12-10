@@ -135,10 +135,10 @@ public sealed class DolbyVisionMetadata
 			return false;
 		}
 
-		foreach (float[] values in (float[][])[NlqOffset, NlqDeadzoneSlope, NlqDeadzoneThreshold, NonlinearOffset, NonlinearMatrix, LinearMatrix])
+		if (!AllFinite(NlqOffset) || !AllFinite(NlqDeadzoneSlope) || !AllFinite(NlqDeadzoneThreshold) ||
+			!AllFinite(NonlinearOffset) || !AllFinite(NonlinearMatrix) || !AllFinite(LinearMatrix))
 		{
-			if (!AllFinite(values))
-				return false;
+			return false;
 		}
 
 		foreach (DolbyVisionReshapingCurve curve in Curves)

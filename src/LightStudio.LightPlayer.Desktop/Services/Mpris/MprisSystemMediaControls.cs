@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Services;
 using LightStudio.LightPlayer.Services.Playback;
@@ -28,7 +29,9 @@ namespace LightStudio.LightPlayer.Desktop.Services.Mpris;
 ///
 /// <see cref="SetNowPlaying"/> / <see cref="SetPlaybackState"/> are invoked on the
 /// UI thread; transport methods (<c>Next</c>, <c>PlayPause</c>, ...) are invoked on
-/// the D-Bus read loop. Shared state is guarded by <see cref="gate"/>.
+/// the D-Bus read loop. Shared state is guarded by <see cref="gate"/>. Artwork files are written
+/// and removed in call order on a background queue, and an artwork superseded meanwhile is never
+/// published.
 /// </remarks>
 internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMediaControls, IDisposable
 {
@@ -46,6 +49,7 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
     private readonly string busName;
     private readonly string artworkDirectory;
     private readonly object gate = new();
+    private readonly object emitGate = new();
 
     private DBusConnection? connection;
     private volatile bool connected;
@@ -60,6 +64,8 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
     private string artUrl = string.Empty;
     private long trackCounter;
     private ObjectPath trackId = NoTrackPath;
+    private long artworkGeneration;
+    private Task artworkWork = Task.CompletedTask;
 
     // Progress state in microseconds (the MPRIS unit). lastProgressTicks is a Stopwatch
     // timestamp used to interpolate the expected position for seek detection; 0 means
@@ -73,7 +79,7 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
         this.identity = identity;
         busName = $"org.mpris.MediaPlayer2.{busNameSuffix}";
         artworkDirectory = System.IO.Path.Combine(AppPaths.CacheDirectory, "MprisArtwork");
-        ResetArtworkDirectory();
+        QueueArtworkWork(DeleteUnpublishedArtwork);
         _ = Task.Run(InitializeAsync);
     }
 
@@ -112,8 +118,10 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
             this.album = album;
             // A new track invalidates the previous artwork until it is resolved.
             artUrl = string.Empty;
+            artworkGeneration++;
             // A fresh, unique track id signals a new track to MPRIS clients.
-            trackId = new ObjectPath($"/org/mpris/MediaPlayer2/Track/{++trackCounter}");
+            // Paths under /org/mpris are reserved by the specification.
+            trackId = new ObjectPath($"{AppInfo.ObjectPath}/Track/{++trackCounter}");
             // Reset the timeline so Position / mpris:length never report stale values from
             // the previous track before the first progress tick of the new one arrives.
             positionMicros = 0;
@@ -121,16 +129,24 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
             lastProgressTicks = 0;
         }
 
-        ResetArtworkDirectory();
         EmitPlayerChanged("Metadata");
+        QueueArtworkWork(DeleteUnpublishedArtwork);
     }
 
     public void SetPlaybackState(bool isPlaying, bool hasItem)
     {
         lock (gate)
         {
+            var status = !hasItem ? StatusStopped : isPlaying ? StatusPlaying : StatusPaused;
+            if (status != playbackStatus && lastProgressTicks != 0)
+            {
+                // Re-base the interpolation so time spent paused is never counted as playback.
+                positionMicros = CurrentPositionMicrosLocked();
+                lastProgressTicks = Stopwatch.GetTimestamp();
+            }
+
             this.hasItem = hasItem;
-            playbackStatus = !hasItem ? StatusStopped : isPlaying ? StatusPlaying : StatusPaused;
+            playbackStatus = status;
             if (!hasItem)
             {
                 trackId = NoTrackPath;
@@ -146,27 +162,24 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
 
     public void SetArtwork(byte[]? artworkContent)
     {
-        var artworkUri = string.Empty;
-        if (ResetArtworkDirectory() && artworkContent is { Length: > 0 })
+        long generation;
+        lock (gate)
         {
-            try
+            generation = ++artworkGeneration;
+            if (artworkContent is not { Length: > 0 })
             {
-                var path = System.IO.Path.Combine(artworkDirectory, System.IO.Path.GetRandomFileName());
-                File.WriteAllBytes(path, artworkContent);
-                artworkUri = new Uri(path).AbsoluteUri;
-            }
-            catch
-            {
-                // Artwork is optional; an unwritable cache directory leaves it unset.
+                artUrl = string.Empty;
             }
         }
 
-        lock (gate)
+        if (artworkContent is { Length: > 0 })
         {
-            artUrl = artworkUri;
+            QueueArtworkWork(() => WriteArtwork(artworkContent, generation));
+            return;
         }
 
         EmitPlayerChanged("Metadata");
+        QueueArtworkWork(DeleteUnpublishedArtwork);
     }
 
     public void SetPlaybackProgress(TimeSpan position, TimeSpan duration)
@@ -278,9 +291,28 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
             }
 
             case "Set" when request.SignatureAsString == "ssv":
-                // No writable properties are exposed; acknowledge without changing state.
-                ReplyEmpty(context);
+            {
+                // Every exposed property is read-only.
+                var reader = request.GetBodyReader();
+                var iface = reader.ReadString();
+                var prop = reader.ReadString();
+                var known = iface switch
+                {
+                    MprisProtocol.RootInterface => Array.IndexOf(RootPropertyNames, prop) >= 0,
+                    MprisProtocol.PlayerInterface => Array.IndexOf(PlayerPropertyNames, prop) >= 0,
+                    _ => false,
+                };
+                if (known)
+                {
+                    context.ReplyError("org.freedesktop.DBus.Error.PropertyReadOnly", $"Property '{prop}' is read-only.");
+                }
+                else
+                {
+                    context.ReplyError("org.freedesktop.DBus.Error.InvalidArgs", $"No such property '{prop}'.");
+                }
+
                 return;
+            }
         }
     }
 
@@ -361,7 +393,7 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
         long target;
         lock (gate)
         {
-            target = positionMicros + offsetMicros;
+            target = CurrentPositionMicrosLocked() + offsetMicros;
         }
 
         RaiseSeek(target);
@@ -487,7 +519,7 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
                 writer.WriteVariantString(identity);
                 return true;
             case "DesktopEntry":
-                writer.WriteVariantString(string.Empty);
+                writer.WriteVariantString(AppInfo.AppId);
                 return true;
             case "SupportedUriSchemes":
             case "SupportedMimeTypes":
@@ -625,21 +657,76 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
     private static void ReplyEmpty(MethodContext context)
         => context.Reply(context.CreateReplyWriter(null).CreateMessage());
 
-    private bool ResetArtworkDirectory()
+    private void QueueArtworkWork(Action work)
     {
+        lock (gate)
+        {
+            artworkWork = artworkWork.ContinueWith(
+                _ => work(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+    }
+
+    // Artwork queue: publishes the written file unless a newer artwork or track came first.
+    private void WriteArtwork(byte[] content, long generation)
+    {
+        var artworkUri = string.Empty;
         try
         {
-            if (Directory.Exists(artworkDirectory))
+            Directory.CreateDirectory(artworkDirectory);
+            var path = System.IO.Path.Combine(artworkDirectory, System.IO.Path.GetRandomFileName());
+            File.WriteAllBytes(path, content);
+            artworkUri = new Uri(path).AbsoluteUri;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warning("SystemMediaControls.MPRIS", "Could not write the artwork file.", ex);
+        }
+
+        bool current;
+        lock (gate)
+        {
+            current = generation == artworkGeneration;
+            if (current)
             {
-                Directory.Delete(artworkDirectory, recursive: true);
+                artUrl = artworkUri;
+            }
+        }
+
+        if (current)
+        {
+            EmitPlayerChanged("Metadata");
+        }
+
+        DeleteUnpublishedArtwork();
+    }
+
+    // Artwork queue: removes every artwork file the metadata no longer points at.
+    private void DeleteUnpublishedArtwork()
+    {
+        string published;
+        lock (gate)
+        {
+            published = artUrl;
+        }
+
+        try
+        {
+            if (!Directory.Exists(artworkDirectory))
+            {
+                return;
             }
 
-            Directory.CreateDirectory(artworkDirectory);
-            return true;
+            foreach (var file in Directory.GetFiles(artworkDirectory))
+            {
+                if (new Uri(file).AbsoluteUri != published)
+                {
+                    File.Delete(file);
+                }
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            return false;
+            AppLog.Warning("SystemMediaControls.MPRIS", "Could not remove old artwork files.", ex);
         }
     }
 
@@ -677,7 +764,7 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
 
             // Push the current snapshot now that subscribers can receive it.
             EmitPlayerChanged(
-                "PlaybackStatus", "Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause");
+                "PlaybackStatus", "Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause", "CanSeek");
         }
         catch (Exception ex)
         {
@@ -700,10 +787,12 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
             connected = false;
             conn = connection;
             connection = null;
+            artUrl = string.Empty;
+            artworkGeneration++;
         }
 
         conn?.Dispose();
-        ResetArtworkDirectory();
+        QueueArtworkWork(DeleteUnpublishedArtwork);
     }
 
     // ---- Helpers -------------------------------------------------------
@@ -720,30 +809,34 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
 
         try
         {
-            var writer = conn.GetMessageWriter();
-            writer.WriteSignalHeader(
-                path: MprisProtocol.ObjectPath,
-                @interface: "org.freedesktop.DBus.Properties",
-                signature: "sa{sv}as",
-                member: "PropertiesChanged");
-
-            // interface_name
-            writer.WriteString(MprisProtocol.PlayerInterface);
-
-            // changed_properties: a{sv}
-            var dictStart = writer.WriteDictionaryStart();
-            foreach (var prop in properties)
+            // Snapshot and send as one step, so a signal from the artwork queue never overtakes a newer one.
+            lock (emitGate)
             {
-                WritePropertyEntry(ref writer, prop, root: false);
+                var writer = conn.GetMessageWriter();
+                writer.WriteSignalHeader(
+                    path: MprisProtocol.ObjectPath,
+                    @interface: "org.freedesktop.DBus.Properties",
+                    signature: "sa{sv}as",
+                    member: "PropertiesChanged");
+
+                // interface_name
+                writer.WriteString(MprisProtocol.PlayerInterface);
+
+                // changed_properties: a{sv}
+                var dictStart = writer.WriteDictionaryStart();
+                foreach (var prop in properties)
+                {
+                    WritePropertyEntry(ref writer, prop, root: false);
+                }
+
+                writer.WriteDictionaryEnd(dictStart);
+
+                // invalidated_properties: as (empty because values are always included above)
+                var invalidated = writer.WriteArrayStart(DBusType.String);
+                writer.WriteArrayEnd(invalidated);
+
+                conn.TrySendMessage(writer.CreateMessage());
             }
-
-            writer.WriteDictionaryEnd(dictStart);
-
-            // invalidated_properties: as (empty because values are always included above)
-            var invalidated = writer.WriteArrayStart(DBusType.String);
-            writer.WriteArrayEnd(invalidated);
-
-            conn.TrySendMessage(writer.CreateMessage());
         }
         catch
         {
@@ -806,7 +899,19 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
     {
         lock (gate)
         {
+            return CurrentPositionMicrosLocked();
+        }
+    }
+
+    // Progress arrives in UI ticks, so while playing the position is interpolated from the last one.
+    private long CurrentPositionMicrosLocked()
+    {
+        if (playbackStatus != StatusPlaying || lastProgressTicks == 0)
+        {
             return positionMicros;
         }
+
+        var position = positionMicros + (long)(Stopwatch.GetElapsedTime(lastProgressTicks).TotalMilliseconds * 1000.0);
+        return lengthMicros > 0 ? Math.Min(position, lengthMicros) : position;
     }
 }

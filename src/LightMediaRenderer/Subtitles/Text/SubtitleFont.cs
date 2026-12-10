@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using LightMediaRenderer.Contracts;
 using HarfBuzzSharp;
@@ -17,7 +18,8 @@ namespace LightMediaRenderer.Subtitles.Text;
 /// The HarfBuzz font is scaled to the face's units-per-em rather than to a point size, so a single
 /// instance serves every size the script asks for: advances come back in design units and the layout
 /// multiplies them by <c>size / </c><see cref="UnitsPerEm"/>. Building one of these means reading the
-/// whole font file, which is exactly why they are cached.
+/// whole font file, which is exactly why they are cached, and typefaces whose files hold the same face
+/// share one copy.
 /// </remarks>
 internal sealed class SubtitleFont : IDisposable
 {
@@ -27,12 +29,14 @@ internal sealed class SubtitleFont : IDisposable
     private readonly HbBlob blob;
     private readonly HbFace face;
     private readonly SKFont glyphFont;
+    private readonly bool ownsShaper;
 
-    private SubtitleFont(SKTypeface typeface, HbBlob blob, HbFace face, HbFont font, bool syntheticItalic)
+    private SubtitleFont(SKTypeface typeface, HbBlob blob, HbFace face, HbFont font, bool syntheticItalic, bool ownsShaper)
     {
         Typeface = typeface;
         this.blob = blob;
         this.face = face;
+        this.ownsShaper = ownsShaper;
         glyphFont = new SKFont(typeface);
         Shaper = font;
         UnitsPerEm = typeface.UnitsPerEm > 0 ? typeface.UnitsPerEm : 1000;
@@ -81,7 +85,11 @@ internal sealed class SubtitleFont : IDisposable
     public float GetVerticalAdvance(ushort glyph)
         => Math.Abs(Shaper.GetVerticalGlyphAdvance(glyph)) / (float)UnitsPerEm;
 
-    public static SubtitleFont? TryCreate(SKTypeface typeface, bool italicRequested)
+    /// <param name="loaded">
+    /// Fonts that can lend their shaping data, owned by the same cache and disposed along with the result.
+    /// </param>
+    public static unsafe SubtitleFont? TryCreate(SKTypeface typeface, bool italicRequested,
+        IEnumerable<SubtitleFont?> loaded)
     {
         SKStreamAsset? stream = null;
         IntPtr buffer = IntPtr.Zero;
@@ -98,6 +106,18 @@ internal sealed class SubtitleFont : IDisposable
             if (stream.Read(buffer, length) != length)
                 return null;
 
+            bool syntheticItalic = italicRequested && !typeface.IsItalic;
+            var data = new ReadOnlySpan<byte>((void*)buffer, length);
+            foreach (SubtitleFont? other in loaded)
+            {
+                // A synthesized style, or the same face asked for in another style, reads the same bytes.
+                if (other is not null && other.face.Index == index && other.blob.Length == length &&
+                    other.blob.AsSpan().SequenceEqual(data))
+                {
+                    return new SubtitleFont(typeface, other.blob, other.face, other.Shaper, syntheticItalic, ownsShaper: false);
+                }
+            }
+
             IntPtr owned = buffer;
             var blob = new HbBlob(owned, length, MemoryMode.ReadOnly, () => Marshal.FreeHGlobal(owned));
             buffer = IntPtr.Zero;
@@ -113,7 +133,7 @@ internal sealed class SubtitleFont : IDisposable
             font.SetScale(face.UnitsPerEm, face.UnitsPerEm);
             font.SetFunctionsOpenType();
 
-            return new SubtitleFont(typeface, blob, face, font, italicRequested && !typeface.IsItalic);
+            return new SubtitleFont(typeface, blob, face, font, syntheticItalic, ownsShaper: true);
         }
         catch (Exception)
         {
@@ -132,6 +152,9 @@ internal sealed class SubtitleFont : IDisposable
     {
         // The typeface is not ours to dispose: the font manager hands out shared instances.
         glyphFont.Dispose();
+        if (!ownsShaper)
+            return;
+
         Shaper.Dispose();
         face.Dispose();
         blob.Dispose();

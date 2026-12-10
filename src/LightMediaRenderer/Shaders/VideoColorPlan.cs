@@ -80,13 +80,6 @@ internal sealed class VideoColorPlan
     private static readonly VideoSdrToneMappingOptions AutomaticBt2390 =
         new() { Algorithm = VideoSdrToneMappingAlgorithm.Bt2390, Bt2390KneeOffset = 0.5f };
 
-    private static readonly float[] DolbyVisionLmsToRgb =
-    [
-        3.06441879f, -2.16597676f, 0.10155818f,
-        -0.65612108f, 1.78554118f, -0.12943749f,
-        0.01736321f, -0.04725154f, 1.03004253f,
-    ];
-
     private VideoColorPlan(Dictionary<string, float[]> uniforms) => Uniforms = uniforms;
 
     private string? DolbyVisionStage { get; init; }
@@ -193,6 +186,10 @@ internal sealed class VideoColorPlan
     /// </summary>
     public static bool NeedsDeinterlacing(VideoFrame frame) => frame.FieldOrder.IsInterlaced();
 
+    /// <summary>The transfer of the decoded signal: Dolby Vision reconstructs PQ however the base layer is tagged.</summary>
+    public static VideoColorTransfer SignalTransfer(VideoFrame frame) =>
+        frame.DolbyVision.IsApplicable ? VideoColorTransfer.Pq : frame.ColorTransfer;
+
     public static VideoColorPlan Create(
         VideoFrame frame,
         VideoPlanarLayout layout,
@@ -210,7 +207,7 @@ internal sealed class VideoColorPlan
             frame.DolbyVision.EnhancementLayerResidual &&
             enhancementLayer is not null;
         bool hdr10Plus = !dolbyVision && frame.Hdr10Plus.IsPresent;
-        VideoColorTransfer colorTransfer = dolbyVision ? VideoColorTransfer.Pq : frame.ColorTransfer;
+        VideoColorTransfer colorTransfer = SignalTransfer(frame);
         VideoColorPrimaries colorPrimaries = dolbyVision ? VideoColorPrimaries.Bt2020 : frame.ColorPrimaries;
         bool hdr = colorTransfer is VideoColorTransfer.Pq or VideoColorTransfer.Hlg or VideoColorTransfer.AppleLog;
         VideoColorPrimaries outputPrimaries = target.GetPrimaries();
@@ -352,7 +349,7 @@ internal sealed class VideoColorPlan
 
         bool hdr10PlusToneMap = toneMap &&
             (!customToneMap || toneOptions.Algorithm == VideoSdrToneMappingAlgorithm.Auto) &&
-            hdr10Plus && HasAuthoredCurve(frame.Hdr10Plus);
+            hdr10Plus && VideoToneCurve.HasAuthoredCurve(frame.Hdr10Plus);
         bool sceneAdaptiveToneMap = toneMap && !hdr10PlusToneMap && (customToneMap
             ? toneOptions.Algorithm is VideoSdrToneMappingAlgorithm.Auto or VideoSdrToneMappingAlgorithm.Spline
             : dolbyVision || hdr10Plus);
@@ -370,15 +367,11 @@ internal sealed class VideoColorPlan
         }
         else if (sceneAdaptiveToneMap)
         {
-            AddSceneAdaptiveToneUniforms(
-                uniforms,
-                NitsToPq(dolbyVision ? PqToNits(frame.DolbyVision.SourceMinimumPq) : 0),
-                NitsToPq(dolbyVision
-                    ? PqToNits(frame.DolbyVision.SceneAveragePq)
-                    : frame.Hdr10Plus.SceneAverageLuminance),
-                NitsToPq(sourcePeak),
-                NitsToPq((float)toneMapPeak),
+            VideoToneCurve curve = VideoToneCurve.SceneAdaptive(frame, dolbyVision, sourcePeak, (float)toneMapPeak,
                 customToneMap ? toneOptions : HdrSplineOptions);
+            uniforms[VideoShaderUniforms.ToneParams] = curve.Parameters;
+            uniforms[VideoShaderUniforms.ToneCurve0] = curve.Curve0;
+            uniforms[VideoShaderUniforms.ToneCurve1] = curve.Curve1;
         }
         else if (staticToneCurve == VideoSdrToneMappingAlgorithm.Bt2446A)
         {
@@ -397,8 +390,8 @@ internal sealed class VideoColorPlan
         }
         else if (toneMap)
         {
-            float sourceMax = NitsToPq(sourcePeak);
-            float targetMax = NitsToPq((float)toneMapPeak);
+            float sourceMax = VideoToneCurve.NitsToPq(sourcePeak);
+            float targetMax = VideoToneCurve.NitsToPq((float)toneMapPeak);
             uniforms[VideoShaderUniforms.ToneParams] =
                 [sourceMax, targetMax, targetMax / sourceMax, customToneMap ? toneOptions.Bt2390KneeOffset : 0.5f];
         }
@@ -572,7 +565,7 @@ internal sealed class VideoColorPlan
         VideoToneCurve curve = !toneMap
             ? new VideoToneCurve()
             : customToneMap && toneOptions.Algorithm is VideoSdrToneMappingAlgorithm.Auto or VideoSdrToneMappingAlgorithm.Spline
-                ? VideoToneCurve.Spline(0, 0, NitsToPq(sourcePeak), NitsToPq(toneMapPeak), toneOptions)
+                ? VideoToneCurve.Spline(0, 0, VideoToneCurve.NitsToPq(sourcePeak), VideoToneCurve.NitsToPq(toneMapPeak), toneOptions)
                 : customToneMap && toneOptions.Algorithm == VideoSdrToneMappingAlgorithm.Bt2446A
                     ? VideoToneCurve.Bt2446A(sourcePeak, toneMapPeak)
                     : VideoToneCurve.Bt2390(sourcePeak, toneMapPeak, customToneMap ? toneOptions.Bt2390KneeOffset : 0.5f);
@@ -633,18 +626,12 @@ internal sealed class VideoColorPlan
     {
         bool dolbyVision = frame.DolbyVision.IsApplicable;
         bool hdr10Plus = !dolbyVision && frame.Hdr10Plus.IsPresent;
-        if (!output.AdaptsToDisplay || hdr10Plus && HasAuthoredCurve(frame.Hdr10Plus))
+        if (!output.AdaptsToDisplay || hdr10Plus && VideoToneCurve.HasAuthoredCurve(frame.Hdr10Plus))
             return VideoSdrToneMappingOptions.Default;
         if (output.ToneMapPeakNits <= output.LinearNitsPerUnit)
             return AutomaticSdrSpline;
         return dolbyVision || hdr10Plus ? AutomaticHdrSpline : AutomaticBt2390;
     }
-
-    // FFmpeg can carry local selectors, but libplacebo's global color mapping likewise uses
-    // processing window zero. The remaining windows stay on the frame for diagnostics.
-    private static bool HasAuthoredCurve(Hdr10PlusMetadata metadata) =>
-        metadata.Windows[0] is { ToneMapping: true, AnchorCount: > 0 } &&
-        metadata.TargetedSystemDisplayMaximumLuminance > 0;
 
     private static bool HasDynamicPeak(VideoFrame frame) => frame.DolbyVision.IsApplicable
         ? frame.DolbyVision.EffectivePeakLuminance > 0
@@ -905,13 +892,7 @@ internal sealed class VideoColorPlan
         if (DolbyVision)
             return;
 
-        (double kr, double kb) = frame.ColorSpace switch
-        {
-            VideoColorSpace.Bt601 => (0.299, 0.114),
-            VideoColorSpace.Bt2020 => (0.2627, 0.0593),
-            _ => (0.2126, 0.0722),
-        };
-
+        (double kr, double kb) = VideoColorMatrices.YCbCrWeights(frame.ColorSpace);
         double kg = 1.0 - kr - kb;
         bool full = frame.ColorRange == VideoColorRange.Full;
 
@@ -967,10 +948,8 @@ internal sealed class VideoColorPlan
     {
         uniforms[VideoShaderUniforms.DoviParams] =
             [(float)layout.SampleScale, (float)(enhancementLayout?.SampleScale ?? 0), 0, 0];
-        uniforms[VideoShaderUniforms.DoviNonlinearMatrix] =
-            CreateDolbyVisionNonlinearMatrix(metadata.NonlinearMatrix, metadata.NonlinearOffset);
-        uniforms[VideoShaderUniforms.DoviLinearMatrix] =
-            CreateDolbyVisionLinearMatrix(metadata.LinearMatrix);
+        uniforms[VideoShaderUniforms.DoviNonlinearMatrix] = VideoColorMatrices.DolbyVisionNonlinear(metadata);
+        uniforms[VideoShaderUniforms.DoviLinearMatrix] = VideoColorMatrices.DolbyVisionLinear(metadata);
         if (enhancementLayout is not null)
         {
             uniforms[VideoShaderUniforms.DoviNlqOffset] = metadata.NlqOffset;
@@ -1009,42 +988,6 @@ internal sealed class VideoColorPlan
         }
     }
 
-    private static float[] CreateDolbyVisionNonlinearMatrix(float[] matrix, float[] offset)
-    {
-        var affine = new float[12];
-        for (int row = 0; row < 3; row++)
-        {
-            int source = row * 3;
-            int destination = row * 4;
-            affine[destination] = matrix[source];
-            affine[destination + 1] = matrix[source + 1];
-            affine[destination + 2] = matrix[source + 2];
-            affine[destination + 3] = -(
-                matrix[source] * offset[0] +
-                matrix[source + 1] * offset[1] +
-                matrix[source + 2] * offset[2]);
-        }
-
-        return affine;
-    }
-
-    private static float[] CreateDolbyVisionLinearMatrix(float[] matrix)
-    {
-        var combined = new float[9];
-        for (int row = 0; row < 3; row++)
-        {
-            for (int column = 0; column < 3; column++)
-            {
-                combined[(row * 3) + column] =
-                    DolbyVisionLmsToRgb[row * 3] * matrix[column] +
-                    DolbyVisionLmsToRgb[(row * 3) + 1] * matrix[3 + column] +
-                    DolbyVisionLmsToRgb[(row * 3) + 2] * matrix[6 + column];
-            }
-        }
-
-        return combined;
-    }
-
     private static float[] PackDolbyVisionMmrCoefficients(
         float[] coefficients,
         int pieceCount,
@@ -1064,21 +1007,6 @@ internal sealed class VideoColorPlan
         }
 
         return packed;
-    }
-
-    private static void AddSceneAdaptiveToneUniforms(
-        Dictionary<string, float[]> uniforms,
-        float sourceMinimum,
-        float sceneAverage,
-        float sourceMaximum,
-        float targetMaximum,
-        VideoSdrToneMappingOptions options)
-    {
-        VideoToneCurve curve = VideoToneCurve.Spline(
-            sourceMinimum, sceneAverage, sourceMaximum, targetMaximum, options);
-        uniforms[VideoShaderUniforms.ToneParams] = curve.Parameters;
-        uniforms[VideoShaderUniforms.ToneCurve0] = curve.Curve0;
-        uniforms[VideoShaderUniforms.ToneCurve1] = curve.Curve1;
     }
 
     private static void AddHdr10PlusToneUniforms(
@@ -1106,25 +1034,4 @@ internal sealed class VideoColorPlan
         // The offsets are in signal units, so the sample scale has to come back out of the gains.
         (float)-((y * lumaOffset + (first + second) * chromaOffset) / sample),
     ];
-
-    private static float PqToNits(float signal)
-    {
-        float power = MathF.Pow(Math.Clamp(signal, 0, 1), 1 / 78.84375f);
-        return 10000 * MathF.Pow(Math.Max(power - 0.8359375f, 0) /
-            Math.Max(18.8515625f - 18.6875f * power, 1e-6f), 1 / 0.1593017578125f);
-    }
-
-    private static float NitsToPq(float nits)
-    {
-        if (nits <= 0)
-            return 0;
-
-        const float M1 = 0.1593017578125f;
-        const float M2 = 78.84375f;
-        const float C1 = 0.8359375f;
-        const float C2 = 18.8515625f;
-        const float C3 = 18.6875f;
-        float level = MathF.Pow(Math.Clamp(nits / 10000.0f, 0, 1), M1);
-        return MathF.Pow((C1 + C2 * level) / (1 + C3 * level), M2);
-    }
 }

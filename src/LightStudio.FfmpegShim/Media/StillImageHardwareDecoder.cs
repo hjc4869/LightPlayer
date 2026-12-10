@@ -55,21 +55,9 @@ internal sealed unsafe partial class StillImageHardwareDecoder : IDisposable
         if (deviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
             return null;
 
-        AVCodec* codec = avcodec_find_decoder(parameters->codec_id);
-        AVCodecHWConfig* configuration = FindHardwareConfiguration(codec, deviceType);
-        if (configuration == null)
-        {
-            void* iterator = null;
-            while ((codec = av_codec_iterate(&iterator)) != null)
-            {
-                if (codec->id != parameters->codec_id || av_codec_is_decoder(codec) == 0)
-                    continue;
-                configuration = FindHardwareConfiguration(codec, deviceType);
-                if (configuration != null)
-                    break;
-            }
-        }
-        if (configuration == null)
+        AVCodec* codec = FfmpegHardwareDevices.FindDecoder(parameters->codec_id, deviceType,
+            avcodec_find_decoder(parameters->codec_id), out AVCodecHWConfig* configuration);
+        if (codec == null)
             return null;
 
         AVBufferRef* device = AdoptRendererDevice(deviceType);
@@ -83,18 +71,6 @@ internal sealed unsafe partial class StillImageHardwareDecoder : IDisposable
         }
 
         return new StillImageHardwareDecoder(device, configuration->pix_fmt, codec);
-    }
-
-    private static AVCodecHWConfig* FindHardwareConfiguration(AVCodec* codec, AVHWDeviceType deviceType)
-    {
-        if (codec == null)
-            return null;
-        for (int index = 0; ; index++)
-        {
-            AVCodecHWConfig* configuration = avcodec_get_hw_config(codec, index);
-            if (configuration == null || configuration->device_type == deviceType && (configuration->methods & 1) != 0)
-                return configuration;
-        }
     }
 
     private static AVBufferRef* AdoptRendererDevice(AVHWDeviceType type)

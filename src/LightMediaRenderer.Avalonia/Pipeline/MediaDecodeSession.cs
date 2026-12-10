@@ -237,6 +237,7 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         {
             stage.Faulted += OnVideoDecoderFaulted;
             stage.RequestOutput(Volatile.Read(ref requestedVideoOutput));
+            ApplyVideoFrameCapacity(stage);
             stage.SetOutput(videoFrames!);
             await demuxer!.LinkAsync(stage.StreamIndex, stage, token).ConfigureAwait(false);
         }
@@ -363,23 +364,38 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
 
         int current = Serial;
         double previousPosition = Position;
-        if (BeforeResetAsync is { } before)
-            await before(new MediaDecodeReset(current, target)).ConfigureAwait(false);
-
         int next = current + 1;
         var request = new SeekRequest(target, next, options.AccurateSeek, PreferBuffered: audioDemuxer is null,
             sourceAlreadyPositioned);
-        bool succeeded = await demuxer!.SeekAsync(request, lifetime.Token).ConfigureAwait(false);
-        if (succeeded && audioDemuxer is not null &&
-            !await audioDemuxer.SeekAsync(request with { PreferBuffered = false }, lifetime.Token).ConfigureAwait(false))
+        bool succeeded;
+        try
         {
-            AppLog.Warning("Video.Audio", "The external sound track could not follow the seek.");
+            if (BeforeResetAsync is { } before)
+                await before(new MediaDecodeReset(current, target)).ConfigureAwait(false);
+            succeeded = await demuxer!.SeekAsync(request, lifetime.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+            await AbandonResetAsync(current, previousPosition).ConfigureAwait(false);
+            throw;
+        }
+
+        if (succeeded && audioDemuxer is { } sidecar)
+        {
+            try
+            {
+                if (!await sidecar.SeekAsync(request with { PreferBuffered = false }, lifetime.Token).ConfigureAwait(false))
+                    AppLog.Warning("Video.Audio", "The external sound track could not follow the seek.");
+            }
+            catch (Exception exception) when (!lifetime.IsCancellationRequested)
+            {
+                AppLog.Warning("Video.Audio", "The external sound track could not follow the seek.", exception);
+            }
         }
 
         if (!succeeded)
         {
-            if (AfterResetAsync is { } failed)
-                await failed(new MediaDecodeReset(current, previousPosition, Succeeded: false)).ConfigureAwait(false);
+            await AbandonResetAsync(current, previousPosition).ConfigureAwait(false);
             return;
         }
 
@@ -391,6 +407,9 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         if (AfterResetAsync is { } after)
             await after(new MediaDecodeReset(next, target)).ConfigureAwait(false);
     }
+
+    private Task AbandonResetAsync(int current, double previousPosition) =>
+        AfterResetAsync?.Invoke(new MediaDecodeReset(current, previousPosition, Succeeded: false)) ?? Task.CompletedTask;
 
     /// <summary>
     /// Swaps the audio decoder for one reading <paramref name="track"/> and seeks back to where playback
@@ -615,7 +634,17 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         }
 
         if (recovered)
+        {
+            ApplyVideoFrameCapacity(stage);
             await PerformSeekAsync(Position).ConfigureAwait(false);
+        }
+    }
+
+    private void ApplyVideoFrameCapacity(IVideoDecoderStage stage)
+    {
+        int surfaceLimit = stage.Diagnostics.SharedSurfaceQueueCapacity;
+        int effective = surfaceLimit > 0 ? Math.Min(videoFrameCapacity, surfaceLimit) : videoFrameCapacity;
+        videoFrames?.SetCapacity(effective);
     }
 
     private Task<bool> TrySoftwareAsync(IVideoDecoderStage stage, DecoderFault fault, string reason) =>

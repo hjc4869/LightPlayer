@@ -54,12 +54,6 @@ public sealed class AudioFrame : IMediaQueueItem
         };
     }
 
-    public static AudioFrame CreateOwned(byte[] data, double pts, double duration, int serial)
-    {
-        ArgumentNullException.ThrowIfNull(data);
-        return new AudioFrame(null) { Data = data, Length = data.Length, Pts = pts, Duration = duration, Serial = serial };
-    }
-
     public int Length { get; internal set; }
 
     /// <summary>Media timeline position of the first sample, in seconds.</summary>
@@ -124,15 +118,6 @@ public sealed class AudioFramePool
         frame.Pts = pts;
         frame.Duration = duration;
         frame.Serial = serial;
-        return frame;
-    }
-
-    public AudioFrame RentEndOfStream()
-    {
-        if (!idle.TryTake(out var frame))
-            frame = new AudioFrame(this);
-
-        frame.Reset(endOfStream: true);
         return frame;
     }
 

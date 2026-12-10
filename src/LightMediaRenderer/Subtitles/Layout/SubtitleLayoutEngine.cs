@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text;
 using LightMediaRenderer.Contracts;
 using LightMediaRenderer.Subtitles.Text;
 using LightMediaRenderer.Subtitles;
@@ -79,10 +81,42 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         if (path is null)
             return null;
 
-        float unit = 1f / (1 << (Math.Max(1, clip.DrawingScale) - 1));
+        float unit = DrawingUnit(clip.DrawingScale);
         if (unit != 1f)
             path.Transform(SKMatrix.CreateScale(unit, unit));
         return path;
+    }
+
+    /// <summary>
+    /// One drawing unit, <c>1 / 2^(scale - 1)</c>. The exponent wraps at 32 as in libass, and a
+    /// power that wraps negative draws nothing rather than a mirrored shape.
+    /// </summary>
+    private static float DrawingUnit(int scale)
+    {
+        int divisor = 1 << (Math.Max(1, scale) - 1);
+        return divisor > 0 ? 1f / divisor : 0f;
+    }
+
+    /// <summary>Past the font cache's limit, disposes the sized fonts none of <paramref name="layouts"/> draws with.</summary>
+    public void TrimFonts(IEnumerable<EventLayout> layouts)
+    {
+        if (!fonts.HasExcessSizedFonts)
+            return;
+
+        var inUse = new HashSet<SKFont>(ReferenceEqualityComparer.Instance);
+        foreach (EventLayout layout in layouts)
+        {
+            foreach (LayoutLine line in layout.Lines)
+            {
+                foreach (LayoutRun run in line.Runs)
+                {
+                    if (run.Font is not null)
+                        inUse.Add(run.Font);
+                }
+            }
+        }
+
+        fonts.RemoveSizedFontsExcept(inUse);
     }
 
     public void Dispose()
@@ -124,7 +158,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
                 if (token.Length == 0)
                     continue;
 
-                pieces.Add(Measure(style, token));
+                AddToken(style, token);
             }
         }
     }
@@ -144,7 +178,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             return Piece.Empty(style);
 
         SKRect bounds = path.Bounds;
-        float unit = 1f / (1 << (Math.Max(1, style.DrawingScale) - 1));
+        float unit = DrawingUnit(style.DrawingScale);
         float scaleX = unit * (float)style.ScaleX;
         float scaleY = unit * (float)style.ScaleY;
         float shift = bounds.Height - (float)style.DrawingBaselineOffset;
@@ -167,14 +201,55 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             EmSize: 0);
     }
 
+    /// <summary>
+    /// Measures a wrap candidate, cut into runs that each stay in the face resolved for them, so a
+    /// character the leading face lacks falls back instead of drawing as a missing glyph.
+    /// </summary>
+    private void AddToken(SpanStyle style, string token)
+    {
+        int start = 0;
+        SubtitleFont? current = Resolve(style, token, 0, out int index);
+        while (index < token.Length)
+        {
+            Rune.DecodeFromUtf16(token.AsSpan(index), out Rune rune, out int length);
+            if (!IsAttached(rune))
+            {
+                SubtitleFont? font = fonts.Resolve(style.FontName, style.Bold, style.Italic, style.Script, rune.Value);
+                if (!ReferenceEquals(font, current))
+                {
+                    pieces.Add(Measure(style, token[start..index], current, start > 0));
+                    start = index;
+                    current = font;
+                }
+            }
+
+            index += length;
+        }
+
+        pieces.Add(Measure(style, token[start..], current, start > 0));
+    }
+
+    private SubtitleFont? Resolve(SpanStyle style, string text, int index, out int next)
+    {
+        Rune.DecodeFromUtf16(text.AsSpan(index), out Rune rune, out int length);
+        next = index + length;
+        return fonts.Resolve(style.FontName, style.Bold, style.Italic, style.Script, rune.Value);
+    }
+
+    /// <summary>Marks, joiners, selectors and emoji modifiers shape with the character before them.</summary>
+    private static bool IsAttached(Rune rune)
+        => rune.Value is >= 0x1F3FB and <= 0x1F3FF
+            || Rune.GetUnicodeCategory(rune) is UnicodeCategory.NonSpacingMark
+                or UnicodeCategory.SpacingCombiningMark
+                or UnicodeCategory.EnclosingMark
+                or UnicodeCategory.Format;
+
     private Piece Measure(SpanStyle style, string token)
+        => Measure(style, token, Resolve(style, token, 0, out _), continues: false);
+
+    private Piece Measure(SpanStyle style, string token, SubtitleFont? font, bool continues)
     {
         bool isSpace = IsBreakingSpace(token[0]);
-        int sample = char.IsHighSurrogate(token[0]) && token.Length > 1 && char.IsLowSurrogate(token[1])
-            ? char.ConvertToUtf32(token[0], token[1])
-            : token[0];
-
-        SubtitleFont? font = fonts.Resolve(style.FontName, style.Bold, style.Italic, style.Script, sample);
         if (font is null)
             return Piece.Empty(style);
 
@@ -200,7 +275,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             ? BuildTurnedPath(fonts.GetSizedFont(font, emSize, 1, 1, style.Italic), font, glyphs, style, emSize)
             : null;
 
-        return new Piece(style, token, isSpace, false, sized, path, glyphs, width, ascent, descent, emSize);
+        return new Piece(style, token, isSpace, false, sized, path, glyphs, width, ascent, descent, emSize, continues);
     }
 
     private static bool HasRotated(ShapedGlyph[] glyphs)
@@ -328,8 +403,9 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         }
 
         joined.Clear();
-        foreach (Piece piece in pieces)
+        for (int index = 0; index < pieces.Count; index++)
         {
+            Piece piece = pieces[index];
             if (piece.IsBreak)
             {
                 // Trailing spaces before an explicit break never widen the line.
@@ -344,7 +420,8 @@ internal sealed class SubtitleLayoutEngine : IDisposable
                 continue;
             }
 
-            if (wrap && (current.Runs.Count > 0 || joined.Count > 0) && lineWidth + pendingWidth + piece.Width > maxWidth)
+            if (wrap && !piece.Continues && (current.Runs.Count > 0 || joined.Count > 0) &&
+                lineWidth + pendingWidth + WordWidth(index) > maxWidth)
             {
                 Commit();
                 Append(piece);
@@ -359,6 +436,15 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         }
 
         Commit();
+    }
+
+    /// <summary>Width of the piece at <paramref name="index"/> and the pieces that continue its word.</summary>
+    private float WordWidth(int index)
+    {
+        float width = pieces[index].Width;
+        while (++index < pieces.Count && pieces[index].Continues)
+            width += pieces[index].Width;
+        return width;
     }
 
     private static bool CanJoin(Piece first, Piece next)
@@ -523,6 +609,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             or (>= '\uFF00' and <= '\uFF60')
             or (>= '\uFFE0' and <= '\uFFE6');
 
+    /// <param name="Continues">Set on the later font runs of one word, which no line may break before.</param>
     private readonly record struct Piece(
         SpanStyle Style,
         string Text,
@@ -534,7 +621,8 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         float Width,
         float Ascent,
         float Descent,
-        double EmSize)
+        double EmSize,
+        bool Continues = false)
     {
         public static Piece Break() => new(null!, string.Empty, false, true, null, null, [], 0, 0, 0, 0);
 

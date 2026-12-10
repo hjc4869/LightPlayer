@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
@@ -120,35 +119,8 @@ internal static class BrowserStorage
         }
     }
 
-    /// <summary>
-    /// Origin selected by the picker for the same-origin proxy to forward API requests to.
-    /// Falls back to the page's own origin for a combined client and API deployment.
-    /// </summary>
-    public static string GetServerBaseUrl()
-    {
-        var stored = Get("server.baseUrl");
-        return string.IsNullOrWhiteSpace(stored) ? GetOrigin() : stored;
-    }
-
-    /// <summary>Bearer token issued by the picker's sign-in, or empty when the server is open.</summary>
-    public static string GetServerToken() => Get("server.token") ?? string.Empty;
-
     public static bool GetBoolean(string key, bool defaultValue = false) =>
         bool.TryParse(Get(key), out var value) ? value : defaultValue;
-
-    public static void SetBoolean(string key, bool value) => Set(key, value.ToString(CultureInfo.InvariantCulture));
-
-    public static int GetInt32(string key, int defaultValue = 0) =>
-        int.TryParse(Get(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : defaultValue;
-
-    public static void SetInt32(string key, int value) => Set(key, value.ToString(CultureInfo.InvariantCulture));
-
-    public static TEnum GetEnum<TEnum>(string key, TEnum defaultValue)
-        where TEnum : struct, Enum =>
-        Enum.TryParse<TEnum>(Get(key), ignoreCase: true, out var value) ? value : defaultValue;
-
-    public static void SetEnum<TEnum>(string key, TEnum value)
-        where TEnum : struct, Enum => Set(key, value.ToString());
 }
 
 [SupportedOSPlatform("browser")]

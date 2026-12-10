@@ -21,6 +21,18 @@
                            TextWrapping="Wrap" />
                 <TextBlock Classes="settingsSubtitle" Text="{Binding BrowserLinkSettings_Subtitle, Source={x:Static strings:LocalizedStrings.Instance}}"
                            TextWrapping="Wrap" />
+                <Button Classes="link noteLink"
+                        HorizontalAlignment="Left"
+                        FontSize="13"
+                        Content="{Binding BrowserLinkSettings_GetChrome, Source={x:Static strings:LocalizedStrings.Instance}}"
+                        Tag="https://chromewebstore.google.com/detail/camfniocnmdfddhdgffoihbmppphepic"
+                        Click="OnStoreLinkClick" />
+                <Button Classes="link noteLink"
+                        HorizontalAlignment="Left"
+                        FontSize="13"
+                        Content="{Binding BrowserLinkSettings_GetFirefox, Source={x:Static strings:LocalizedStrings.Instance}}"
+                        Tag="https://addons.mozilla.org/en-US/firefox/addon/light-media-center-browserlink/"
+                        Click="OnStoreLinkClick" />
             </StackPanel>
 
             <Border Classes="settingsGroup">

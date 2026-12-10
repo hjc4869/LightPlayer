@@ -10,6 +10,10 @@ namespace LightStudio.FfmpegShim
 
         public static AVRational InvertRational(AVRational value) => new() { num = value.den, den = value.num };
 
+        /// <summary>Converts container seconds, treating values a <see cref="TimeSpan"/> cannot hold as unknown.</summary>
+        public static TimeSpan SecondsToTimeSpan(double seconds) =>
+            seconds > 0 && seconds < TimeSpan.MaxValue.TotalSeconds ? TimeSpan.FromSeconds(seconds) : TimeSpan.Zero;
+
         public static int NullTerminatedStringLength(sbyte* str)
         {
             int l = 0;

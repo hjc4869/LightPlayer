@@ -27,6 +27,7 @@ internal static class DrawingParser
         char command = '\0';
         var pending = new List<double>(6);
         bool open = false;
+        bool started = false;
         SKPoint current = default;
 
         void FlushSpline()
@@ -40,18 +41,15 @@ internal static class DrawingParser
                 var b2 = new SKPoint((p1.X + (2 * p2.X)) / 3f, (p1.Y + (2 * p2.Y)) / 3f);
                 var b3 = new SKPoint((p1.X + (4 * p2.X) + p3.X) / 6f, (p1.Y + (4 * p2.Y) + p3.Y) / 6f);
 
-                if (!open)
-                {
+                // A spline that opens its contour starts on the curve, not at the point moved to.
+                if (!started)
                     path.MoveTo(b0);
-                    open = true;
-                }
                 else
-                {
                     path.LineTo(b0);
-                }
 
                 path.CubicTo(b1, b2, b3);
                 current = b3;
+                open = started = true;
             }
 
             spline.Clear();
@@ -70,6 +68,7 @@ internal static class DrawingParser
                             path.Close();
                         path.MoveTo(current);
                         open = true;
+                        started = false;
                     }
 
                     break;
@@ -86,6 +85,7 @@ internal static class DrawingParser
                         else
                         {
                             path.LineTo(current);
+                            started = true;
                         }
                     }
 
@@ -104,6 +104,7 @@ internal static class DrawingParser
                             (float)pending[i], (float)pending[i + 1],
                             (float)pending[i + 2], (float)pending[i + 3],
                             (float)pending[i + 4], (float)pending[i + 5]);
+                        started = true;
                         current = new SKPoint((float)pending[i + 4], (float)pending[i + 5]);
                     }
 

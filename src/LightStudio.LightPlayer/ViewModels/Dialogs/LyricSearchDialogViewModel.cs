@@ -21,6 +21,7 @@ namespace LightStudio.LightPlayer.ViewModels.Dialogs;
 public sealed partial class LyricSearchDialogViewModel : ObservableObject, IDisposable
 {
     private readonly ILyricsService lyrics;
+    private readonly MediaReference? media;
     private readonly CancellationTokenSource lifetimeCts = new();
     private bool disposed;
 
@@ -45,9 +46,11 @@ public sealed partial class LyricSearchDialogViewModel : ObservableObject, IDisp
         ILyricsService lyrics,
         string title,
         string artist,
+        MediaReference? media,
         IReadOnlyList<ExternalLrcInfo> initialCandidates)
     {
         this.lyrics = lyrics;
+        this.media = media;
         OriginalTitle = title;
         OriginalArtist = artist;
         this.title = title;
@@ -136,15 +139,16 @@ public sealed partial class LyricSearchDialogViewModel : ObservableObject, IDisp
             Candidates[SelectedIndex],
             OriginalTitle,
             OriginalArtist,
+            media,
             lifetimeCts.Token);
     }
 
     /// <summary>Imports an external LRC file for the track.</summary>
     public Task<ParsedLrc?> ImportAsync(string content) =>
-        lyrics.ImportAsync(OriginalTitle, OriginalArtist, content);
+        lyrics.ImportAsync(OriginalTitle, OriginalArtist, media, content);
 
     /// <summary>Clears cached lyrics for the track.</summary>
-    public Task ClearAsync() => lyrics.ClearAsync(OriginalTitle, OriginalArtist);
+    public Task ClearAsync() => lyrics.ClearAsync(OriginalTitle, OriginalArtist, media);
 
     private async Task SelectAndCloseAsync()
     {

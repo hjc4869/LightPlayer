@@ -63,11 +63,21 @@ name itself. Use `opaque` to carry IDs, URLs, or already-fetched lyrics into
 plain lyrics. Empty or whitespace-only `content` means that no lyrics are
 available.
 
+Synced lines start with one or more time tags: `[mm:ss]`, `[mm:ss.xx]` with
+one to three fraction digits, `[mm:ss:xx]`, or `[hh:mm:ss.xx]`. Enhanced LRC
+word times such as `<mm:ss.xx>` are removed from the text, and lines that
+share a time keep their order. The `ti`, `ar`, `al`, `au`, `by`, and `offset`
+tags are read in any letter case.
+
 Both functions may return values directly or through an async `Promise`.
+A function that returns nothing reports no candidates or no lyrics, as does
+`getSourceInfo` for no source information.
 Calls for one source are serialized, receive an `AbortSignal`, and
-have a 120-second promise timeout. Pass the signal to `fetch` so canceled
-lookups also stop their network requests. Browser timeouts cannot interrupt
-synchronous JavaScript that blocks the page's event loop.
+have a 120-second promise timeout. On installed heads, script execution for a
+call, including synchronous loops, also stops when the call is canceled or after
+120 seconds. Pass the signal to `fetch` so canceled lookups also stop their
+network requests. Browser timeouts cannot interrupt synchronous JavaScript that
+blocks the page's event loop.
 
 ## Runtime APIs
 
@@ -114,6 +124,10 @@ The runtime interface is `IJsDownloadSource`. The installed heads inject the
 head injects `BrowserJsDownloadSource`. Candidate and download conversion use
 the same source-generated JSON serializers, including under NativeAOT and
 WebAssembly trimming. The browser dependency graph contains no Jint packages.
+
+`JsonLyricSourceService` creates one source per script on first use after a script
+is added or removed. Lookups and downloads already running keep the sources they
+started with, and replaced sources are disposed when the last of them finishes.
 
 The browser host evaluates trusted script content with `Function`. A custom
 Content Security Policy must permit this with `script-src 'unsafe-eval'`.

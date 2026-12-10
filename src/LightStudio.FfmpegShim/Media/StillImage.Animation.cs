@@ -197,6 +197,20 @@ public static unsafe partial class StillImage
             ObjectDisposedException.ThrowIf(disposed, this);
             if (skia is not null)
                 return skia.Read(cancellationToken);
+            if (!ReadDecoded(cancellationToken))
+                return null;
+            try
+            {
+                if (includeAlpha)
+                    CombineAnimationAlpha(cancellationToken);
+                return RetainFrame(cancellationToken);
+            }
+            finally { av_frame_unref(decoded); }
+        }
+
+        /// <summary>Leaves the next cropped frame in <see cref="decoded"/>, or returns false after the last play.</summary>
+        private bool ReadDecoded(CancellationToken cancellationToken)
+        {
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -204,14 +218,9 @@ public static unsafe partial class StillImage
                 if (result == 0)
                 {
                     framesInPlay++;
-                    try
-                    {
-                        ApplyFrameCrop();
-                        if (includeAlpha)
-                            CombineAnimationAlpha(cancellationToken);
-                        return RetainFrame(cancellationToken);
-                    }
-                    finally { av_frame_unref(decoded); }
+                    try { ApplyFrameCrop(); }
+                    catch { av_frame_unref(decoded); throw; }
+                    return true;
                 }
                 if (result == AVERROR_EOF)
                 {
@@ -219,7 +228,7 @@ public static unsafe partial class StillImage
                         throw new InvalidDataException("The animation contains an empty sequence.");
                     completedPlays++;
                     if (source.PlayCount > 0 && completedPlays >= source.PlayCount)
-                        return null;
+                        return false;
                     CloseDecoder();
                     Open();
                     continue;
@@ -275,13 +284,7 @@ public static unsafe partial class StillImage
                 ApplyColor(frame, decoded, video->codecpar);
                 ApplyOrientation(frame, decoded, video->codecpar, hasExif, rotation, mirror);
                 frame.FieldOrder = VideoFieldOrder.Progressive;
-                double duration = decoded->duration * Utils.RationalToDouble(video->time_base);
-                if (!double.IsFinite(duration) || duration <= 0)
-                {
-                    AVRational rate = av_guess_frame_rate(format, video, decoded);
-                    duration = rate.num > 0 && rate.den > 0 ? Utils.RationalToDouble(Utils.InvertRational(rate)) : 0.1;
-                }
-                frame.Duration = Math.Clamp(duration, 0.01, 24 * 60 * 60);
+                frame.Duration = ReadDuration();
                 AVFrameSideData* profile = av_frame_get_side_data(decoded, AVFrameSideDataType.AV_FRAME_DATA_ICC_PROFILE);
                 cancellationToken.ThrowIfCancellationRequested();
                 return new StillImageNative
@@ -316,34 +319,28 @@ public static unsafe partial class StillImage
             finally { av_frame_free(&combined); }
         }
 
+        private double ReadDuration()
+        {
+            AVStream* video = format->streams[videoIndex];
+            double duration = decoded->duration * Utils.RationalToDouble(video->time_base);
+            if (!double.IsFinite(duration) || duration <= 0)
+            {
+                AVRational rate = av_guess_frame_rate(format, video, decoded);
+                duration = rate.num > 0 && rate.den > 0 ? Utils.RationalToDouble(Utils.InvertRational(rate)) : 0.1;
+            }
+            return Math.Clamp(duration, 0.01, 24 * 60 * 60);
+        }
+
+        /// <summary>Moves the next decoded alpha picture, in whatever layout its codec produced, into <paramref name="destination"/>.</summary>
         private bool ReadAlphaFrame(AVFrame* destination, out double duration, CancellationToken cancellationToken)
         {
-            using StillImageNative image = Read(cancellationToken);
-            duration = image?.Frame.Duration ?? 0;
-            if (image is null)
+            duration = 0;
+            if (!ReadDecoded(cancellationToken))
                 return false;
-            VideoFrame frame = image.Frame;
-            AVFrame* pixels = av_frame_alloc();
-            if (pixels == null)
-                throw new OutOfMemoryException();
-            try
-            {
-                pixels->width = frame.Width;
-                pixels->height = frame.Height;
-                pixels->format = (int)(frame.Format == VideoPixelFormat.Rgba64 ? AVPixelFormat.AV_PIX_FMT_RGBA64LE : AVPixelFormat.AV_PIX_FMT_BGRA);
-                Check(av_frame_get_buffer(pixels, 0), "allocate animation alpha frame");
-                if (frame.Format is VideoPixelFormat.Bgra32 or VideoPixelFormat.Rgba64)
-                    av_image_copy_plane(pixels->data[0], pixels->linesize[0], (byte*)frame.Data, frame.Stride,
-                        frame.GetRowBytes(0), frame.Height);
-                else
-                    throw new InvalidDataException("The animation alpha decoder did not produce grayscale pixels.");
-                pixels->color_range = AVColorRange.AVCOL_RANGE_JPEG;
-                pixels->colorspace = AVColorSpace.AVCOL_SPC_RGB;
-                av_frame_unref(destination);
-                av_frame_move_ref(destination, pixels);
-                return true;
-            }
-            finally { av_frame_free(&pixels); }
+            duration = ReadDuration();
+            av_frame_unref(destination);
+            av_frame_move_ref(destination, decoded);
+            return true;
         }
 
         private void Check(int result, string operation)

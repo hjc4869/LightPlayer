@@ -1,7 +1,6 @@
 using LightMediaRenderer.Avalonia.Audio;
 using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -35,12 +34,10 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
 
     private readonly CoreAudioSettings settings;
     private readonly PlaybackThread playbackThread;
-    private readonly object dataGate = new();
-    private readonly object positionGate = new();
     private readonly object disposalGate = new();
     private readonly TimeSpan bufferTarget;
-    private readonly long bufferTargetBytes;
-    private readonly Queue<ReadOnlyMemory<byte>> pcmQueue = new();
+    private readonly int bufferTargetBytes;
+    private readonly byte[] ringBuffer;
     private readonly CoreAudioNative.AudioStreamBasicDescription asbd;
     private readonly AudioTimelineMap timeline = new();
     private AudioPlayoutSnapshot playoutSnapshot = AudioPlayoutSnapshot.Empty;
@@ -52,13 +49,20 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
     private bool appliedExclusive;
     private string? exclusiveDisabledForSelection;
     private AudioOutputPullCallback? pullAudio;
-    private ReadOnlyMemory<byte> pendingPcm;
-    private int pendingOffset;
-    private long bufferedBytes;
+    private byte[] overflowPcm = [];
+    private int overflowOffset;
+    private int overflowLength;
+    private long ringReadPosition;
+    private long ringWritePosition;
     private int stateValue = (int)AudioOutputState.Stopped;
     private int sourceExhausted = 1;
     private int underrunCount;
+    private int reportedUnderrunCount;
     private int deviceSampleRate;
+    private int renderSequence;
+    private int anchorGeneration = 1;
+    private int renderAnchorGeneration;
+    private long queuedEndByte;
     private long submittedBytes;
     private long renderedBytes;
     private long trackStartByte;
@@ -69,7 +73,7 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
     private ulong renderHostTime;
     private long nextLatencyRefreshTimestamp;
     private long nextRecoveryTimestamp;
-    private long startBaselineBytes;
+    private int startBaselineSequence;
     private long startDeadline;
     private string? lastOpenError;
     private float volume = 1.0f;
@@ -99,7 +103,9 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
         Settings = settings;
         this.settings = settings;
         this.bufferTarget = bufferTarget > TimeSpan.Zero ? bufferTarget : DefaultBufferTarget;
-        bufferTargetBytes = Math.Max(format.BlockAlign, (long)(this.bufferTarget.TotalSeconds * format.ByteRate));
+        bufferTargetBytes = format.AlignByteCount(
+            (int)Math.Clamp(this.bufferTarget.TotalSeconds * format.ByteRate, format.BlockAlign, int.MaxValue));
+        ringBuffer = new byte[bufferTargetBytes];
         // The client stream format mirrors the decoder's PCM exactly: packed signed integer,
         // native-endian (little on every supported Mac), 16- or 24-bit. The AUHAL unit's built-in
         // converter turns this into the device's mix format, so packed 24-bit is played natively.
@@ -183,7 +189,7 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
             var rendered = Interlocked.Read(ref renderedBytes);
             var end = SourceExhausted
                 ? Interlocked.Read(ref sourceEndByte)
-                : Interlocked.Read(ref submittedBytes) + Interlocked.Read(ref bufferedBytes);
+                : Interlocked.Read(ref queuedEndByte);
             return Format.GetDuration(Math.Max(0, end - rendered));
         }
     }
@@ -213,14 +219,10 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
         {
             ThrowIfDisposed();
             var alreadyPlaying = State == AudioOutputState.Playing && unit != IntPtr.Zero;
-            lock (dataGate)
-            {
-                pullAudio = pullAudioCallback;
-                Interlocked.Exchange(ref trackStartByte,
-                    Interlocked.Read(ref submittedBytes) + Interlocked.Read(ref bufferedBytes));
-                Interlocked.Exchange(ref sourceEndByte, long.MaxValue);
-                Volatile.Write(ref sourceExhausted, 0);
-            }
+            pullAudio = pullAudioCallback;
+            Interlocked.Exchange(ref trackStartByte, Interlocked.Read(ref queuedEndByte));
+            Interlocked.Exchange(ref sourceEndByte, long.MaxValue);
+            Volatile.Write(ref sourceExhausted, 0);
 
             SetState(AudioOutputState.Playing);
             if (unit == IntPtr.Zero)
@@ -254,13 +256,9 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
                 CheckStatus(CoreAudioNative.AudioOutputUnitStop(unit), "pause the output audio unit");
             }
 
-            lock (positionGate)
-            {
-                UpdateRenderedPositionCore();
-                SetState(AudioOutputState.Paused);
-                renderHostTime = 0;
-            }
-
+            UpdateRenderedPositionCore();
+            SetState(AudioOutputState.Paused);
+            InvalidateRenderAnchorCore();
             PublishPlayoutSnapshot();
         });
     }
@@ -365,10 +363,24 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
     }
 
     /// <summary>
-    /// Realtime render entry point. Copies queued PCM into the audio unit's buffer, pads with
-    /// silence, and applies volume. Shared playback state is guarded by <see cref="dataGate"/>.
+    /// Realtime render entry point. Copies PCM from the lock-free ring into the audio unit's buffer,
+    /// pads with silence, and applies volume. It never blocks or allocates: the playback thread fills
+    /// the ring, reads the position anchor through <see cref="renderSequence"/>, and reports underruns.
     /// </summary>
     private unsafe int Render(IntPtr actionFlagsPtr, IntPtr timeStampPtr, uint numberFrames, IntPtr bufferListPtr)
+    {
+        Interlocked.Increment(ref renderSequence);
+        try
+        {
+            return RenderCore(actionFlagsPtr, timeStampPtr, numberFrames, bufferListPtr);
+        }
+        finally
+        {
+            Interlocked.Increment(ref renderSequence);
+        }
+    }
+
+    private unsafe int RenderCore(IntPtr actionFlagsPtr, IntPtr timeStampPtr, uint numberFrames, IntPtr bufferListPtr)
     {
         var list = (CoreAudioNative.AudioBufferList*)bufferListPtr;
         if (list is null || list->Buffers.Data == IntPtr.Zero)
@@ -392,54 +404,37 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
         var written = 0;
         if (!disposed && State == AudioOutputState.Playing)
         {
-            lock (dataGate)
+            written = ReadRingBuffer(buffer[..alignedCount]);
+            var generation = Volatile.Read(ref anchorGeneration);
+            if (written > 0 || renderAnchorGeneration != generation)
             {
-                lock (positionGate)
+                // Padding alone only re-establishes an invalidated anchor, so during an underrun the
+                // cursor stops at the last queued byte instead of counting the silence as media.
+                var startByte = Interlocked.Read(ref submittedBytes);
+                var timeStamp = (CoreAudioNative.AudioTimeStamp*)timeStampPtr;
+                if (timeStamp is not null &&
+                    (timeStamp->Flags & CoreAudioNative.AudioTimeStampHostTimeValid) != 0)
                 {
-                    var timeStamp = (CoreAudioNative.AudioTimeStamp*)timeStampPtr;
-                    if (timeStamp is not null &&
-                        (timeStamp->Flags & CoreAudioNative.AudioTimeStampHostTimeValid) != 0)
-                    {
-                        renderHostTime = timeStamp->HostTime;
-                        renderStartByte = Interlocked.Read(ref submittedBytes) - Interlocked.Read(ref outputLatencyBytes);
-                    }
-                    else
-                    {
-                        renderHostTime = CoreAudioNative.AudioGetCurrentHostTime();
-                        renderStartByte = Interlocked.Read(ref submittedBytes) + alignedCount - Interlocked.Read(ref latencyBytes);
-                    }
+                    renderHostTime = timeStamp->HostTime;
+                    renderStartByte = startByte - Interlocked.Read(ref outputLatencyBytes);
+                }
+                else
+                {
+                    renderHostTime = CoreAudioNative.AudioGetCurrentHostTime();
+                    renderStartByte = startByte + alignedCount - Interlocked.Read(ref latencyBytes);
                 }
 
-                while (written < alignedCount && bufferedBytes > 0)
-                {
-                    if (pendingPcm.IsEmpty)
-                    {
-                        pendingPcm = pcmQueue.Dequeue();
-                    }
-
-                    var copyLength = Math.Min(alignedCount - written, pendingPcm.Length - pendingOffset);
-                    pendingPcm.Span.Slice(pendingOffset, copyLength)
-                        .CopyTo(buffer.Slice(written, copyLength));
-                    pendingOffset += copyLength;
-                    written += copyLength;
-                    Interlocked.Add(ref bufferedBytes, -copyLength);
-                    if (pendingOffset >= pendingPcm.Length)
-                    {
-                        pendingPcm = ReadOnlyMemory<byte>.Empty;
-                        pendingOffset = 0;
-                    }
-                }
-
-                if (written < alignedCount && !SourceExhausted)
-                {
-                    var underrun = Interlocked.Increment(ref underrunCount);
-                    Underrun?.Invoke(this, $"CoreAudio output underrun #{underrun}.");
-                }
-
-                buffer[written..alignedCount].Clear();
-                ApplyOutputVolume(buffer[..alignedCount], Volatile.Read(ref volume));
-                Interlocked.Add(ref submittedBytes, alignedCount);
+                renderAnchorGeneration = generation;
+                Interlocked.Add(ref submittedBytes, written);
+                ApplyOutputVolume(buffer[..written], Volatile.Read(ref volume));
             }
+
+            if (written < alignedCount && !SourceExhausted)
+            {
+                Interlocked.Increment(ref underrunCount);
+            }
+
+            buffer[written..alignedCount].Clear();
         }
         else
         {
@@ -467,49 +462,114 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
             return;
         }
 
-        lock (dataGate)
+        if (overflowLength > 0)
         {
-            while (!SourceExhausted && bufferedBytes < bufferTargetBytes)
+            var drained = WriteRingBuffer(overflowPcm.AsSpan(overflowOffset, overflowLength));
+            overflowOffset += drained;
+            overflowLength -= drained;
+            if (overflowLength > 0)
             {
-                AudioOutputReadResult result;
-                try
-                {
-                    result = pullAudio?.Invoke(Format.GetDuration(bufferTargetBytes - bufferedBytes))
-                        ?? AudioOutputReadResult.Complete;
-                    if (result.Resource is not null && result.Buffer.IsEmpty && result.ByteLength > 0)
-                    {
-                        throw new NotSupportedException("CoreAudio output requires locally addressable PCM.");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    BackendError?.Invoke(this, new AudioOutputError($"PCM source failed: {ex.Message}", ex));
-                    result = AudioOutputReadResult.Complete;
-                }
-
-                var usableLength = result.Buffer.Length - result.Buffer.Length % Format.BlockAlign;
-                if (usableLength > 0)
-                {
-                    var pcm = result.Buffer[..usableLength].ToArray();
-                    timeline.Append(Interlocked.Read(ref submittedBytes) + bufferedBytes, usableLength, result);
-                    pcmQueue.Enqueue(pcm);
-                    Interlocked.Add(ref bufferedBytes, usableLength);
-                }
-
-                if (result.EndOfStream)
-                {
-                    pullAudio = null;
-                    Interlocked.Exchange(ref sourceEndByte, Interlocked.Read(ref submittedBytes) + bufferedBytes);
-                    Volatile.Write(ref sourceExhausted, 1);
-                    break;
-                }
-
-                if (usableLength == 0)
-                {
-                    break;
-                }
+                return;
             }
         }
+
+        while (!SourceExhausted)
+        {
+            var queuedBytes = Interlocked.Read(ref queuedEndByte) - Interlocked.Read(ref submittedBytes);
+            if (queuedBytes >= bufferTargetBytes)
+            {
+                break;
+            }
+
+            AudioOutputReadResult result;
+            try
+            {
+                result = pullAudio?.Invoke(Format.GetDuration(bufferTargetBytes - queuedBytes))
+                    ?? AudioOutputReadResult.Complete;
+                if (result.Resource is not null && result.Buffer.IsEmpty && result.ByteLength > 0)
+                {
+                    throw new NotSupportedException("CoreAudio output requires locally addressable PCM.");
+                }
+            }
+            catch (Exception ex)
+            {
+                BackendError?.Invoke(this, new AudioOutputError($"PCM source failed: {ex.Message}", ex));
+                result = AudioOutputReadResult.Complete;
+            }
+
+            var usableLength = result.Buffer.Length - result.Buffer.Length % Format.BlockAlign;
+            if (usableLength > 0)
+            {
+                var pcm = result.Buffer.Span[..usableLength];
+                timeline.Append(Interlocked.Read(ref queuedEndByte), usableLength, result);
+                var written = WriteRingBuffer(pcm);
+                if (written < usableLength)
+                {
+                    // The block outgrew the ring; keep a private copy of the rest for the next pump.
+                    if (overflowPcm.Length < usableLength - written)
+                    {
+                        overflowPcm = new byte[usableLength - written];
+                    }
+
+                    pcm[written..].CopyTo(overflowPcm);
+                    overflowOffset = 0;
+                    overflowLength = usableLength - written;
+                }
+
+                Interlocked.Add(ref queuedEndByte, usableLength);
+            }
+
+            if (result.EndOfStream)
+            {
+                pullAudio = null;
+                Interlocked.Exchange(ref sourceEndByte, Interlocked.Read(ref queuedEndByte));
+                Volatile.Write(ref sourceExhausted, 1);
+                break;
+            }
+
+            if (usableLength == 0 || overflowLength > 0)
+            {
+                break;
+            }
+        }
+    }
+
+    private int WriteRingBuffer(ReadOnlySpan<byte> source)
+    {
+        var readPosition = Volatile.Read(ref ringReadPosition);
+        var writePosition = ringWritePosition;
+        var freeBytes = ringBuffer.Length - (int)Math.Clamp(writePosition - readPosition, 0, ringBuffer.Length);
+        var count = Format.AlignByteCount(Math.Min(source.Length, freeBytes));
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        var writeIndex = (int)(writePosition % ringBuffer.Length);
+        var firstCount = Math.Min(count, ringBuffer.Length - writeIndex);
+        source[..firstCount].CopyTo(ringBuffer.AsSpan(writeIndex, firstCount));
+        source.Slice(firstCount, count - firstCount).CopyTo(ringBuffer);
+        Volatile.Write(ref ringWritePosition, writePosition + count);
+        return count;
+    }
+
+    private int ReadRingBuffer(Span<byte> destination)
+    {
+        var readPosition = ringReadPosition;
+        var writePosition = Volatile.Read(ref ringWritePosition);
+        var availableBytes = (int)Math.Clamp(writePosition - readPosition, 0, ringBuffer.Length);
+        var count = Format.AlignByteCount(Math.Min(destination.Length, availableBytes));
+        if (count <= 0)
+        {
+            return 0;
+        }
+
+        var readIndex = (int)(readPosition % ringBuffer.Length);
+        var firstCount = Math.Min(count, ringBuffer.Length - readIndex);
+        ringBuffer.AsSpan(readIndex, firstCount).CopyTo(destination);
+        ringBuffer.AsSpan(0, count - firstCount).CopyTo(destination[firstCount..]);
+        Volatile.Write(ref ringReadPosition, readPosition + count);
+        return count;
     }
 
     private void PumpSafely()
@@ -522,6 +582,7 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
         try
         {
             FillPcmCore();
+            ReportUnderrunsCore();
             RefreshLatencyCore();
             PublishPlayoutSnapshot();
             CheckStartWatchdogCore();
@@ -755,28 +816,28 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
         appliedExclusive = false;
         DisarmStartWatchdogCore();
 
+        var disposeStatus = CoreAudioNative.NoErr;
         if (closingUnit != IntPtr.Zero)
         {
             CoreAudioNative.AudioOutputUnitStop(closingUnit);
             CoreAudioNative.AudioUnitUninitialize(closingUnit);
-            CheckStatus(CoreAudioNative.AudioComponentInstanceDispose(closingUnit), "dispose the output audio unit");
+            disposeStatus = CoreAudioNative.AudioComponentInstanceDispose(closingUnit);
         }
 
-        lock (positionGate)
+        InvalidateRenderAnchorCore();
+        Interlocked.Exchange(ref latencyBytes, 0);
+        Interlocked.Exchange(ref outputLatencyBytes, 0);
+        if (dropBufferedAudio)
         {
-            renderHostTime = 0;
-            Interlocked.Exchange(ref latencyBytes, 0);
-            Interlocked.Exchange(ref outputLatencyBytes, 0);
-            if (dropBufferedAudio)
-            {
-                Interlocked.Exchange(ref renderedBytes, Interlocked.Read(ref submittedBytes));
-            }
+            Interlocked.Exchange(ref renderedBytes, Interlocked.Read(ref submittedBytes));
         }
 
         if (releaseHog && closingDevice != 0)
         {
             ReleaseHogModeCore(closingDevice);
         }
+
+        CheckStatus(disposeStatus, "dispose the output audio unit");
     }
 
     /// <summary>
@@ -813,26 +874,76 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
 
     private void UpdateRenderedPositionCore()
     {
-        lock (positionGate)
+        if (unit == IntPtr.Zero || State != AudioOutputState.Playing)
         {
-            if (unit == IntPtr.Zero || State != AudioOutputState.Playing || renderHostTime == 0)
+            return;
+        }
+
+        // Seqlock read of the anchor the render callback publishes; it never waits for this thread.
+        ulong hostTime;
+        long startByte;
+        long submitted;
+        int generation;
+        var spinner = new SpinWait();
+        while (true)
+        {
+            var sequence = Volatile.Read(ref renderSequence);
+            if ((sequence & 1) == 0)
             {
-                return;
+                hostTime = renderHostTime;
+                startByte = renderStartByte;
+                generation = renderAnchorGeneration;
+                submitted = Interlocked.Read(ref submittedBytes);
+                Interlocked.MemoryBarrier();
+                if (sequence == Volatile.Read(ref renderSequence))
+                {
+                    break;
+                }
             }
 
-            var now = CoreAudioNative.AudioGetCurrentHostTime();
-            var elapsed = now >= renderHostTime
-                ? (double)(now - renderHostTime) / HostClockFrequency
-                : -(double)(renderHostTime - now) / HostClockFrequency;
-            var candidate = Math.Clamp(
-                renderStartByte + (long)(elapsed * Format.ByteRate),
-                0,
-                Interlocked.Read(ref submittedBytes));
-            if (candidate > Interlocked.Read(ref renderedBytes))
-            {
-                Interlocked.Exchange(ref renderedBytes, candidate);
-            }
+            spinner.SpinOnce();
         }
+
+        if (hostTime == 0 || generation != anchorGeneration)
+        {
+            return;
+        }
+
+        var now = CoreAudioNative.AudioGetCurrentHostTime();
+        var elapsed = now >= hostTime
+            ? (double)(now - hostTime) / HostClockFrequency
+            : -(double)(hostTime - now) / HostClockFrequency;
+        var candidate = Math.Clamp(startByte + (long)(elapsed * Format.ByteRate), 0, submitted);
+        if (candidate > Interlocked.Read(ref renderedBytes))
+        {
+            Interlocked.Exchange(ref renderedBytes, candidate);
+        }
+    }
+
+    private void InvalidateRenderAnchorCore() =>
+        Volatile.Write(ref anchorGeneration, anchorGeneration + 1);
+
+    /// <summary>Waits for a render callback that may still be reading the ring to return.</summary>
+    private void WaitForRenderCallbackCore()
+    {
+        Interlocked.MemoryBarrier();
+        var spinner = new SpinWait();
+        while ((Volatile.Read(ref renderSequence) & 1) != 0)
+        {
+            spinner.SpinOnce();
+        }
+    }
+
+    private void ReportUnderrunsCore()
+    {
+        var count = Volatile.Read(ref underrunCount);
+        if (count == reportedUnderrunCount)
+        {
+            return;
+        }
+
+        reportedUnderrunCount = count;
+        Underrun?.Invoke(this, $"CoreAudio output underrun #{count}.");
     }
 
     private void ResetCore()
@@ -847,25 +958,22 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
                 "reset the output audio unit");
         }
 
-        lock (dataGate)
-        {
-            pullAudio = null;
-            pcmQueue.Clear();
-            pendingPcm = ReadOnlyMemory<byte>.Empty;
-            pendingOffset = 0;
-            Interlocked.Exchange(ref bufferedBytes, 0);
-            lock (positionGate)
-            {
-                renderHostTime = 0;
-                Interlocked.Exchange(ref renderedBytes, 0);
-            }
-            Volatile.Write(ref sourceExhausted, 1);
-            timeline.Reset();
-            Interlocked.Exchange(ref submittedBytes, 0);
-            Interlocked.Exchange(ref trackStartByte, 0);
-            Interlocked.Exchange(ref sourceEndByte, 0);
-            Volatile.Write(ref playoutSnapshot, AudioPlayoutSnapshot.Empty);
-        }
+        // The state is no longer Playing, so once an in-flight callback returns none touches the ring.
+        WaitForRenderCallbackCore();
+        pullAudio = null;
+        overflowOffset = 0;
+        overflowLength = 0;
+        Volatile.Write(ref ringReadPosition, 0);
+        Volatile.Write(ref ringWritePosition, 0);
+        InvalidateRenderAnchorCore();
+        Interlocked.Exchange(ref renderedBytes, 0);
+        Volatile.Write(ref sourceExhausted, 1);
+        timeline.Reset();
+        Interlocked.Exchange(ref submittedBytes, 0);
+        Interlocked.Exchange(ref queuedEndByte, 0);
+        Interlocked.Exchange(ref trackStartByte, 0);
+        Interlocked.Exchange(ref sourceEndByte, 0);
+        Volatile.Write(ref playoutSnapshot, AudioPlayoutSnapshot.Empty);
     }
 
     private void DisposeCore()
@@ -876,10 +984,16 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
         }
         finally
         {
-            CloseOutputCore(dropBufferedAudio: false);
-            if (selfHandle.IsAllocated)
+            try
             {
-                selfHandle.Free();
+                CloseOutputCore(dropBufferedAudio: false);
+            }
+            finally
+            {
+                if (selfHandle.IsAllocated)
+                {
+                    selfHandle.Free();
+                }
             }
         }
     }
@@ -971,7 +1085,7 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
 
     private void ArmStartWatchdogCore()
     {
-        startBaselineBytes = Interlocked.Read(ref submittedBytes);
+        startBaselineSequence = Volatile.Read(ref renderSequence);
         startDeadline = Stopwatch.GetTimestamp()
             + (long)(StartTimeout.TotalSeconds * Stopwatch.Frequency);
     }
@@ -985,7 +1099,7 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
             return;
         }
 
-        if (Interlocked.Read(ref submittedBytes) != startBaselineBytes)
+        if (Volatile.Read(ref renderSequence) != startBaselineSequence)
         {
             DisarmStartWatchdogCore();
             return;

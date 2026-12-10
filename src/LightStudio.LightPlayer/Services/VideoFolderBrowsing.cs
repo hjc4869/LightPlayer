@@ -353,7 +353,7 @@ public static class VideoFolderPaths
                 string.Equals(
                     folder.TrimEnd('/', '\\'),
                     candidate.TrimEnd('/', '\\'),
-                    StringComparison.OrdinalIgnoreCase)));
+                    StringComparison.Ordinal)));
         var chain = new List<VideoFolderEntry>();
         for (var step = folder; step is not null; step = ParentOf(step))
         {
@@ -361,7 +361,7 @@ public static class VideoFolderPaths
                 string.Equals(
                     step.TrimEnd('/', '\\'),
                     root.TrimEnd('/', '\\'),
-                    StringComparison.OrdinalIgnoreCase);
+                    StringComparison.Ordinal);
             var displayName = isRoot ? getRootDisplayName?.Invoke(root!) : null;
             chain.Add(new VideoFolderEntry(
                 VideoFolderEntryKind.Folder,
@@ -382,6 +382,12 @@ public static class VideoFolderPaths
     {
         var trimmed = path.TrimEnd('/', '\\');
         var index = trimmed.LastIndexOfAny(['/', '\\']);
-        return index > 0 ? trimmed[..index] : null;
+        if (index < 0)
+        {
+            return null;
+        }
+
+        // The top of a volume keeps its separator: "/" and "C:\" name folders, "" and "C:" do not.
+        return index == 0 || trimmed[index - 1] == ':' ? trimmed[..(index + 1)] : trimmed[..index];
     }
 }

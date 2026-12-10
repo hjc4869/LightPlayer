@@ -105,7 +105,8 @@ public static unsafe partial class StillImage
             }
 
             if (hasAlpha && IsAlphaPremultiplied(retained, associatedAlpha))
-                return PackNative(retained, descriptor->comp[0].depth > 8, associatedAlpha);
+                return IsDeepIntegerRgb(descriptor) ? PackDeepRgb(retained, descriptor, associatedAlpha)
+                    : PackNative(retained, descriptor->comp[0].depth > 8, associatedAlpha);
 
             VideoPixelFormat? mapped = (AVPixelFormat)retained->format switch
             {
@@ -123,6 +124,8 @@ public static unsafe partial class StillImage
                 retained = null;
                 return frame;
             }
+            if (descriptor != null && IsDeepIntegerRgb(descriptor))
+                return PackDeepRgb(retained, descriptor, associatedAlpha);
             if (descriptor != null && (hasAlpha || (descriptor->flags & AV_PIX_FMT_FLAG_RGB) != 0 || descriptor->nb_components < 3))
             {
                 VideoFrame packed = PackNative(retained, descriptor->comp[0].depth > 8);
@@ -183,6 +186,9 @@ public static unsafe partial class StillImage
             return false;
         try
         {
+            if (VideoFrameMetadata.ConfigureScaler(scaler, (AVPixelFormat)input->format, input->colorspace,
+                    input->color_range, input->height) < 0)
+                return false;
             byte** source = stackalloc byte*[4];
             int* sourceStride = stackalloc int[4];
             for (uint plane = 0; plane < 4; plane++)
@@ -200,17 +206,19 @@ public static unsafe partial class StillImage
     private static VideoFrame DownloadNative(IntPtr address, VideoFrame source)
     {
         AVFrame* decoded = av_frame_alloc();
-        if (decoded == null)
-            return null;
+        AVCodecParameters* parameters = avcodec_parameters_alloc();
         try
         {
+            if (decoded == null || parameters == null)
+                return null;
             int result = D3D11HardwareContext.TransferFrame(decoded, (AVFrame*)address);
             if (result >= 0)
                 result = av_frame_copy_props(decoded, (AVFrame*)address);
+            if (result >= 0)
+                result = av_frame_apply_cropping(decoded, FrameCropUnaligned);
             if (result < 0)
                 throw new FfmpegException($"Could not download photo surface: {FfmpegError.Describe(result)}", result);
-            AVCodecParameters parameters = default;
-            VideoFrame frame = RetainNative(decoded, &parameters);
+            VideoFrame frame = RetainNative(decoded, parameters);
             if (frame is null)
                 return null;
             frame.ColorSpace = source.ColorSpace;
@@ -219,6 +227,11 @@ public static unsafe partial class StillImage
             frame.ColorTransfer = source.ColorTransfer;
             frame.ChromaLocation = source.ChromaLocation;
             frame.FieldOrder = source.FieldOrder;
+            frame.HdrPeakLuminance = source.HdrPeakLuminance;
+            frame.HdrMasteringLuminance = source.HdrMasteringLuminance;
+            frame.Rotation = source.Rotation;
+            frame.MirrorHorizontally = source.MirrorHorizontally;
+            frame.PixelAspectRatio = source.PixelAspectRatio;
             frame.PhotoColor = source.PhotoColor;
             frame.GainMap = source.GainMap?.AddRef();
             return frame;
@@ -226,6 +239,7 @@ public static unsafe partial class StillImage
         finally
         {
             av_frame_free(&decoded);
+            avcodec_parameters_free(&parameters);
         }
     }
 

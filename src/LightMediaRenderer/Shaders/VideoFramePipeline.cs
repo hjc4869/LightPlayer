@@ -87,7 +87,7 @@ public static class VideoFramePipeline
 
         var scaleContext = new VideoScaleStageContext(
             CreateScalerContext(request, request.Frame.Width, request.Frame.Height),
-            request.Frame.ColorTransfer);
+            VideoColorPlan.SignalTransfer(request.Frame));
         IVideoScaleStage? preScale = request.Scaler.PreScaleStage?.Resolve(scaleContext);
         IVideoScaler scaler = VideoScalers.WithoutPreScaleStage(request.Scaler);
         bool resamples = !IsAtOutputSize(request, scaleContext.Scaling);
@@ -980,7 +980,11 @@ public static class VideoFramePipeline
         if (!plan.DolbyVisionEnhancementLayer || request.Frame.EnhancementLayer is not { } enhancement)
             return null;
 
+        // A layer smaller than the base is upsampled like chroma rather than read at the base's taps.
         var chroma = new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None);
+        if ((enhancement.Width < request.Frame.Width || enhancement.Height < request.Frame.Height) &&
+            request.Scaler.Quality != VideoScalingQuality.NearestNeighbour)
+            sampling = chroma;
         return VideoPlaneSampler.CreatePlanar(
             enhancement,
             sampling,

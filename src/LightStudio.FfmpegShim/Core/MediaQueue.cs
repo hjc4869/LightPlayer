@@ -26,9 +26,9 @@ public sealed class MediaQueue<T> : IMediaFrameSource<T>, IFrameProcessor<T> whe
     private readonly Action<T> recycle;
     private readonly Action<T>? retain;
     private readonly bool stampSerial;
-    private readonly int capacity;
     private readonly long byteCapacity;
 
+    private int capacity;
     private long byteCount;
     private int serial;
     private int abortGeneration;
@@ -65,9 +65,30 @@ public sealed class MediaQueue<T> : IMediaFrameSource<T>, IFrameProcessor<T> whe
     public string Name { get; }
 
     /// <summary>The number of items the queue holds before it reports full.</summary>
-    public int Capacity => capacity;
+    public int Capacity
+    {
+        get { lock (sync) return capacity; }
+    }
 
     public long ByteCapacity => byteCapacity;
+
+    /// <summary>
+    /// Updates the maximum item count the queue admits and wakes waiters whose fullness condition
+    /// may have changed.
+    /// </summary>
+    public void SetCapacity(int newCapacity)
+    {
+        if (newCapacity <= 0)
+            throw new ArgumentOutOfRangeException(nameof(newCapacity));
+
+        lock (sync)
+        {
+            if (capacity == newCapacity)
+                return;
+            capacity = newCapacity;
+            NotifyChangedLocked();
+        }
+    }
 
     public int Version
     {
@@ -161,9 +182,20 @@ public sealed class MediaQueue<T> : IMediaFrameSource<T>, IFrameProcessor<T> whe
         lock (sync)
         {
             int generation = abortGeneration;
-            while (!closed && !cancellationToken.IsCancellationRequested &&
-                   generation == abortGeneration && IsFullLocked())
-                Monitor.Wait(sync, 10);
+            if (IsFullLocked())
+            {
+                CancellationTokenRegistration registration = RegisterWakeLocked(cancellationToken);
+                try
+                {
+                    while (!closed && !cancellationToken.IsCancellationRequested &&
+                           generation == abortGeneration && IsFullLocked())
+                        Monitor.Wait(sync);
+                }
+                finally
+                {
+                    registration.Unregister();
+                }
+            }
 
             if (closed || cancellationToken.IsCancellationRequested || generation != abortGeneration)
             {
@@ -193,9 +225,20 @@ public sealed class MediaQueue<T> : IMediaFrameSource<T>, IFrameProcessor<T> whe
         lock (sync)
         {
             int generation = abortGeneration;
-            while (!closed && !cancellationToken.IsCancellationRequested &&
-                   generation == abortGeneration && items.Count == 0)
-                Monitor.Wait(sync, 10);
+            if (items.Count == 0)
+            {
+                CancellationTokenRegistration registration = RegisterWakeLocked(cancellationToken);
+                try
+                {
+                    while (!closed && !cancellationToken.IsCancellationRequested &&
+                           generation == abortGeneration && items.Count == 0)
+                        Monitor.Wait(sync);
+                }
+                finally
+                {
+                    registration.Unregister();
+                }
+            }
 
             if (closed || cancellationToken.IsCancellationRequested || items.Count == 0)
             {
@@ -246,7 +289,7 @@ public sealed class MediaQueue<T> : IMediaFrameSource<T>, IFrameProcessor<T> whe
         {
             int generation = abortGeneration;
             while (wait && !closed && generation == abortGeneration && items.Count == 0)
-                Monitor.Wait(sync, 10);
+                Monitor.Wait(sync);
 
             if (closed || items.Count == 0)
             {
@@ -429,6 +472,18 @@ public sealed class MediaQueue<T> : IMediaFrameSource<T>, IFrameProcessor<T> whe
         foreach (var item in drained)
             recycle(item);
     }
+
+    /// <summary>
+    /// Wakes waiters on <see cref="sync"/> when <paramref name="cancellationToken"/> is canceled; every
+    /// other change they wait for already pulses it. Released with <c>Unregister</c>, which unlike
+    /// <c>Dispose</c> does not wait for a callback blocked on the lock this caller holds.
+    /// </summary>
+    private CancellationTokenRegistration RegisterWakeLocked(CancellationToken cancellationToken) =>
+        cancellationToken.UnsafeRegister(static state =>
+        {
+            lock (state!)
+                Monitor.PulseAll(state);
+        }, sync);
 
     private bool IsFullLocked() =>
         items.Count >= capacity || (byteCapacity > 0 && byteCount >= byteCapacity);

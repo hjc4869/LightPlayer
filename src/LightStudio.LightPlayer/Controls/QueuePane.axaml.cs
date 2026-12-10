@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
@@ -448,9 +449,7 @@ public partial class QueuePane : UserControl
         // (or when dragging an unselected row) only the pressed row moves.
         var moving = vm.IsEditMode
             && QueueList.SelectedItems?.OfType<MusicPlaybackItemModel>().Contains(item) == true
-            ? QueueList.SelectedItems!.OfType<MusicPlaybackItemModel>()
-                .OrderBy(vm.Items.IndexOf)
-                .ToArray()
+            ? InQueueOrder(QueueList.SelectedItems!.OfType<MusicPlaybackItemModel>().ToArray(), vm.Items)
             : new[] { item };
 
         if (moving.Length == 0)
@@ -461,6 +460,26 @@ public partial class QueuePane : UserControl
         var data = new DataTransfer();
         data.Add(DataTransferItem.Create(QueueDragFormats.QueueReorder, new QueueReorderPayload(moving)));
         return data;
+    }
+
+    // Sorts by each item's first queue index (-1 when absent) in one pass over the queue.
+    private static MusicPlaybackItemModel[] InQueueOrder(MusicPlaybackItemModel[] selected, IList<MusicPlaybackItemModel> queue)
+    {
+        var positions = new Dictionary<MusicPlaybackItemModel, int>(selected.Length);
+        foreach (var selectedItem in selected)
+        {
+            positions.TryAdd(selectedItem, -1);
+        }
+
+        for (var i = 0; i < queue.Count; i++)
+        {
+            if (positions.TryGetValue(queue[i], out var position) && position < 0)
+            {
+                positions[queue[i]] = i;
+            }
+        }
+
+        return selected.OrderBy(selectedItem => positions[selectedItem]).ToArray();
     }
 
     // ---- Drop target ---------------------------------------------------

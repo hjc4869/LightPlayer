@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
+using LightStudio.Logging;
 
 namespace LightStudio.FfmpegShim.Media;
 
@@ -16,9 +17,13 @@ namespace LightStudio.FfmpegShim.Media;
 /// tag the decoder passes over, so it has to be found here or the picture is shown on its side.
 /// </para>
 /// <para>
-/// Only the head of the file is read, and only IFD0 is walked: orientation is required to be
-/// there, and following the offsets any further would mean parsing an arbitrary tag tree to answer
-/// a question already settled.
+/// Only the head of the file is read, along with the IFD0 of a TIFF that stores it further on, and only
+/// IFD0 is walked: orientation is required to be there, and following the offsets any further would
+/// mean parsing an arbitrary tag tree to answer a question already settled.
+/// </para>
+/// <para>
+/// A JPEG XL file answers false: its codestream orientation overrides the Exif box, and its decoder
+/// already outputs upright pixels.
 /// </para>
 /// </remarks>
 public static class ExifOrientation
@@ -34,9 +39,10 @@ public static class ExifOrientation
         rotation = 0;
         mirrorHorizontally = false;
 
-        ReadOnlySpan<byte> tiff = ExifBlock.Read(stream);
-        return !tiff.IsEmpty &&
-               TryReadOrientation(tiff, out int orientation) &&
+        byte[] tiff = ExifBlock.Read(stream, out bool standalone);
+        return tiff.Length > 0 &&
+               !ExifBlock.IsJpegXl(stream) &&
+               TryReadShort(tiff, OrientationTag, out int orientation, standalone ? stream : null) &&
                TryDecode(orientation, out rotation, out mirrorHorizontally);
     }
 
@@ -48,6 +54,7 @@ public static class ExifOrientation
 
         ReadOnlySpan<byte> tiff = ExifBlock.Find(header);
         return !tiff.IsEmpty &&
+               !ExifBlock.IsJpegXl(header) &&
                TryReadOrientation(tiff, out int orientation) &&
                TryDecode(orientation, out rotation, out mirrorHorizontally);
     }
@@ -82,7 +89,11 @@ public static class ExifOrientation
     private static bool TryReadOrientation(ReadOnlySpan<byte> tiff, out int orientation)
         => TryReadShort(tiff, OrientationTag, out orientation);
 
-    internal static bool TryReadShort(ReadOnlySpan<byte> tiff, ushort tag, out int orientation)
+    /// <summary>
+    /// A single SHORT from IFD0, which <paramref name="stream"/>, the whole TIFF file, supplies when
+    /// the directory lies past <paramref name="tiff"/>.
+    /// </summary>
+    internal static bool TryReadShort(ReadOnlySpan<byte> tiff, ushort tag, out int orientation, Stream stream = null)
     {
         orientation = 0;
         if (tiff.Length < 8)
@@ -93,10 +104,11 @@ public static class ExifOrientation
             return false;
 
         uint directory = ReadUInt32(tiff[4..], littleEndian);
-        if (directory > (uint)(tiff.Length - 2))
+        ReadOnlySpan<byte> ifd = directory <= (uint)(tiff.Length - 2) ? tiff[(int)directory..]
+            : ReadDirectory(stream, directory, littleEndian);
+        if (ifd.Length < 2)
             return false;
 
-        ReadOnlySpan<byte> ifd = tiff[(int)directory..];
         int entries = ReadUInt16(ifd, littleEndian);
         if (2 + (entries * 12) > ifd.Length)
             return false;
@@ -116,6 +128,35 @@ public static class ExifOrientation
         }
 
         return false;
+    }
+
+    private static byte[] ReadDirectory(Stream stream, uint offset, bool littleEndian)
+    {
+        if (stream is null || offset > stream.Length - 2)
+            return [];
+        long origin = stream.Position;
+        try
+        {
+            Span<byte> count = stackalloc byte[2];
+            stream.Position = offset;
+            if (stream.ReadAtLeast(count, count.Length, false) < count.Length)
+                return [];
+            int length = 2 + ReadUInt16(count, littleEndian) * 12;
+            if (offset > stream.Length - length)
+                return [];
+            var ifd = new byte[length];
+            stream.Position = offset;
+            return stream.ReadAtLeast(ifd, length, false) == length ? ifd : [];
+        }
+        catch (IOException exception)
+        {
+            AppLog.Warning("Photo.Metadata", "Could not read the TIFF orientation.", exception);
+            return [];
+        }
+        finally
+        {
+            stream.Position = origin;
+        }
     }
 
     private static ushort ReadUInt16(ReadOnlySpan<byte> value, bool littleEndian) => littleEndian

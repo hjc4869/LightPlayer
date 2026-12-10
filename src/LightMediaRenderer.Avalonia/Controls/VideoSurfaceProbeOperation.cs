@@ -54,8 +54,6 @@ internal sealed class VideoSurfaceProbeOperation(
 
     private void Probe(ISkiaSharpApiLease lease)
     {
-        // This is the only guaranteed paint before the decoder produces its first frame.
-        RenderThreadScheduler.EnterRenderPass();
         VideoSurfaceImport.Evaluate(lease);
         VideoSurfaceImport.ReleaseRetired(lease);
 

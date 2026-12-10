@@ -26,6 +26,8 @@ internal sealed class IosMediaLibraryReader : ISystemMediaReader
     private const long MusicCacheLimit = 1L << 30;
     private static readonly Selector LocallyAvailableSelector = new("locallyAvailable");
     private static readonly Selector FileSizeSelector = new("fileSize");
+    private static readonly NSString LocallyAvailableKey = new("locallyAvailable");
+    private static readonly NSString FileSizeKey = new("fileSize");
     private static readonly (string Type, string Extension)[] ExportTypes =
     [
         ("com.apple.m4a-audio", ".m4a"),
@@ -148,11 +150,11 @@ internal sealed class IosMediaLibraryReader : ISystemMediaReader
     // and network access stays disabled on every read.
     private static bool IsLocallyAvailable(PHAssetResource resource) =>
         !resource.RespondsToSelector(LocallyAvailableSelector) ||
-        (resource.ValueForKey(new NSString("locallyAvailable")) as NSNumber)?.BoolValue != false;
+        (resource.ValueForKey(LocallyAvailableKey) as NSNumber)?.BoolValue != false;
 
     private static long ReadFileSize(PHAssetResource resource) =>
         resource.RespondsToSelector(FileSizeSelector)
-            ? (resource.ValueForKey(new NSString("fileSize")) as NSNumber)?.Int64Value ?? 0
+            ? (resource.ValueForKey(FileSizeKey) as NSNumber)?.Int64Value ?? 0
             : 0;
 
     private static PHAsset FetchAsset(string path)
@@ -257,18 +259,35 @@ internal sealed class IosMediaLibraryReader : ISystemMediaReader
             ?? throw new IOException($"{path} is not stored on this device.");
         var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + Path.GetExtension(resource.FileName));
         using var options = new PHAssetResourceRequestOptions { NetworkAccessAllowed = false };
+        var export = PHAssetResourceManager.DefaultManager.WriteDataAsync(resource.Resource, NSUrl.FromFilename(file), options);
         try
         {
-            await PHAssetResourceManager.DefaultManager.WriteDataAsync(resource.Resource, NSUrl.FromFilename(file), options)
-                .WaitAsync(cancellationToken).ConfigureAwait(false);
+            await export.WaitAsync(cancellationToken).ConfigureAwait(false);
             return new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.DeleteOnClose);
         }
         catch
         {
-            File.Delete(file);
+            DeleteWhenWritten(export, file);
             throw;
         }
     }
+
+    // Photos cannot cancel a write, so the copy is deleted once the write ends.
+    private static void DeleteWhenWritten(Task export, string file) => export.ContinueWith(
+        _ =>
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                AppLog.Warning("iOS.MediaLibrary", $"Could not delete the copy {file}.", exception);
+            }
+        },
+        CancellationToken.None,
+        TaskContinuationOptions.ExecuteSynchronously,
+        TaskScheduler.Default);
 
     private async Task<string> ExportTrackAsync(string path, CancellationToken cancellationToken)
     {

@@ -79,6 +79,7 @@ public interface IDialogService
     Task<LyricEditResult?> ShowLyricSearchAsync(
         string title,
         string artist,
+        MediaReference? media,
         ILyricsService lyrics,
         IReadOnlyList<ExternalLrcInfo> initialCandidates);
 }

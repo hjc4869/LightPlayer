@@ -25,6 +25,7 @@ internal sealed class IosMediaLibraryProvider : INativeMediaLibraryProvider, ISy
 {
     internal const string PhotoScheme = "photos-library://asset/";
     internal const string MusicScheme = "ipod-library://";
+    private static readonly NSString YearProperty = new("year");
 
     private readonly SystemLibraryCatalogCache<SystemLibraryTrack> music;
     private readonly SystemLibraryCatalogCache<IndexedMediaFile> media;
@@ -214,7 +215,7 @@ internal sealed class IosMediaLibraryProvider : INativeMediaLibraryProvider, ISy
                 var albumArtist = item.AlbumArtist ?? string.Empty;
                 var year = item.ReleaseDate is { } released
                     ? ((DateTime)released).Year
-                    : (item.ValueForProperty(new NSString("year")) as NSNumber)?.Int32Value ?? 0;
+                    : (item.ValueForProperty(YearProperty) as NSNumber)?.Int32Value ?? 0;
                 var added = Timestamp(item.DateAdded);
                 tracks.Add(new SystemLibraryTrack(new DbMediaFile
                 {

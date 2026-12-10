@@ -29,6 +29,7 @@
                 <Binding Path="!NowPlayingSheet.IsAvailable" />
                 <Binding Path="!NowPlayingSheet.IsExpanded" />
             </MultiBinding>
+            <Binding Path="!IsSettingsSheetOpen" />
         </MultiBinding>
     </controls:PageSearchHost.IsSearchEnabled>
 
@@ -1774,6 +1775,21 @@
                 <Decorator x:Name="VerticalTabBar" Grid.RowSpan="2" />
             </Grid>
         </Panel>
+
+        <!-- Settings sheet: Settings over the current page in the touch Apple layout, covering the window
+             up to its edges so its scrim dims the bands beside the safe area too. The code-behind
+             presents and dismisses it as the shell opens and closes it. Declared ahead of the dialog
+             overlay, so dialogs opened from it stand over it. -->
+        <controls:SettingsSheet x:Name="SettingsSheetView"
+                                Grid.Row="0"
+                                Grid.RowSpan="3"
+                                Margin="{Binding SafeAreaOutsetMargin}"
+                                IsFloating="{Binding IsSettingsSheetFloating}"
+                                FloatingMargin="{Binding SettingsSheetMargin}"
+                                FloatingMaxSize="{Binding SettingsSheetMaxSize}"
+                                SafeAreaInsets="{Binding SafeAreaPadding}"
+                                Regions="{Binding DeviceRegions}"
+                                CloseCommand="{Binding CloseSettingsSheetCommand}" />
 
         <!-- In-shell modal overlay host: presents the mobile dialogs (About, Properties, warning
              details, confirmations) that cannot use native windows on single-view platforms. A

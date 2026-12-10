@@ -459,7 +459,9 @@ public sealed class AudioDecoderPump : DecoderPump<AudioFrame>
     private readonly Action<DecoderFault> onFault;
     private double requestedSpeed;
     private double appliedSpeed;
+    private MediaPacket? pendingPacket;
     private bool receiving;
+    private bool madeRoom;
     private bool faulted;
 
     public AudioDecoderPump(
@@ -495,12 +497,21 @@ public sealed class AudioDecoderPump : DecoderPump<AudioFrame>
             DecoderStatus drained = Receive();
             if (drained == DecoderStatus.Ok)
                 return PumpResult.Idle;
+            if (drained == DecoderStatus.Fatal)
+                return Fault(ActiveSerial);
             receiving = false;
+
+            // EAGAIN from both send and receive violates FFmpeg's contract.
+            if (pendingPacket is not null && !madeRoom)
+                return Fault(ActiveSerial);
         }
 
-        if (!TakePacket(out MediaPacket packet))
+        MediaPacket? packet = pendingPacket;
+        pendingPacket = null;
+        if (packet is null && !TakePacket(out packet))
             return PumpResult.Idle;
 
+        bool retained = false;
         try
         {
             if (packet.Serial != Input.Queue.Serial)
@@ -528,13 +539,14 @@ public sealed class AudioDecoderPump : DecoderPump<AudioFrame>
             if (sent == DecoderStatus.Recovered)
                 options.DecodeError?.Invoke();
             if (sent == DecoderStatus.Fatal)
+                return Fault(packet.Serial);
+
+            if (sent == DecoderStatus.NeedMoreInput)
             {
-                faulted = true;
-                options.DecodeError?.Invoke();
-                AbandonRun();
-                onFault(new DecoderFault("The audio decoder failed.", packet.Serial,
-                    VideoDecoderDiagnostics.None, string.Empty, false, false, true));
-                return PumpResult.Finished;
+                // Not consumed: receiving has to make room before this exact packet is retried.
+                pendingPacket = packet;
+                retained = true;
+                madeRoom = false;
             }
 
             receiving = true;
@@ -542,12 +554,15 @@ public sealed class AudioDecoderPump : DecoderPump<AudioFrame>
         }
         finally
         {
-            packet.Recycle();
+            if (!retained)
+                packet.Recycle();
         }
     }
 
     public override void Dispose()
     {
+        pendingPacket?.Recycle();
+        pendingPacket = null;
         base.Dispose();
         decoder.Dispose();
     }
@@ -563,6 +578,7 @@ public sealed class AudioDecoderPump : DecoderPump<AudioFrame>
             switch (status)
             {
                 case DecoderStatus.Ok when frame is not null:
+                    madeRoom = true;
                     if (IsBeforeTarget(frame.Pts, frame.Duration))
                     {
                         frame.Recycle();
@@ -582,12 +598,26 @@ public sealed class AudioDecoderPump : DecoderPump<AudioFrame>
                     return DecoderStatus.EndOfStream;
 
                 case DecoderStatus.Recovered:
+                    madeRoom = true;
                     options.DecodeError?.Invoke();
-                    return DecoderStatus.Recovered;
+                    continue;
 
                 default:
                     return status;
             }
         }
+    }
+
+    private PumpResult Fault(int serial)
+    {
+        faulted = true;
+        receiving = false;
+        pendingPacket?.Recycle();
+        pendingPacket = null;
+        options.DecodeError?.Invoke();
+        AbandonRun();
+        onFault(new DecoderFault("The audio decoder failed.", serial,
+            VideoDecoderDiagnostics.None, string.Empty, false, false, true));
+        return PumpResult.Finished;
     }
 }

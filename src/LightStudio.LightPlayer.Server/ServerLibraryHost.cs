@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using LightStudio.LightPlayer.Services;
+using LightStudio.Logging;
 using LightStudio.MediaLibraryCore.IO;
 using LightStudio.Inference;
 
@@ -48,10 +50,28 @@ internal static class ServerLibraryHost
         return created;
     }
 
+    /// <summary>Stops photo indexing and closes the photo index database before the process exits.</summary>
+    public static async Task ClosePhotoIndexAsync(LocalServices.LocalServices services)
+    {
+        if (services.PhotoIndex is not IAsyncDisposable photoIndex)
+        {
+            return;
+        }
+
+        try
+        {
+            await photoIndex.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            AppLog.Warning("PhotoIndex", "Could not close the photo index.", exception);
+        }
+    }
+
     /// <summary>
     /// Points the library at the configured folders and returns the music folders that were applied.
-    /// An empty result leaves the stored folders alone, so a mount that is temporarily missing never
-    /// empties the index.
+    /// Music or video folders of which none exist leave the stored ones alone, so a mount that is
+    /// temporarily missing never empties the index.
     /// </summary>
     public static IReadOnlyList<string> ApplyFolders(LocalServices.LocalServices services, ServerConfiguration config)
     {
@@ -59,7 +79,10 @@ internal static class ServerLibraryHost
             .Select(path => path.Trim())
             .Where(Directory.Exists)
             .ToArray();
-        services.Settings.SetVideoFolderPaths(videoFolders);
+        if (videoFolders.Length > 0)
+        {
+            services.Settings.SetVideoFolderPaths(videoFolders);
+        }
 
         var folders = config.LibraryPaths
             .Select(path => path.Trim())

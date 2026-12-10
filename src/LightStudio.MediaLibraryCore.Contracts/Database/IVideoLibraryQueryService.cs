@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.MediaLibraryCore.Database.Entities;
@@ -72,6 +73,35 @@ public interface IVideoLibraryQueryService
 
     /// <summary>Looks a video up by its identifier.</summary>
     Task<DbVideoFile?> GetVideoByPathAsync(string path);
+
+    /// <summary>
+    /// The video stored at <paramref name="path"/>, or else the first video, in folder then file
+    /// name order, that lists it as a sidecar audio or subtitle file. Previews are not loaded.
+    /// </summary>
+    async Task<DbVideoFile?> GetVideoOwningPathAsync(string path)
+    {
+        DbVideoFile? video = null;
+        DbVideoFile? sidecarOwner = null;
+        foreach (var candidate in await GetVideosAsync().ConfigureAwait(false))
+        {
+            if (string.IsNullOrEmpty(candidate.Path))
+            {
+                continue;
+            }
+
+            if (string.Equals(candidate.Path, path, StringComparison.Ordinal))
+            {
+                video = candidate;
+            }
+            else if (sidecarOwner is null &&
+                (candidate.ExternalAudioList.Contains(path) || candidate.ExternalSubtitleList.Contains(path)))
+            {
+                sidecarOwner = candidate;
+            }
+        }
+
+        return video ?? sidecarOwner;
+    }
 
     /// <summary>
     /// A preview image for a video, or null when none could be produced. Preview frames are made

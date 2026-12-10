@@ -33,6 +33,8 @@ public sealed class PopupTitleDecorator : Decorator
         set => SetValue(CompactInsetProperty, value);
     }
 
+    private double naturalWidth;
+
     private bool Fits(double width, double childWidth) => Inset + childWidth <= width;
 
     protected override Size MeasureOverride(Size availableSize)
@@ -44,6 +46,7 @@ public sealed class PopupTitleDecorator : Decorator
 
         child.Measure(new Size(double.PositiveInfinity, availableSize.Height));
         var natural = child.DesiredSize;
+        naturalWidth = natural.Width;
         if (double.IsInfinity(availableSize.Width) || Fits(availableSize.Width, natural.Width))
         {
             return new Size(Inset + natural.Width, natural.Height);
@@ -60,17 +63,14 @@ public sealed class PopupTitleDecorator : Decorator
             return finalSize;
         }
 
-        child.Measure(new Size(double.PositiveInfinity, finalSize.Height));
-        var natural = child.DesiredSize.Width;
-        if (Fits(finalSize.Width, natural))
+        // Measuring here would change the child's desired size and invalidate this measure again.
+        if (Fits(finalSize.Width, naturalWidth))
         {
-            child.Arrange(new Rect(Inset, 0, natural, finalSize.Height));
+            child.Arrange(new Rect(Inset, 0, naturalWidth, finalSize.Height));
         }
         else
         {
-            var width = Math.Max(0, finalSize.Width - CompactInset);
-            child.Measure(new Size(width, finalSize.Height));
-            child.Arrange(new Rect(CompactInset, 0, width, finalSize.Height));
+            child.Arrange(new Rect(CompactInset, 0, Math.Max(0, finalSize.Width - CompactInset), finalSize.Height));
         }
 
         return finalSize;

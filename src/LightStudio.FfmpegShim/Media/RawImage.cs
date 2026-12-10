@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using LightStudio.Logging;
 using LightStudio.NativeBindings.Types;
 
 namespace LightStudio.FfmpegShim.Media;
@@ -163,16 +164,31 @@ internal static unsafe class RawImage
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int Progress(IntPtr state, int stage, int iteration, int expected)
     {
-        var decodeState = (DecodeState)GCHandle.FromIntPtr(state).Target;
-        return decodeState.Token.IsCancellationRequested ||
-            Interlocked.Read(ref decodeState.ErrorOffset) != long.MinValue ? 1 : 0;
+        try
+        {
+            var decodeState = (DecodeState)GCHandle.FromIntPtr(state).Target;
+            return decodeState.Token.IsCancellationRequested ||
+                Interlocked.Read(ref decodeState.ErrorOffset) != long.MinValue ? 1 : 0;
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("FFmpeg.Photo", "LibRaw progress callback failed; canceling the decode.", exception);
+            return 1;
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void DataError(IntPtr state, IntPtr file, long offset)
     {
-        var decodeState = (DecodeState)GCHandle.FromIntPtr(state).Target;
-        Interlocked.Exchange(ref decodeState.ErrorOffset, offset);
+        try
+        {
+            var decodeState = (DecodeState)GCHandle.FromIntPtr(state).Target;
+            Interlocked.Exchange(ref decodeState.ErrorOffset, offset);
+        }
+        catch (Exception exception)
+        {
+            AppLog.Error("FFmpeg.Photo", $"Could not record LibRaw data error at offset {offset}.", exception);
+        }
     }
 
     private static void Check(int error, string operation, DecodeState state)
@@ -213,8 +229,6 @@ internal static unsafe class RawImage
     private static extern IntPtr libraw_init(uint flags);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void libraw_close(IntPtr decoder);
-    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
-    private static extern int libraw_versionNumber();
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr libraw_strerror(int error);
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]

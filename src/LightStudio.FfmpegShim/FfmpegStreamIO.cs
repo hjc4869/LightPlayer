@@ -110,7 +110,8 @@ namespace LightStudio.FfmpegShim
             {
                 // libavformat may have replaced the original buffer, so free the current one.
                 av_freep(&context->buffer);
-                av_free(context);
+                AVIOContext* owned = context;
+                avio_context_free(&owned);
                 context = null;
             }
 

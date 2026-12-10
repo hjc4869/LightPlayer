@@ -1,0 +1,149 @@
+<UserControl xmlns:lmr="using:LightMediaRenderer.Avalonia.Controls" xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:strings="using:LightStudio.LightPlayer.Strings"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             xmlns:controls="using:LightStudio.LightPlayer.Controls"
+             xmlns:pages="using:LightStudio.LightPlayer.ViewModels.Pages"
+             mc:Ignorable="d"
+             d:DesignWidth="1100"
+             d:DesignHeight="800"
+             x:Class="LightStudio.LightPlayer.Controls.SettingsSheet"
+             Focusable="True"
+             IsVisible="False">
+    <UserControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="SettingsSheetScrimBrush">#52000000</SolidColorBrush>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="SettingsSheetScrimBrush">#8F000000</SolidColorBrush>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </UserControl.Resources>
+
+    <UserControl.Styles>
+        <Style Selector="Border#Card">
+            <Setter Property="Background" Value="{DynamicResource AppGroupedBackgroundBrush}" />
+        </Style>
+        <!-- A floating sheet is a card with the corners of a system sheet; one that covers the window is square. -->
+        <Style Selector="controls|SettingsSheet.floating">
+            <Style Selector="^ Border#Card, ^ Border#CardShadow">
+                <Setter Property="CornerRadius" Value="36" />
+            </Style>
+            <Style Selector="^ Border#CardShadow">
+                <Setter Property="Background" Value="{DynamicResource AppGroupedBackgroundBrush}" />
+                <Setter Property="BoxShadow" Value="0 12 48 0 #38000000" />
+            </Style>
+        </Style>
+
+        <Style Selector="Border.barFill">
+            <Setter Property="Background" Value="{DynamicResource AppGroupedBackgroundBrush}" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+        </Style>
+
+        <!-- The bar's text is set in the system font, as the settings beneath it. -->
+        <Style Selector="Grid#Bar TextBlock">
+            <Setter Property="FontFamily" Value="{DynamicResource AppMacControlFontFamily}" />
+            <Setter Property="Foreground" Value="{DynamicResource AppPrimaryTextBrush}" />
+        </Style>
+        <Style Selector="TextBlock.sheetTitle">
+            <Setter Property="FontSize" Value="17" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="LetterSpacing" Value="1" />
+            <Setter Property="MaxLines" Value="1" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+            <Setter Property="HorizontalAlignment" Value="Center" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style Selector="TextBlock#ListTitle">
+            <Setter Property="FontSize" Value="22" />
+            <Setter Property="FontWeight" Value="Bold" />
+            <Setter Property="LetterSpacing" Value="1" />
+            <Setter Property="MaxLines" Value="1" />
+            <Setter Property="TextTrimming" Value="CharacterEllipsis" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <!-- Done is the bar's prominent action: a filled capsule as tall as the bar's glass buttons. -->
+        <Style Selector="Button#DoneButton">
+            <Setter Property="FontFamily" Value="{DynamicResource AppMacControlFontFamily}" />
+            <Setter Property="FontSize" Value="17" />
+            <Setter Property="LetterSpacing" Value="1" />
+            <Setter Property="Padding" Value="18,0" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
+    </UserControl.Styles>
+
+    <Panel>
+        <!-- Dims and blocks the shell beneath; a tap on it closes the sheet. -->
+        <Border x:Name="Scrim" Background="{DynamicResource SettingsSheetScrimBrush}" />
+
+        <!-- Placed and moved by the code-behind: a card within its margins, or the whole window. -->
+        <Panel x:Name="CardHost">
+            <Border x:Name="CardShadow" IsHitTestVisible="False" />
+            <Border x:Name="Card" ClipToBounds="True" x:DataType="pages:SettingsPageViewModel">
+                <Grid RowDefinitions="Auto,*">
+                    <!-- A section view per presentation, beside or in place of the section list. -->
+                    <Decorator x:Name="PageHost" Grid.Row="1" />
+
+                    <!-- The bar: the sheet's title over the section list, and the open section's title
+                         between the way back to the list and Done. A touch drags the sheet down by it,
+                         so the back swipe leaves the bar alone. -->
+                    <Grid x:Name="Bar"
+                          ColumnDefinitions="0,*"
+                          Background="Transparent"
+                          controls:ShellChrome.OwnsSidewaysDrag="True">
+                        <!-- The bar covers the sections scrolling under it, and fades them out along its lower edge. -->
+                        <Border x:Name="BarFill" Classes="barFill" Grid.ColumnSpan="2" />
+                        <Border x:Name="BarFade" Classes="barFill" Grid.ColumnSpan="2" VerticalAlignment="Bottom">
+                            <Border.OpacityMask>
+                                <LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%">
+                                    <GradientStop Color="#FFFFFFFF" Offset="0" />
+                                    <GradientStop Color="#C0FFFFFF" Offset="0.4" />
+                                    <GradientStop Color="#00FFFFFF" Offset="1" />
+                                </LinearGradientBrush>
+                            </Border.OpacityMask>
+                        </Border>
+                        <Panel x:Name="ListTitleRow" Height="48" VerticalAlignment="Top" IsVisible="False">
+                            <TextBlock x:Name="ListTitle"
+                                       Text="{Binding Nav_Settings, Source={x:Static strings:LocalizedStrings.Instance}}" />
+                        </Panel>
+                        <Border x:Name="BarDivider"
+                                Grid.Column="1"
+                                Width="1"
+                                HorizontalAlignment="Left"
+                                IsVisible="False"
+                                Background="{DynamicResource AppDividerBrush}" />
+                        <Panel x:Name="BarRow" Grid.Column="1" Height="48" VerticalAlignment="Top">
+                            <lmr:BackdropBorder x:Name="BackGlass"
+                                                Classes="toolbarGlass"
+                                                HorizontalAlignment="Left"
+                                                IsVisible="{Binding CanHandleBack}">
+                                <Button Classes="toolbarGlass"
+                                        Command="{Binding BackCommand}"
+                                        ToolTip.Tip="{Binding Common_Back, Source={x:Static strings:LocalizedStrings.Instance}}"
+                                        AutomationProperties.Name="{Binding Common_Back, Source={x:Static strings:LocalizedStrings.Instance}}">
+                                    <Viewbox Classes="toolbarChevron">
+                                        <Path Data="{StaticResource IconChevronLeft}" />
+                                    </Viewbox>
+                                </Button>
+                            </lmr:BackdropBorder>
+                            <TextBlock x:Name="PageTitle" Classes="sheetTitle" Text="{Binding Title}" />
+                            <TextBlock x:Name="SectionTitle" Classes="sheetTitle" IsVisible="False" Text="{Binding SelectedSection.Title}" />
+                            <Button x:Name="DoneButton"
+                                    Classes="accent"
+                                    MinHeight="48"
+                                    CornerRadius="24"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center"
+                                    Click="OnDoneClick"
+                                    Content="{Binding Common_Done, Source={x:Static strings:LocalizedStrings.Instance}}" />
+                        </Panel>
+                    </Grid>
+                </Grid>
+            </Border>
+        </Panel>
+    </Panel>
+</UserControl>

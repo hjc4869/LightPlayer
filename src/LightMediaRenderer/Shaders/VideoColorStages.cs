@@ -19,7 +19,7 @@ internal readonly record struct DolbyVisionCurveShape
     /// <summary>Whether the curve maps every value to itself and can be left out of the program.</summary>
     public bool Identity { get; init; }
 
-    /// <summary>Whether the pivots are read, for a branch or for the clamp that ends a piece.</summary>
+    /// <summary>Whether the pivots are read, for a branch or for the clamp of the curve's input.</summary>
     public bool Pivots { get; init; }
 }
 
@@ -38,7 +38,8 @@ internal readonly record struct DolbyVisionCurveShape
 /// <item><c>float3 toneMap(float3 nits)</c> -- the same, brought within the display's volume.</item>
 /// <item><c>float3 toScene(float3 nits)</c> -- scene light: linear, non-negative, source primaries,
 /// one unit being what the surface stores as 1.0.</item>
-/// <item><c>float3 scaleScene(float2 coord)</c> -- scene light resampled to the destination.</item>
+/// <item><c>float3 scaleScene(float2 coord)</c> -- scene light resampled to the destination;
+/// <c>float4 scaleSceneRgba(float2 coord)</c> resamples premultiplied alpha with it.</item>
 /// <item><c>float3 convertGamut(float3 scene)</c> -- the display's primaries, where a color outside
 /// them becomes a negative component.</item>
 /// <item><c>float3 fitRange(float3 rgb)</c> -- the same, within what the surface can carry.</item>
@@ -684,7 +685,7 @@ internal static class VideoColorStages
             float maxLum = toneParams.z;
             float luminance = max(dot(sourceLuma.xyz, nits), 0.0);
             float x = clamp(nitsToPq(luminance) / sourceMax, 0.0, 1.0);
-            float knee = (1.0 + toneParams.w) * maxLum - toneParams.w;
+            float knee = max((1.0 + toneParams.w) * maxLum - toneParams.w, 0.0);
 
             if (knee < 1.0 && x > knee) {
                 float t = (x - knee) / (1.0 - knee);
@@ -696,7 +697,7 @@ internal static class VideoColorStages
             }
 
             float mapped = pqToNits(min(x * sourceMax, targetMax));
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -714,7 +715,7 @@ internal static class VideoColorStages
             }
             level = (pow(toneParams.w, level) - 1.0) / (toneParams.w - 1.0);
             float mapped = pow(clamp(level, 0.0, 1.0), 2.4) * toneParams.y;
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -724,7 +725,7 @@ internal static class VideoColorStages
         float3 toneMap(float3 nits) {
             float luminance = max(dot(sourceLuma.xyz, nits), 0.0);
             float mapped = min(luminance, toneParams.w);
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -735,7 +736,7 @@ internal static class VideoColorStages
             float excess = max(luminance - toneParams.x, 0.0);
             float mapped = min(luminance, toneParams.x) + toneParams.y * excess / (toneParams.y + excess);
             mapped = min(mapped, toneParams.w);
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -744,7 +745,7 @@ internal static class VideoColorStages
         float3 toneMap(float3 nits) {
             float luminance = max(dot(sourceLuma.xyz, nits), 0.0);
             float mapped = min(luminance / (toneParams.x * luminance + toneParams.y), toneParams.w);
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -765,7 +766,7 @@ internal static class VideoColorStages
             float luminance = max(dot(sourceLuma.xyz, nits), 0.0);
             float mapped = hableFilmic(luminance * toneParams.x) / hableFilmic(toneParams.y) * toneParams.w;
             mapped = min(mapped, toneParams.w);
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -777,7 +778,7 @@ internal static class VideoColorStages
                 ? toneParams.x * pow(luminance / toneParams.x, toneParams.y)
                 : luminance;
             mapped = min(mapped, toneParams.w);
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -790,7 +791,7 @@ internal static class VideoColorStages
             float luminance = max(dot(sourceLuma.xyz, nits), 0.0);
             float mapped = pqToNits(min(nitsToPq(luminance) * toneParams.x, toneParams.y));
             mapped = min(mapped, toneParams.w);
-            return nits * (luminance > 1e-6 ? mapped / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mapped / luminance : 1.0);
         }
         """;
 
@@ -806,7 +807,7 @@ internal static class VideoColorStages
                 : (toneCurve0.z * x + toneCurve0.w) * x;
             mapped = clamp(mapped + toneCurve0.y, toneParams.z, toneParams.w);
             float mappedNits = pqToNits(mapped);
-            return nits * (luminance > 1e-6 ? mappedNits / luminance : 0.0);
+            return nits * (luminance > 1e-6 ? mappedNits / luminance : 1.0);
         }
         """;
 
@@ -830,9 +831,12 @@ internal static class VideoColorStages
 
     /// <summary>Reads one sample, leaving the filtering to whatever Skia was asked to do.</summary>
     public const string ScaleDirect = """
+        float4 scaleSceneRgba(float2 coord) {
+            return float4(source.eval(coord));
+        }
+
         float3 scaleScene(float2 coord) {
-            float4 sample = float4(source.eval(coord));
-            return sample.rgb;
+            return scaleSceneRgba(coord).rgb;
         }
         """;
 
@@ -1040,6 +1044,16 @@ internal static class VideoColorStages
             .Append(swappedChroma ? ".xzy" : string.Empty)
             .AppendLine(" * doviParams.x, 0.0, 1.0);");
 
+        // Each curve reads its input within its own pivots, as does the MMR basis of another curve.
+        if (System.Array.Exists(shapes, shape => shape.Pivots))
+        {
+            source.Append("    signal = clamp(signal, float3(")
+                .AppendJoin(", ", PivotBounds(shapes, upper: false))
+                .Append("), float3(")
+                .AppendJoin(", ", PivotBounds(shapes, upper: true))
+                .AppendLine("));");
+        }
+
         // The MMR basis is a function of the sample alone, so the three curves share one copy of it
         // instead of every piece of every curve building its own.
         if (mmrOrder >= 1)
@@ -1076,15 +1090,18 @@ internal static class VideoColorStages
             }
     }
 
-    private static string DolbyVisionComponentValue(int component, DolbyVisionCurveShape shape)
-    {
-        if (!shape.Identity)
-            return $"reshapeDovi{component}({DolbyVisionBasisArguments(shape.MmrOrder)})";
+    private static string DolbyVisionComponentValue(int component, DolbyVisionCurveShape shape) => shape.Identity
+        ? $"signal[{component}]"
+        : $"reshapeDovi{component}({DolbyVisionBasisArguments(shape.MmrOrder)})";
 
-        string channel = $"signal[{component}]";
-        return shape.Pivots
-            ? $"clamp({channel}, doviPivots{component}[0], doviPivots{component}[1])"
-            : channel;
+    private static System.Collections.Generic.IEnumerable<string> PivotBounds(DolbyVisionCurveShape[] shapes, bool upper)
+    {
+        for (int component = 0; component < shapes.Length; component++)
+        {
+            yield return shapes[component].Pivots
+                ? $"doviPivots{component}[{(upper ? shapes[component].PieceCount : 0)}]"
+                : upper ? "1.0" : "0.0";
+        }
     }
 
     private static string DolbyVisionBasisParameters(int mmrOrder) => mmrOrder switch
@@ -1176,9 +1193,7 @@ internal static class VideoColorStages
             }
         }
 
-        source.Append("        return clamp(value, doviPivots").Append(component)
-            .Append("[0], doviPivots").Append(component).Append('[').Append(shape.PieceCount)
-            .AppendLine("]);");
+        source.AppendLine("        return clamp(value, 0.0, 1.0);");
     }
 
     private static string CreateHdr10PlusToneMap()
@@ -1223,7 +1238,7 @@ internal static class VideoColorStages
                 }
 
                 float mappedNits = clamp(mapped, 0.0, 1.0) * outputMaximum;
-                return nits * (luminance > 1e-6 ? mappedNits / luminance : 0.0);
+                return nits * (luminance > 1e-6 ? mappedNits / luminance : 1.0);
             }
             """);
         return source.ToString();

@@ -20,7 +20,11 @@ internal static class OverrideParser
     /// <summary>Every tag the tokenizer knows how to delimit, ordered longest name first.</summary>
     private static readonly string[] KnownTags = BuildTagTable();
 
-    public static void Parse(string text, List<OverrideToken> tokens)
+    /// <param name="plainText">
+    /// Whether the text was converted from a plain text format, whose converters write a literal
+    /// backslash as <c>\\</c>; native scripts have no such escape.
+    /// </param>
+    public static void Parse(string text, List<OverrideToken> tokens, bool plainText = false)
     {
         ArgumentNullException.ThrowIfNull(tokens);
         tokens.Clear();
@@ -68,9 +72,14 @@ internal static class OverrideParser
                         break;
                     case '{':
                     case '}':
-                    case '\\':
+                    case '\\' when plainText:
                         literal.Append(next);
                         break;
+                    case '\\':
+                        // As in libass, the backslash shows and the next one is read afresh.
+                        literal.Append(c);
+                        i++;
+                        continue;
                     default:
                         literal.Append(c).Append(next);
                         break;

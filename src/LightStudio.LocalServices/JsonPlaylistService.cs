@@ -5,9 +5,11 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Models;
 using LightStudio.LightPlayer.Services;
+using LightStudio.Logging;
 
 using Strings = LightStudio.LightPlayer.Strings;
 
@@ -17,7 +19,7 @@ namespace LightStudio.LocalServices;
 /// File-backed playlist store. Each playlist is a single JSON document named
 /// after its GUID, kept under the per-user application data directory so titles
 /// can change without moving files. Writes are best-effort: IO failures are
-/// swallowed so playlist edits never crash the UI.
+/// logged so playlist edits never crash the UI.
 /// </summary>
 /// <remarks>
 /// One instance per <see cref="PlaylistKind"/>: music and video playlists share this schema but
@@ -32,6 +34,7 @@ public sealed class JsonPlaylistService : IPlaylistService
     private const string LegacyFavoritesTitle = "Favorites";
 
     private readonly string storageDirectory;
+    private readonly SemaphoreSlim fileGate = new(1, 1);
     private bool initialized;
 
     public JsonPlaylistService(PlaylistKind kind = PlaylistKind.Music)
@@ -178,7 +181,7 @@ public sealed class JsonPlaylistService : IPlaylistService
         }
 
         Playlists.Remove(model);
-        await Task.Run(() => DeleteFile(id));
+        await RunFileUpdateAsync(() => DeleteFile(id));
         OnChanged();
     }
 
@@ -255,7 +258,21 @@ public sealed class JsonPlaylistService : IPlaylistService
     private Task SaveAsync(PlaylistModel model)
     {
         var persisted = ToPersisted(model);
-        return Task.Run(() => WriteFile(persisted));
+        return RunFileUpdateAsync(() => WriteFile(persisted));
+    }
+
+    /// <summary>Applies file updates one at a time in call order, so an earlier edit never lands over a later one.</summary>
+    private async Task RunFileUpdateAsync(Action update)
+    {
+        await fileGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(update).ConfigureAwait(false);
+        }
+        finally
+        {
+            fileGate.Release();
+        }
     }
 
     private void OnChanged() => Changed?.Invoke(this, EventArgs.Empty);
@@ -266,11 +283,12 @@ public sealed class JsonPlaylistService : IPlaylistService
         {
             Directory.CreateDirectory(storageDirectory);
             var json = JsonSerializer.Serialize(persisted, PlaylistJsonContext.Default.PersistedPlaylist);
-            File.WriteAllText(FilePathFor(persisted.Id), json);
+            AtomicFile.WriteAllText(FilePathFor(persisted.Id), json);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Best-effort persistence; ignore write failures.
+            // Best-effort persistence: the edit stays in memory.
+            AppLog.Warning("Playlists", $"Could not save playlist '{persisted.Id}'.", ex);
         }
     }
 
@@ -286,7 +304,7 @@ public sealed class JsonPlaylistService : IPlaylistService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            // Best-effort deletion; ignore failures.
+            AppLog.Warning("Playlists", $"Could not delete playlist '{id}'.", ex);
         }
     }
 
@@ -316,12 +334,14 @@ public sealed class JsonPlaylistService : IPlaylistService
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
                 {
                     // Skip unreadable or corrupt playlist files.
+                    AppLog.Warning("Playlists", $"Could not load playlist '{file}'.", ex);
                 }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             // No accessible storage; return whatever loaded.
+            AppLog.Warning("Playlists", $"Could not list playlists in '{directory}'.", ex);
         }
 
         return result;

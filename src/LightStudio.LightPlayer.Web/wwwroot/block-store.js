@@ -10,10 +10,6 @@
 
 const directories = new Map();
 
-function key(storeId, name) {
-    return `${storeId}\0${name}`;
-}
-
 function directoryFor(storeId) {
     return directories.get(storeId) ?? null;
 }
@@ -67,12 +63,11 @@ export async function list(storeId) {
 }
 
 // Blocks are handed to .NET in two steps: source-generated interop cannot marshal an array out of a
-// promise, so the file is read asynchronously into `pending` and then copied out synchronously.
+// promise, so the file is read asynchronously into `pending` under the caller's read token and then
+// copied out synchronously.
 const pending = new Map();
 
-export async function readBegin(storeId, name, expectedLength = -1) {
-    const pendingKey = key(storeId, name);
-    pending.delete(pendingKey);
+export async function readBegin(storeId, name, expectedLength, token) {
     const directory = directoryFor(storeId);
     if (!directory) {
         return -1;
@@ -84,23 +79,25 @@ export async function readBegin(storeId, name, expectedLength = -1) {
         if (!Number.isSafeInteger(file.size) || file.size < 0 || file.size > 2147483647) return -1;
         if (expectedLength >= 0 && file.size !== expectedLength) return file.size;
         const data = new Uint8Array(await file.arrayBuffer());
-        pending.set(pendingKey, data);
+        pending.set(token, data);
         return data.length;
     } catch {
         // Missing or unreadable block; the caller falls back to the network.
-        pending.delete(pendingKey);
+        pending.delete(token);
         return -1;
     }
 }
 
-export async function readEnd(storeId, name, buffer) {
-    const pendingKey = key(storeId, name);
-    const data = pending.get(pendingKey);
-    pending.delete(pendingKey);
+export async function readEnd(token, buffer) {
+    const data = pending.get(token);
+    pending.delete(token);
     try {
-        if (data) {
-            buffer.set(data);
+        if (!data) {
+            return false;
         }
+
+        buffer.set(data);
+        return true;
     } finally {
         // An ArraySegment memory view pins the managed array; without this the pin is only
         // released when the JavaScript garbage collector happens to reclaim the view.
@@ -108,8 +105,8 @@ export async function readEnd(storeId, name, buffer) {
     }
 }
 
-export async function readDiscard(storeId, name) {
-    pending.delete(key(storeId, name));
+export async function readDiscard(token) {
+    pending.delete(token);
 }
 
 export async function write(storeId, name, data) {

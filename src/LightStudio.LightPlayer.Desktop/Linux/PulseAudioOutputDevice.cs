@@ -63,6 +63,7 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
     private float volume = 1.0f;
     private uint lastAppliedVolume = uint.MaxValue;
     private long lastVolumeSetTicks;
+    private bool streamMuted;
     private int disposed;
 
     public PulseAudioOutputDevice(
@@ -791,6 +792,7 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
         PulseNative.pa_stream_disconnect(stream);
         PulseNative.pa_stream_unref(stream);
         stream = IntPtr.Zero;
+        streamMuted = false;
     }
 
     private void ReopenCore()
@@ -1074,6 +1076,17 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
             PulseNative.pa_operation_unref(operation);
         }
 
+        // Raising the level above zero takes back a mute set in the system mixer.
+        if (streamMuted && scaled != PulseNative.PA_VOLUME_MUTED)
+        {
+            streamMuted = false;
+            var unmute = PulseNative.pa_context_set_sink_input_mute(context, index, 0, IntPtr.Zero, IntPtr.Zero);
+            if (unmute != IntPtr.Zero)
+            {
+                PulseNative.pa_operation_unref(unmute);
+            }
+        }
+
         // Remember what we pushed so the sink-input change notification it triggers is recognized as
         // our own echo rather than an external change.
         lastAppliedVolume = scaled;
@@ -1184,16 +1197,22 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
             }
         }
 
+        // A stream muted in the system mixer is silent at any volume, so it reads as zero.
+        var muted = Marshal.ReadInt32(info, PulseNative.SinkInputInfoMuteOffset) != 0;
+        var muteChanged = muted != streamMuted;
+        streamMuted = muted;
+
         // Ignore our own value and in-flight echoes of a volume we just applied; only adopt a level
         // the user set elsewhere (e.g. the system mixer).
-        if (peak == lastAppliedVolume ||
-            Stopwatch.GetTimestamp() - lastVolumeSetTicks < VolumeEchoSuppressionTicks)
+        if (!muteChanged &&
+            (peak == lastAppliedVolume ||
+                Stopwatch.GetTimestamp() - lastVolumeSetTicks < VolumeEchoSuppressionTicks))
         {
             return;
         }
 
         lastAppliedVolume = peak;
-        var level = Math.Clamp((float)peak / PulseNative.PA_VOLUME_NORM, 0.0f, 1.0f);
+        var level = muted ? 0.0f : Math.Clamp((float)peak / PulseNative.PA_VOLUME_NORM, 0.0f, 1.0f);
         Volatile.Write(ref volume, level);
         RaiseVolumeChanged(level);
     }

@@ -82,6 +82,7 @@ public partial class HomePageView : UserControl
     private readonly LinearGradientBrush sideScrimBrush = CreateFade(SideScrimStops, horizontal: true);
 
     private IDisposable? scrimSubscription;
+    private TopLevel? scalingSource;
     private HomePageViewModel? subscribed;
     private SpotlightSlideModel? artworkSlide;
     private ScrollViewer? steppingRow;
@@ -213,6 +214,14 @@ public partial class HomePageView : UserControl
         scrimSubscription = this.GetResourceObservable("AppPageBackgroundBrush")
             .Subscribe(new AnonymousObserver<object?>(value => ApplyScrim(value as ISolidColorBrush)));
 
+        // The narrow card's cover is sized from the render scaling, which a window can learn after
+        // its first layout.
+        scalingSource = TopLevel.GetTopLevel(this);
+        if (scalingSource is not null)
+        {
+            scalingSource.ScalingChanged += OnScalingChanged;
+        }
+
         SetSpotlightActive(IsEffectivelyVisible);
     }
 
@@ -222,6 +231,11 @@ public partial class HomePageView : UserControl
         attached = false;
         scrimSubscription?.Dispose();
         scrimSubscription = null;
+        if (scalingSource is not null)
+        {
+            scalingSource.ScalingChanged -= OnScalingChanged;
+            scalingSource = null;
+        }
 
         rowGlide.Stop();
         steppingRow = null;
@@ -319,6 +333,8 @@ public partial class HomePageView : UserControl
         artworkGlide?.Stop();
         artworkSlide?.ReleasePreviousBackdrop();
     }
+
+    private void OnScalingChanged(object? sender, EventArgs e) => ApplySpotlightLayout();
 
     private void ApplySpotlightLayout()
     {

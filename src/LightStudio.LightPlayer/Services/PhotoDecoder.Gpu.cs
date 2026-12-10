@@ -124,16 +124,7 @@ internal static unsafe partial class PhotoDecoder
             return null;
 
         using SKColorSpace? space = CreateColorSpace([], primaries, transfer);
-        if (space is null)
-            return null;
-        if (transfer is not (16 or 18))
-            return CreateGpuProfile(space, relativeHdr: false, hasAlpha);
-        if (!space.ToColorSpaceXyz(out SKColorSpaceXyz gamut))
-            return null;
-        SKColorSpaceTransferFn curve = transfer == 16 ? SKColorSpaceTransferFn.Pq : SKColorSpaceTransferFn.Hlg;
-        return new PhotoColorProfile([curve.G, curve.A, curve.B, curve.C, curve.D, curve.E, curve.F],
-            SKColorSpaceXyz.Concat(SKColorSpaceXyz.Rec2020.Invert(), gamut).Values,
-            transfer, 1, hasAlpha);
+        return space is null ? null : CreateGpuProfile(space, relativeHdr: false, hasAlpha);
     }
 
     private static VideoFrame? ReconstructGpu(SKCodec primary, SKCodec gain, GainMap metadata,

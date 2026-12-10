@@ -7,6 +7,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
+using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using LightStudio.LightPlayer.Behaviors;
@@ -57,6 +58,10 @@ public partial class PhotoViewerPageView : UserControl
 
     /// <summary>How long the viewer is left settled before the page a downward drag reveals is built.</summary>
     private static readonly TimeSpan BackPreviewDelay = TimeSpan.FromMilliseconds(150);
+
+    // Clipboards render a copied picture when another application pastes it, so the latest copy
+    // stays alive until the next one replaces it.
+    private static Bitmap? clipboardBitmap;
 
     private readonly DispatcherTimer toggleControlsTimer = new();
     private readonly DispatcherTimer backPreviewTimer = new() { Interval = BackPreviewDelay };
@@ -1122,10 +1127,23 @@ public partial class PhotoViewerPageView : UserControl
             return;
         }
 
-        if (await model.RenderBitmapAsync().ConfigureAwait(true) is { } bitmap)
+        if (await model.RenderBitmapAsync().ConfigureAwait(true) is not { } bitmap)
+        {
+            return;
+        }
+
+        try
         {
             await clipboard.SetBitmapAsync(bitmap).ConfigureAwait(true);
         }
+        catch
+        {
+            bitmap.Dispose();
+            throw;
+        }
+
+        clipboardBitmap?.Dispose();
+        clipboardBitmap = bitmap;
     }
 
     private async Task CopyPathAsync()

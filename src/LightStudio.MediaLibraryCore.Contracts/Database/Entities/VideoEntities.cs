@@ -69,6 +69,14 @@ public class DbVideoFile
 
     public DateTimeOffset FileLastModifiedDate { get; set; }
 
+    /// <summary>
+    /// Modification time ticks and size (<c>ticks:size</c>) of each sidecar in
+    /// <see cref="ExternalAudioPaths"/> when its streams were probed, newline separated; null when unknown.
+    /// Loaded only by library scans.
+    /// </summary>
+    [JsonIgnore]
+    public string ExternalAudioStamps { get; set; }
+
     [NotMapped]
     public DateTimeOffset? FileCreatedDate { get; set; }
 
@@ -102,7 +110,7 @@ public class DbVideoFile
     private static IReadOnlyList<string> SplitPaths(string value)
         => string.IsNullOrEmpty(value)
             ? Array.Empty<string>()
-            : value.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            : value.Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
     public override string ToString() => Path?.ToLowerInvariant() ?? string.Empty;
 }

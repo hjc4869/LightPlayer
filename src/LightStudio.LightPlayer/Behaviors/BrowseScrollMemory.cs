@@ -93,8 +93,9 @@ internal sealed class BrowseScrollMemory
             var target = Math.Min(viewModel.ScrollOffset, maxOffset);
             scrollViewer.Offset = new Vector(scrollViewer.Offset.X, target);
 
-            // Stop once the offset sticks (reached the target or clamped to the bottom).
-            if (Math.Abs(scrollViewer.Offset.Y - target) < 0.5)
+            // Stop once the offset sticks (reached the target or clamped to the bottom), or give up
+            // after the same number of passes when it never does.
+            if (Math.Abs(scrollViewer.Offset.Y - target) < 0.5 || ++restorePasses > MaxRestorePasses)
             {
                 EndRestore();
             }

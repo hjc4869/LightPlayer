@@ -35,9 +35,6 @@ internal static partial class MediaWorker
     // Viewer photo sessions have slots of their own, so slow library and whole-image jobs never hold them up.
     private static SemaphoreSlim bulk = new(1, 1);
     private static SemaphoreSlim viewer = new(1, 1);
-    private static int bulkConcurrency = 1;
-    private static int viewerConcurrency = 1;
-    internal static int ActiveBackgroundJobs => bulkConcurrency - bulk.CurrentCount + viewerConcurrency - viewer.CurrentCount;
 
     /// <summary>Starts the worker with the job limits its script sized the thread pool for.</summary>
     [JSExport]
@@ -45,8 +42,8 @@ internal static partial class MediaWorker
     {
         av_log_set_level(ffmpegLogLevel);
         AppLog.ConfigureConsole((AppLogLevel)appLogLevel);
-        bulkConcurrency = Math.Max(1, bulkJobs);
-        viewerConcurrency = Math.Max(1, viewerJobs);
+        int bulkConcurrency = Math.Max(1, bulkJobs);
+        int viewerConcurrency = Math.Max(1, viewerJobs);
         bulk = new SemaphoreSlim(bulkConcurrency, bulkConcurrency);
         viewer = new SemaphoreSlim(viewerConcurrency, viewerConcurrency);
         return av_version_info()!;
@@ -70,7 +67,7 @@ internal static partial class MediaWorker
         }),
         "photoTiles" or "photoPackets" or "photoClose" or "photoAnimationOpen" or "photoAnimationRead" or "photoAnimationClose" =>
             RunBackgroundAsync(method, viewerJob: true, () => Task.FromResult(Execute(method, arguments))),
-        "subtitleScript" or "bitmapSubtitles" or "readTags" or "probeAudioStreams" or
+        "subtitleScript" or "bitmapSubtitles" or "bitmapSubtitlePackets" or "readTags" or "probeAudioStreams" or
         "probeImage" or "inspect" or "albumCover" or "image" =>
             RunBackgroundAsync(method, viewerJob: false, () => Task.FromResult(Execute(method, arguments))),
         "stillImageEncoders" => RunBackgroundAsync(method, viewerJob: false, async () => Serialize<IReadOnlyList<WireStillImageEncoder>>(

@@ -113,7 +113,7 @@ public static unsafe partial class JxrDecoder
         JxrPixelFormat format, bool alphaOnly, bool interleavedAlpha, int reduction, CancellationToken cancellationToken)
     {
         void* stream = null;
-        Check(JxrNative.CreateWS_Memory(&stream, data, (nuint)length));
+        Check(JxrNative.CreateWS_Memory(&stream, data, (nuint)length).Value);
         try
         {
             JxrNative.ImageInfo image = default;
@@ -173,11 +173,11 @@ public static unsafe partial class JxrDecoder
         }
         finally
         {
-            Check(JxrNative.CloseWS_Memory(&stream));
+            Check(JxrNative.CloseWS_Memory(&stream).Value);
         }
     }
 
-    private static void Check(int result)
+    private static void Check(long result)
     {
         if (result != 0)
             throw new InvalidDataException($"Invalid JPEG XR codestream ({result}).");

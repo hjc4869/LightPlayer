@@ -223,7 +223,7 @@ public sealed class NullAudioOutputDevice : IAudioOutputDevice
                 }
             }
 
-            await Task.Delay(PumpInterval, token);
+            await Task.Delay(PumpInterval, token).ConfigureAwait(false);
         }
     }
 

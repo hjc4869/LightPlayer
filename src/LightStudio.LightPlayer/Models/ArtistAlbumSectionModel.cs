@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Avalonia.Media;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
+using LightStudio.LightPlayer.Services;
 
 namespace LightStudio.LightPlayer.Models;
 
@@ -118,15 +119,19 @@ public sealed partial class ArtistAlbumSectionModel : ObservableObject, IArtwork
         }
         finally
         {
-            lock (artGate)
+            // The loader hands its image to the UI thread; settle after it lands so a release before then still cancels it.
+            AlbumArtService.AfterPendingApplies(() =>
             {
-                if (ReferenceEquals(artRequest, request))
+                lock (artGate)
                 {
-                    artRequest = null;
-                }
+                    if (ReferenceEquals(artRequest, request))
+                    {
+                        artRequest = null;
+                    }
 
-                request.Dispose();
-            }
+                    request.Dispose();
+                }
+            });
         }
     }
 }

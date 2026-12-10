@@ -27,6 +27,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
     private const string SystemPhotoRoot = "system-library://photos";
     // Short queries describe only part of a photo, so their matches score well below even odds.
     private const double MinimumMatchProbability = 0.0003;
+    private const int UnchangedBatchSize = 256;
     private readonly IMultiMediaPlatformIO platform;
     private readonly ILibraryLocationService locations;
     private readonly INativeMediaLibraryProvider? nativeLibrary;
@@ -173,17 +174,18 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                     IndexedCount = count,
                     Error = null,
                 });
+                initialized = true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
+            // A failed start is retried by the next call.
             catch (Exception exception)
             {
                 AppLog.Warning("PhotoIndex", "Photo indexing is unavailable on this host.", exception);
                 Update(current => current with { RuntimeAvailable = false, Error = exception.Message });
             }
-            initialized = true;
         }
         finally
         {
@@ -540,6 +542,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
             var batchSize = constrained ? 2 : settings.Options.DeviceId == provider.DefaultDeviceId ? 4 : 8;
             var completedRoots = new List<string>();
             var pending = new List<PreparedPhoto>(batchSize);
+            var unchanged = new List<PhotoMetadata>(UnchangedBatchSize);
             using var pipelineCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var token = pipelineCancellation.Token;
             // The first changed photo loads the model, so scans that find only unchanged photos leave it unloaded. Twice the
@@ -599,7 +602,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                 PreparedPhoto result;
                 try
                 {
-                    if (await indexDatabase.MarkUnchangedAsync(file.Path, source.Root, file.SizeInBytes, file.LastModifiedUtc, modelId, run, preparationToken).ConfigureAwait(false))
+                    if (await indexDatabase.IsUnchangedAsync(file.Path, file.SizeInBytes, file.LastModifiedUtc, modelId, preparationToken).ConfigureAwait(false))
                     {
                         result = new PreparedPhoto(metadata, null, null);
                     }
@@ -651,11 +654,20 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                     else
                     {
                         if (photo.Error is not null)
+                        {
                             await RecordFailureAsync(photo.Metadata, photo.Error).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            unchanged.Add(photo.Metadata);
+                            if (unchanged.Count == UnchangedBatchSize)
+                                await MarkUnchangedAsync().ConfigureAwait(false);
+                        }
                         processed++;
                         await ReportProgressAsync().ConfigureAwait(false);
                     }
                 }
+                await MarkUnchangedAsync().ConfigureAwait(false);
                 await FlushBatchAsync().ConfigureAwait(false);
                 await preparation.ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
@@ -718,6 +730,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                         }
                         catch (Exception exception) when (FileAccessErrors.IsAccessDenied(exception))
                         {
+                            complete = false;
                             AppLog.Warning("PhotoIndex", $"Skipping inaccessible photo folder {folder}.", exception);
                             continue;
                         }
@@ -783,6 +796,41 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                     await ReportProgressAsync().ConfigureAwait(false);
                 }
                 pending.Clear();
+            }
+
+            // Unchanged photos are marked seen in one transaction per batch; a failed batch retries its photos individually.
+            async Task MarkUnchangedAsync()
+            {
+                if (unchanged.Count == 0)
+                    return;
+                try
+                {
+                    await indexDatabase.MarkUnchangedAsync(unchanged, modelId, run, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception batchException)
+                {
+                    AppLog.Warning("PhotoIndex", "Marking unchanged photos failed; retrying the photos individually.", batchException);
+                    foreach (var metadata in unchanged)
+                    {
+                        try
+                        {
+                            await indexDatabase.MarkUnchangedAsync([metadata], modelId, run, token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception exception)
+                        {
+                            await RecordFailureAsync(metadata, exception).ConfigureAwait(false);
+                        }
+                    }
+                }
+                unchanged.Clear();
             }
 
             async Task RecordFailureAsync(PhotoMetadata metadata, Exception exception)

@@ -41,6 +41,9 @@ internal sealed class PageTransitionSession : Animatable, IDisposable
     internal bool IsCommitted { get; private set; }
     internal bool IsCancelled => IsFinished && !IsCommitted;
     internal CancellationToken Token => token;
+
+    /// <summary>How far a transition that moves its visuals carries them between the two ends of the progress.</summary>
+    internal double Travel { get; init; }
     internal event Action? Cancelled;
 
     internal void Observe(Visual? visual)

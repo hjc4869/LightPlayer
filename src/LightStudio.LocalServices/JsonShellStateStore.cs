@@ -6,17 +6,19 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using LightStudio.LightPlayer.Models;
 using LightStudio.LightPlayer.Services;
+using LightStudio.Logging;
 
 namespace LightStudio.LocalServices;
 
 /// <summary>
 /// File-backed shell state stored as JSON under the per-user application data
-/// directory. Writes are best-effort: IO or serialization failures are swallowed
-/// so layout persistence never blocks the UI.
+/// directory. Writes are best-effort and leave the calling thread: IO failures
+/// are logged and the state stays in memory.
 /// </summary>
 public sealed class JsonShellStateStore : IShellStateStore
 {
-    private readonly string filePath;
+    private readonly QueuedFileWriter writer;
+    private readonly bool persistChanges = true;
     private PersistedShellState state;
     private bool loaded;
 
@@ -28,10 +30,18 @@ public sealed class JsonShellStateStore : IShellStateStore
     public JsonShellStateStore(string filePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
-        this.filePath = filePath;
+        writer = QueuedFileWriter.For(filePath);
         state = Load(filePath);
         loaded = true;
     }
+
+    private JsonShellStateStore(bool persistChanges) : this()
+    {
+        this.persistChanges = persistChanges;
+    }
+
+    /// <summary>Loads the main app's shell state for reading; changes made to it are never saved.</summary>
+    public static JsonShellStateStore LoadSnapshot() => new(persistChanges: false);
 
     public bool IsQueuePaneOpen
     {
@@ -125,6 +135,21 @@ public sealed class JsonShellStateStore : IShellStateStore
         }
     }
 
+    public double? PlaybackVolume
+    {
+        get => state.PlaybackVolume;
+        set
+        {
+            if (state.PlaybackVolume == value)
+            {
+                return;
+            }
+
+            state.PlaybackVolume = value;
+            Save();
+        }
+    }
+
     public WindowPlacement? WindowPlacement
     {
         get
@@ -186,9 +211,10 @@ public sealed class JsonShellStateStore : IShellStateStore
     {
         try
         {
-            if (File.Exists(path))
+            // A version still queued for writing is newer than the file.
+            var json = QueuedFileWriter.For(path).Unwritten ?? (File.Exists(path) ? File.ReadAllText(path) : null);
+            if (json is not null)
             {
-                var json = File.ReadAllText(path);
                 var loaded = JsonSerializer.Deserialize(json, ShellStateJsonContext.Default.PersistedShellState);
                 if (loaded is not null)
                 {
@@ -198,7 +224,7 @@ public sealed class JsonShellStateStore : IShellStateStore
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            // Fall through to defaults when the file is missing or unreadable.
+            AppLog.Warning("ShellState", $"Could not load shell state at {path}; using defaults.", ex);
         }
 
         return new PersistedShellState();
@@ -206,26 +232,12 @@ public sealed class JsonShellStateStore : IShellStateStore
 
     private void Save()
     {
-        if (!loaded)
+        if (!loaded || !persistChanges)
         {
             return;
         }
 
-        try
-        {
-            var directory = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            var json = JsonSerializer.Serialize(state, ShellStateJsonContext.Default.PersistedShellState);
-            File.WriteAllText(filePath, json);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Best-effort persistence; ignore write failures.
-        }
+        _ = writer.WriteAsync(JsonSerializer.Serialize(state, ShellStateJsonContext.Default.PersistedShellState));
     }
 }
 
@@ -236,6 +248,8 @@ public sealed class PersistedShellState
     public double MinimizedVideoWidth { get; set; }
 
     public PersistedPlaybackQueue? PlaybackQueue { get; set; }
+
+    public double? PlaybackVolume { get; set; }
 
     public PersistedWindowPlacement? WindowPlacement { get; set; }
 

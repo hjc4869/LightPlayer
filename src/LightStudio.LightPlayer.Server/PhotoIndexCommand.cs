@@ -12,10 +12,11 @@ internal static class PhotoIndexCommand
     internal static async Task<int> RunAsync(string[] args)
     {
         AppLog.ConfigureConsole();
+        LocalServices.LocalServices? host = null;
         try
         {
             var config = ServerConfiguration.Load();
-            var host = ServerLibraryHost.GetOrCreate(config);
+            host = ServerLibraryHost.GetOrCreate(config);
             ServerLibraryHost.ApplyFolders(host, config);
             var service = host.PhotoIndex ?? throw new NotSupportedException("Photo inference is unavailable on this host.");
             await service.InitializeAsync().ConfigureAwait(false);
@@ -59,7 +60,6 @@ internal static class PhotoIndexCommand
             Console.WriteLine($"Available={status.IsAvailable}; model={status.ModelName}; device={status.ActiveDeviceId}; remote={status.Options.AllowRemoteSearch}; indexed={status.IndexedCount}; failed={status.FailedCount}.");
             if (status.Error is not null)
                 throw new InvalidOperationException(status.Error);
-            (service as IDisposable)?.Dispose();
             return 0;
         }
         catch (Exception exception)
@@ -70,6 +70,8 @@ internal static class PhotoIndexCommand
         }
         finally
         {
+            if (host is not null)
+                await ServerLibraryHost.ClosePhotoIndexAsync(host).ConfigureAwait(false);
             AppLog.Shutdown();
         }
     }

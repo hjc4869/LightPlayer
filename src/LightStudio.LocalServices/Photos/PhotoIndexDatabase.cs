@@ -71,7 +71,7 @@ internal sealed class PhotoIndexDatabase : IAsyncDisposable
                     error TEXT
                 );
                 CREATE INDEX IF NOT EXISTS photos_root ON photos(root, last_seen);
-                CREATE INDEX IF NOT EXISTS photos_date ON photos(date_taken);
+                DROP INDEX IF EXISTS photos_date;
                 CREATE TABLE IF NOT EXISTS photo_index_model (
                     id INTEGER PRIMARY KEY CHECK(id=1),
                     model_id TEXT NOT NULL,
@@ -133,23 +133,49 @@ internal sealed class PhotoIndexDatabase : IAsyncDisposable
         finally { sync.Release(); }
     }
 
-    internal async Task<bool> MarkUnchangedAsync(string path, string root, long size, DateTime modifiedUtc, string modelId, string run, CancellationToken cancellationToken = default)
+    internal async Task<bool> IsUnchangedAsync(string path, long size, DateTime modifiedUtc, string modelId, CancellationToken cancellationToken = default)
     {
         await sync.WaitAsync(cancellationToken).ConfigureAwait(false); try
         {
             EnsureModel(modelId);
             await using var command = connection.CreateCommand();
             command.CommandText = """
-                UPDATE photos SET last_seen=$run, root=$root
+                SELECT count(*) FROM photos
                 WHERE path=$path AND size_bytes=$size AND modified_utc=$modified AND model_id=$model AND error IS NULL
                 """;
-            command.Parameters.AddWithValue("$run", run);
-            command.Parameters.AddWithValue("$root", root);
             command.Parameters.AddWithValue("$path", path);
             command.Parameters.AddWithValue("$size", size);
             command.Parameters.AddWithValue("$modified", modifiedUtc.Ticks);
             command.Parameters.AddWithValue("$model", modelId);
-            return await command.ExecuteNonQueryAsync(cancellationToken: cancellationToken) != 0;
+            return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken: cancellationToken)) != 0;
+        }
+        finally { sync.Release(); }
+    }
+
+    /// <summary>Records unchanged photos as seen in this run and under their current root, in one transaction.</summary>
+    internal async Task MarkUnchangedAsync(IReadOnlyList<PhotoMetadata> photos, string modelId, string run, CancellationToken cancellationToken = default)
+    {
+        await sync.WaitAsync(cancellationToken).ConfigureAwait(false); try
+        {
+            EnsureModel(modelId);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken: cancellationToken);
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                UPDATE photos SET last_seen=$run, root=$root
+                WHERE path=$path AND size_bytes=$size AND modified_utc=$modified AND model_id=$model AND error IS NULL
+                """;
+            foreach (var photo in photos)
+            {
+                command.Parameters.AddWithValue("$run", run);
+                command.Parameters.AddWithValue("$root", photo.Root);
+                command.Parameters.AddWithValue("$path", photo.Path);
+                command.Parameters.AddWithValue("$size", photo.SizeInBytes);
+                command.Parameters.AddWithValue("$modified", photo.LastModifiedUtc.Ticks);
+                command.Parameters.AddWithValue("$model", modelId);
+                await command.ExecuteNonQueryAsync(cancellationToken: cancellationToken);
+            }
+            await transaction.CommitAsync(cancellationToken: cancellationToken);
         }
         finally { sync.Release(); }
     }
@@ -321,17 +347,35 @@ internal sealed class PhotoIndexDatabase : IAsyncDisposable
         await sync.WaitAsync(cancellationToken).ConfigureAwait(false); try
         {
             EnsureModel(modelId);
-            await using var command = connection.CreateCommand();
-            command.CommandText = "SELECT path,file_name,size_bytes,width,height,date_taken FROM photos WHERE id=$id AND model_id=$model AND error IS NULL";
-            command.Parameters.AddWithValue("$model", modelId);
+            var end = Math.Min(ranked.Count, offset + count);
             var result = new List<PhotoSearchMatch>(count);
-            for (var index = offset; index < Math.Min(ranked.Count, offset + count); index++)
+            if (offset >= end)
+                return result;
+            await using var command = connection.CreateCommand();
+            var idParameters = new List<string>(end - offset);
+            for (var index = offset; index < end; index++)
             {
-                command.Parameters.AddWithValue("$id", ranked[index].Id);
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken: cancellationToken);
-                if (await reader.ReadAsync(cancellationToken: cancellationToken))
-                    result.Add(new PhotoSearchMatch(reader.GetString(0), reader.GetString(1), reader.GetInt64(2),
-                        reader.GetInt32(3), reader.GetInt32(4), reader.IsDBNull(5) ? null : reader.GetString(5), ranked[index].Score));
+                var parameter = "$id" + (index - offset).ToString(CultureInfo.InvariantCulture);
+                idParameters.Add(parameter);
+                command.Parameters.AddWithValue(parameter, ranked[index].Id);
+            }
+            command.CommandText = $"""
+                SELECT id,path,file_name,size_bytes,width,height,date_taken FROM photos
+                WHERE id IN ({string.Join(",", idParameters)}) AND model_id=$model AND error IS NULL
+                """;
+            command.Parameters.AddWithValue("$model", modelId);
+            var rows = new Dictionary<long, (string Path, string FileName, long Size, int Width, int Height, string? DateTaken)>(end - offset);
+            await using (var reader = await command.ExecuteReaderAsync(cancellationToken: cancellationToken))
+            {
+                while (await reader.ReadAsync(cancellationToken: cancellationToken))
+                    rows[reader.GetInt64(0)] = (reader.GetString(1), reader.GetString(2), reader.GetInt64(3),
+                        reader.GetInt32(4), reader.GetInt32(5), reader.IsDBNull(6) ? null : reader.GetString(6));
+            }
+            for (var index = offset; index < end; index++)
+            {
+                if (rows.TryGetValue(ranked[index].Id, out var row))
+                    result.Add(new PhotoSearchMatch(row.Path, row.FileName, row.Size, row.Width, row.Height, row.DateTaken,
+                        ranked[index].Score));
             }
             return result;
         }

@@ -417,7 +417,7 @@ public partial class VideoPlayerPageView : UserControl
             return;
         }
 
-        if (ViewModel is not { IsSubtitleBrowserOpen: false } model ||
+        if (ViewModel is not { SubtitleBrowser.IsSubtitleBrowserOpen: false } model ||
             !IsPictureHit(e.Source))
         {
             return;
@@ -439,8 +439,13 @@ public partial class VideoPlayerPageView : UserControl
 
     private void OnContextRequested(object? sender, ContextRequestedEventArgs e)
     {
-        if (contextPointerType != PointerType.Mouse || !IsPictureHit(e.Source) ||
-            ViewModel is not { IsSubtitleBrowserOpen: false, AreShortcutsVisible: false, IsMinimized: false } model)
+        // The context key raises the request on the focused element, which is usually the page itself.
+        var fromKeyboard = !e.TryGetPosition(null, out _);
+        var accepted = fromKeyboard
+            ? ReferenceEquals(e.Source, this) || IsPictureHit(e.Source)
+            : contextPointerType == PointerType.Mouse && IsPictureHit(e.Source);
+        if (!accepted ||
+            ViewModel is not { SubtitleBrowser.IsSubtitleBrowserOpen: false, AreShortcutsVisible: false, IsMinimized: false } model)
         {
             e.Handled = true;
             return;
@@ -460,6 +465,16 @@ public partial class VideoPlayerPageView : UserControl
         ChapterMenu.IsVisible = ChapterMenu.Items.Count > 0;
         clickPlayPauseTimer.Stop();
         ShowControls();
+
+        // A request raised on the page itself does not pass through the picture that owns the menu.
+        if (ReferenceEquals(e.Source, this) && Stage.ContextFlyout is MenuFlyout menu)
+        {
+            e.Handled = true;
+            if (!NativeContextMenu.TryShow(menu, Stage))
+            {
+                menu.ShowAt(Stage);
+            }
+        }
     }
 
     private void OnStagePointerReleased(object? sender, PointerReleasedEventArgs e)
@@ -672,7 +687,7 @@ public partial class VideoPlayerPageView : UserControl
         }
 
         // The subtitle browser covers the picture, so nothing behind it answers a click.
-        if (model.IsSubtitleBrowserOpen)
+        if (model.SubtitleBrowser.IsSubtitleBrowserOpen)
         {
             return;
         }

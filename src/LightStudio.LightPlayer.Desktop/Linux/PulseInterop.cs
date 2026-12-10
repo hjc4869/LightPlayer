@@ -82,6 +82,10 @@ internal static class PulseNative
     // owner_module, client, sink, pa_sample_spec (12 B), and pa_channel_map (132 B).
     public const int SinkInputInfoVolumeOffset = 172;
 
+    // pa_sink_input_info 'mute' (LP64): after volume (132 B), buffer_usec, sink_usec,
+    // resample_method, and driver.
+    public const int SinkInputInfoMuteOffset = 336;
+
     /// <summary>The sentinel <c>(size_t)-1</c> returned by <see cref="pa_stream_writable_size"/> on error.</summary>
     public static readonly nuint InvalidSize = unchecked((nuint)(nint)(-1));
 
@@ -153,6 +157,7 @@ internal static class PulseNative
     [DllImport(Lib)] public static extern void pa_context_set_subscribe_callback(IntPtr context, IntPtr callback, IntPtr userdata);
     [DllImport(Lib)] public static extern IntPtr pa_context_subscribe(IntPtr context, int mask, IntPtr callback, IntPtr userdata);
     [DllImport(Lib)] public static extern IntPtr pa_context_set_sink_input_volume(IntPtr context, uint idx, in PaCVolume volume, IntPtr callback, IntPtr userdata);
+    [DllImport(Lib)] public static extern IntPtr pa_context_set_sink_input_mute(IntPtr context, uint idx, int mute, IntPtr callback, IntPtr userdata);
     [DllImport(Lib)] public static extern IntPtr pa_context_get_sink_input_info(IntPtr context, uint idx, IntPtr callback, IntPtr userdata);
 
     // Stream.

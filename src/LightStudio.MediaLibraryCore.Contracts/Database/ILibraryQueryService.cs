@@ -1,6 +1,8 @@
 #nullable enable
 
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.MediaLibraryCore.Database.Entities;
@@ -19,6 +21,15 @@ public interface ILibraryQueryService
         ArtistPageRequest request,
         CancellationToken cancellationToken = default);
     Task<IReadOnlyList<DbMediaFile>> GetMediaFilesAsync();
+
+    /// <summary>
+    /// The track stored for <paramref name="path"/>, or null. When a cue sheet splits the file into
+    /// several tracks, the one indexed last.
+    /// </summary>
+    async Task<DbMediaFile?> GetLastMediaFileByPathAsync(string path) =>
+        (await GetMediaFilesAsync().ConfigureAwait(false))
+            .LastOrDefault(file => string.Equals(file.Path, path, StringComparison.Ordinal));
+
     Task<IReadOnlyList<string>> GetMediaFolderPathsAsync(CancellationToken cancellationToken = default) =>
         Task.FromResult<IReadOnlyList<string>>([]);
     Task<PagedResult<DbMediaFile>> GetMediaFilesPageAsync(

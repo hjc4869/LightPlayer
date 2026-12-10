@@ -111,25 +111,6 @@ public static partial class DiscMediaSource
         }
     }
 
-    public static VideoProbeInfo? TryProbe(
-        string path,
-        VideoMediaKind mediaKind,
-        bool withPreview = false)
-    {
-        try
-        {
-            DvdSelection? dvd = mediaKind == VideoMediaKind.Dvd
-                ? SelectLongestDvdTitle(path)
-                : null;
-            using FfmpegDemuxer demuxer = dvd?.Demuxer ?? Open(path, mediaKind);
-            return CreateProbe(demuxer, mediaKind, dvd?.Title ?? 0, withPreview);
-        }
-        catch (Exception exception) when (exception is FfmpegException or NotSupportedException)
-        {
-            return null;
-        }
-    }
-
     private static VideoProbeInfo? CreateProbe(
         FfmpegDemuxer demuxer,
         VideoMediaKind mediaKind,

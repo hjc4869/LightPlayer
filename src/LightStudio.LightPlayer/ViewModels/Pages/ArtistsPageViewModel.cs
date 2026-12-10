@@ -59,6 +59,7 @@ public sealed class ArtistsPageViewModel : GridItemsPageViewModelBase
         var page = await libraryQuery.GetArtistsPageAsync(
             new ArtistPageRequest(Ascending, Cursor: cursor),
             cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         ApplyUnifiedMetadata(page);
         foreach (var removal in page.VisibilityRemovals ?? [])
         {

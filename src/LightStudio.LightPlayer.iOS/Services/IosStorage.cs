@@ -38,13 +38,13 @@ internal sealed class IosStorage : ILibraryFolderAccess, IFileShareService, IDis
                 using var data = NSData.FromArray(File.ReadAllBytes(bookmarkPath));
                 var url = NSUrl.FromBookmarkData(data, NSUrlBookmarkResolutionOptions.WithoutUI, null,
                     out var stale, out var error);
-                if (url?.Path is not { } path || !url.StartAccessingSecurityScopedResource())
+                if (url is null || !url.StartAccessingSecurityScopedResource())
                 {
                     url?.Dispose();
                     AppLog.Warning("iOS.Storage", $"Could not restore folder access from {bookmarkPath}: {error}");
                     continue;
                 }
-                scopes.Add(path, url);
+                scopes.Add(bookmarkPath, url);
                 if (stale) SaveBookmark(url, bookmarkPath);
             }
             catch (Exception exception)
@@ -54,23 +54,26 @@ internal sealed class IosStorage : ILibraryFolderAccess, IFileShareService, IDis
         }
     }
 
-    public Task<LibraryFolderReference?> PersistFolderAccessAsync(IStorageFolder folder)
+    public async Task<LibraryFolderReference?> PersistFolderAccessAsync(IStorageFolder folder)
     {
         var path = folder.TryGetLocalPath();
-        if (path is null) return Task.FromResult<LibraryFolderReference?>(null);
-        if (!scopes.ContainsKey(path) && !path.StartsWith(documentsPath + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+        if (path is null) return null;
+        var bookmarkPath = BookmarkPath(path);
+        if (!scopes.ContainsKey(bookmarkPath) && !path.StartsWith(documentsPath + Path.DirectorySeparatorChar, StringComparison.Ordinal)
             && path != documentsPath)
         {
-            var url = NSUrl.FromFilename(path);
+            // Only the picker's own URL carries the sandbox extension; one rebuilt from the path does not.
+            if (await folder.SaveBookmarkAsync() is not { } bookmark || ResolveBookmark(bookmark) is not { } url)
+                return null;
             if (!url.StartAccessingSecurityScopedResource())
             {
                 url.Dispose();
-                return Task.FromResult<LibraryFolderReference?>(null);
+                return null;
             }
             try
             {
-                SaveBookmark(url, BookmarkPath(path));
-                scopes.Add(path, url);
+                SaveBookmark(url, bookmarkPath);
+                scopes.Add(bookmarkPath, url);
             }
             catch
             {
@@ -79,7 +82,7 @@ internal sealed class IosStorage : ILibraryFolderAccess, IFileShareService, IDis
                 throw;
             }
         }
-        return Task.FromResult<LibraryFolderReference?>(new(ToIdentifier(path), folder.Name));
+        return new(ToIdentifier(path), folder.Name);
     }
 
     public bool ProvidesFolderPicker => true;
@@ -111,12 +114,13 @@ internal sealed class IosStorage : ILibraryFolderAccess, IFileShareService, IDis
 
     public Task ReleaseAsync(string identifier)
     {
-        if (scopes.Remove(identifier, out var url))
+        var bookmarkPath = BookmarkPath(identifier);
+        if (scopes.Remove(bookmarkPath, out var url))
         {
             url.StopAccessingSecurityScopedResource();
             url.Dispose();
         }
-        File.Delete(BookmarkPath(identifier));
+        File.Delete(bookmarkPath);
         return Task.CompletedTask;
     }
 
@@ -217,6 +221,24 @@ internal sealed class IosStorage : ILibraryFolderAccess, IFileShareService, IDis
         path.StartsWith(documentsPath + Path.DirectorySeparatorChar, StringComparison.Ordinal)
             ? Path.GetRelativePath(Path.GetDirectoryName(documentsPath)!, path)
             : path;
+
+    /// <summary>
+    /// Resolves a bookmark from Avalonia's storage provider, which prefixes the native bookmark with
+    /// a 16-byte "ava.v1.ios" header; bookmarks without it are native data.
+    /// </summary>
+    private static NSUrl? ResolveBookmark(string bookmark)
+    {
+        const int HeaderLength = 16;
+        var bytes = Convert.FromBase64String(bookmark);
+        var native = bytes.Length > HeaderLength && bytes.AsSpan().StartsWith("ava.v1.ios"u8)
+            ? bytes[HeaderLength..]
+            : bytes;
+        using var data = NSData.FromArray(native);
+        var url = NSUrl.FromBookmarkData(data, NSUrlBookmarkResolutionOptions.WithoutUI, null, out _, out var error);
+        if (url is null)
+            AppLog.Warning("iOS.Storage", $"Could not resolve the picked folder's bookmark: {error}");
+        return url;
+    }
 
     private static void SaveBookmark(NSUrl url, string path)
     {

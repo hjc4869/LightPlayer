@@ -16,11 +16,15 @@
         </Viewbox>
         <TextBlock Text="{Binding #Root.Header}"
                    HorizontalAlignment="Center"
+                   TextAlignment="Center"
+                   TextWrapping="Wrap"
                    FontSize="20"
                    FontWeight="SemiBold"
                    Foreground="{DynamicResource AppSecondaryTextBrush}" />
         <TextBlock Text="{Binding #Root.Description}"
                    HorizontalAlignment="Center"
+                   TextAlignment="Center"
+                   TextWrapping="Wrap"
                    FontSize="13"
                    Foreground="{DynamicResource AppSecondaryTextBrush}" />
     </StackPanel>

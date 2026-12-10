@@ -54,7 +54,7 @@ internal abstract class BrowserLinkSession : IBrowserVideoSession
 
     public event EventHandler? SourceReplaced;
 
-    public void HandleCommand(BrowserElementCommand command)
+    public virtual void HandleCommand(BrowserElementCommand command)
     {
         if (command.Number <= lastCommand)
             throw new BrowserLinkProtocolException("Command numbers must increase.");
@@ -165,7 +165,10 @@ internal abstract class BrowserLinkSession : IBrowserVideoSession
     }
 }
 
-/// <summary>A plain HTTP file the application fetches itself while the page drives it with element commands.</summary>
+/// <summary>
+/// A plain HTTP file the application fetches itself. The page's video stays paused and the
+/// application's own controls drive playback, so element commands are a protocol error.
+/// </summary>
 internal sealed class BrowserFileSession(
     BrowserLinkConnection connection,
     BrowserLinkController controller,
@@ -176,4 +179,7 @@ internal sealed class BrowserFileSession(
     public override StreamLink? File { get; } = file;
 
     public override AppendMediaSourceProvider? TakeSource() => null;
+
+    public override void HandleCommand(BrowserElementCommand command) =>
+        throw new BrowserLinkProtocolException("A file session takes no element commands.");
 }

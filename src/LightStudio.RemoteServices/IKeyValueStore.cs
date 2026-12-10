@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -61,7 +60,7 @@ public static class KeyValueStoreExtensions
 
 /// <summary>
 /// A view over another store whose keys are all namespaced. Used to scope the state that belongs
-/// to one server (playback queue, playback history) so several servers can be used side by side.
+/// to one server so several servers can be used side by side.
 /// </summary>
 public sealed class PrefixedKeyValueStore(IKeyValueStore inner, string prefix) : IKeyValueStore
 {
@@ -70,34 +69,4 @@ public sealed class PrefixedKeyValueStore(IKeyValueStore inner, string prefix) :
     public void Set(string key, string value) => inner.Set(prefix + key, value);
 
     public void Remove(string key) => inner.Remove(prefix + key);
-}
-
-/// <summary>Non-persistent store, used when a head has nowhere to keep a session's state.</summary>
-public sealed class MemoryKeyValueStore : IKeyValueStore
-{
-    private readonly Dictionary<string, string> values = new(StringComparer.Ordinal);
-
-    public string? Get(string key)
-    {
-        lock (values)
-        {
-            return values.GetValueOrDefault(key);
-        }
-    }
-
-    public void Set(string key, string value)
-    {
-        lock (values)
-        {
-            values[key] = value;
-        }
-    }
-
-    public void Remove(string key)
-    {
-        lock (values)
-        {
-            values.Remove(key);
-        }
-    }
 }

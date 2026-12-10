@@ -5,6 +5,7 @@ using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LightStudio.FfmpegShim.Transcoding;
+using LightStudio.LightPlayer.Services;
 
 namespace LightStudio.LightPlayer.Server;
 
@@ -139,7 +140,8 @@ public sealed class ServerConfiguration
 
     /// <summary>
     /// Writes every setting to <paramref name="path"/>, creating the directory if needed. The plain
-    /// password is never written: only the hash the server actually authenticates against.
+    /// password is never written: only the hash the server actually authenticates against, in a file
+    /// only the current user can read.
     /// </summary>
     public void Save(string path)
     {
@@ -183,9 +185,10 @@ public sealed class ServerConfiguration
             TranscodeAllowSoftware = TranscodeAllowSoftware,
         };
 
-        File.WriteAllText(
+        AtomicFile.WriteAllText(
             path,
-            JsonSerializer.Serialize(file, ServerConfigurationJsonContext.Default.ServerConfigurationFile));
+            JsonSerializer.Serialize(file, ServerConfigurationJsonContext.Default.ServerConfigurationFile),
+            ownerOnly: true);
     }
 
     /// <summary>
@@ -217,7 +220,7 @@ public sealed class ServerConfiguration
         {
             // An empty LIGHTPLAYER_STATIC_PATH is how a deployment turns the client off, so unlike
             // the others it overrides the file even when it carries no value.
-            if (Environment.GetEnvironmentVariable(name) is { Length: > 0 } ||
+            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name)) ||
                 (name == "LIGHTPLAYER_STATIC_PATH" && Environment.GetEnvironmentVariable(name) is not null))
             {
                 set.Add(name);
@@ -327,13 +330,17 @@ public sealed class ServerConfiguration
     }
 
     private static string? Text(string name) =>
-        Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value.Trim() : null;
+        Environment.GetEnvironmentVariable(name)?.Trim() is { Length: > 0 } value ? value : null;
 
     private static int? Integer(string name) =>
         int.TryParse(Text(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
 
-    private static bool? Boolean(string name) =>
-        bool.TryParse(Text(name), out var value) ? value : null;
+    private static bool? Boolean(string name) => Text(name) switch
+    {
+        "1" => true,
+        "0" => false,
+        var text => bool.TryParse(text, out var value) ? value : null,
+    };
 
     private static IReadOnlyList<string>? List(string name, params char[] separators) =>
         Text(name)?.Split(separators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);

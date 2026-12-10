@@ -4,6 +4,7 @@ using Avalonia.Controls.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using LightStudio.LightPlayer.Controls;
+using LightStudio.LightPlayer.Services;
 using LightStudio.LightPlayer.ViewModels;
 using System;
 
@@ -69,6 +70,6 @@ public partial class InitialSetupView : UserControl
             return;
         }
 
-        await launcher.LaunchUriAsync(uri);
+        await AppErrorReporter.GuardAsync(() => launcher.LaunchUriAsync(uri));
     }
 }

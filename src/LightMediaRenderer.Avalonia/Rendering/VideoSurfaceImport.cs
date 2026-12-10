@@ -30,11 +30,12 @@ internal static class VideoSurfaceImport
 {
     // Comfortably more than the surfaces a decoder's pool holds, so a steady stream of playback
     // imports each surface once and then only looks it up.
-    private const int MaxCachedSurfaces = 48;
+    private const int MaxCachedSurfaces = 128;
 
     private static readonly Dictionary<VideoSurfaceHandle, CachedSurface> cache = [];
     private static IVideoSurfaceImporter? importer;
     private static IPlatformGraphicsContext? cachedFor;
+    private static GRContext? cachedGrContext;
     private static GRContext? evaluatedFor;
     private static bool evaluated;
     private static long clock;
@@ -51,18 +52,14 @@ internal static class VideoSurfaceImport
     /// </summary>
     public static void Evaluate(ISkiaSharpApiLease lease)
     {
-        if (evaluated && ReferenceEquals(evaluatedFor, lease.GrContext))
+        // A lease without a context, such as a raster draw, says nothing about the backend, so
+        // leave the question as it stands rather than answering it with the absence of one.
+        if (lease.GrContext is null || evaluated && ReferenceEquals(evaluatedFor, lease.GrContext))
             return;
 
         evaluatedFor = lease.GrContext;
         importer = null;
         VideoFrameCapabilities.ClearSupportedSurfaceKind();
-
-        // A lease without a context says nothing about the backend, so leave the question open
-        // rather than answering it with the absence of one.
-        if (lease.GrContext is null)
-            return;
-
         evaluated = true;
 
         using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
@@ -96,6 +93,20 @@ internal static class VideoSurfaceImport
         if (lease.GrContext is not { } grContext || importer is not { } active || frame.Surface.Kind != active.Kind)
             return null;
 
+        // Before the lookup rather than inside the import: the texture is a view of the decoder's
+        // memory, so a surface already imported is one whose next decode nothing else would ever
+        // wait for.
+        active.WaitForDecode(frame);
+
+        // Drawing a surface imported earlier issues no GL calls of its own, so it skips the platform
+        // lease, which flushes Skia and resets its GL state.
+        if (active.CacheSurfaces && ReferenceEquals(cachedGrContext, grContext) &&
+            cache.TryGetValue(frame.Surface, out CachedSurface? reused) && reused.Matches(frame))
+        {
+            reused.LastUsed = ++clock;
+            return new VideoSurfacePlanes(grContext, frame, reused.Imported, null);
+        }
+
         IVideoSurfaceTextures? imported;
         IPlatformGraphicsContext context;
         using (ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi())
@@ -105,11 +116,7 @@ internal static class VideoSurfaceImport
 
             context = graphics;
             UseContext(context);
-
-            // Before the lookup rather than inside the import: the texture is a view of the
-            // decoder's memory, so a surface already imported is one whose next decode nothing else
-            // would ever wait for.
-            active.WaitForDecode(frame);
+            cachedGrContext = grContext;
             imported = active.CacheSurfaces ? Acquire(active, context, frame) : active.Import(context, frame);
         }
 

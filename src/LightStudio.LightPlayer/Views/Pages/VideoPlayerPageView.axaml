@@ -262,13 +262,13 @@
                                  ScalingQuality="{Binding ScalingQuality}"
                                  DownscalingQuality="{Binding DownscalingQuality}"
                                  PreferHardwareProcessing="{Binding PreferHardwareProcessing}"
-                                 ShaderPackageOverride="{Binding ShaderPackageOverride}"
+                                 ShaderPackageOverride="{Binding ShaderPackages.ShaderPackageOverride}"
                                  EnableHdrPassthrough="{Binding EnableHdrPassthrough}"
                                  DisplayPanelBitDepth="{Binding DisplayPanelBitDepth}"
                                  ToneMapping="{Binding ToneMapping}"
-                                 SubtitleBrightnessMode="{Binding SubtitleBrightnessMode}"
-                                 PlainTextSubtitleFontSize="{Binding PlainTextSubtitleFontSize}"
-                                 PlainTextSubtitleFontFamily="{Binding PlainTextSubtitleFontFamily}"
+                                 SubtitleBrightnessMode="{Binding SubtitleStyle.SubtitleBrightnessMode}"
+                                 PlainTextSubtitleFontSize="{Binding SubtitleStyle.PlainTextSubtitleFontSize}"
+                                 PlainTextSubtitleFontFamily="{Binding SubtitleStyle.PlainTextSubtitleFontFamily}"
                                  IsExtendedRangeOutput="{Binding IsExtendedRangeOutput, Mode=OneWayToSource}"
                                  Background="Black" />
 
@@ -556,8 +556,8 @@
                                                     <ComboBox Grid.Row="0"
                                                               Grid.Column="1"
                                                               HorizontalAlignment="Stretch"
-                                                              ItemsSource="{Binding SubtitleFontOptions}"
-                                                              SelectedItem="{Binding SelectedSubtitleFontOption, Mode=TwoWay}"
+                                                              ItemsSource="{Binding SubtitleStyle.SubtitleFontOptions}"
+                                                              SelectedItem="{Binding SubtitleStyle.SelectedSubtitleFontOption, Mode=TwoWay}"
                                                               AutomationProperties.Name="{Binding VideoPlayer_SubtitleFont, Source={x:Static strings:LocalizedStrings.Instance}}">
                                                         <ComboBox.ItemTemplate>
                                                             <DataTemplate x:DataType="vm:SubtitleFontOption">
@@ -576,7 +576,7 @@
                                                                           Maximum="48"
                                                                           Increment="1"
                                                                           FormatString="0"
-                                                                          Number="{Binding SubtitleFontSize, Mode=TwoWay}"
+                                                                          Number="{Binding SubtitleStyle.SubtitleFontSize, Mode=TwoWay}"
                                                                           AutomationProperties.Name="{Binding VideoPlayer_SubtitleFontSize, Source={x:Static strings:LocalizedStrings.Instance}}" />
                                                 </Grid>
 
@@ -584,11 +584,11 @@
 
                                                 <StackPanel Spacing="8"
                                                             IsVisible="{Binding IsExtendedRangeOutput}">
-                                                    <TextBlock Text="{Binding SubtitleBrightnessHeader}"
+                                                    <TextBlock Text="{Binding SubtitleStyle.SubtitleBrightnessHeader}"
                                                                FontWeight="SemiBold" />
                                                     <ComboBox HorizontalAlignment="Stretch"
-                                                              ItemsSource="{Binding SubtitleBrightnessOptions}"
-                                                              SelectedItem="{Binding SelectedSubtitleBrightnessOption, Mode=TwoWay}">
+                                                              ItemsSource="{Binding SubtitleStyle.SubtitleBrightnessOptions}"
+                                                              SelectedItem="{Binding SubtitleStyle.SelectedSubtitleBrightnessOption, Mode=TwoWay}">
                                                         <ComboBox.ItemTemplate>
                                                             <DataTemplate x:DataType="vm:SubtitleBrightnessOption">
                                                                 <TextBlock Text="{Binding DisplayName}" />
@@ -612,7 +612,7 @@
                                                         HorizontalContentAlignment="Left"
                                                         IsVisible="{Binding CanBrowseServerSubtitles}"
                                                         Click="OnSubtitleSourceClick"
-                                                        Command="{Binding OpenSubtitleBrowserCommand}"
+                                                        Command="{Binding SubtitleBrowser.OpenSubtitleBrowserCommand}"
                                                         Content="{Binding VideoPlayer_SubtitleFromServer, Source={x:Static strings:LocalizedStrings.Instance}}" />
                                             </StackPanel>
                                         </Flyout>
@@ -732,17 +732,17 @@
                                                               Content="{Binding VideoPlayer_Statistics, Source={x:Static strings:LocalizedStrings.Instance}}" />
 
                                                     <StackPanel Spacing="8"
-                                                                IsVisible="{Binding HasShaderPackageChoices}">
+                                                                IsVisible="{Binding ShaderPackages.HasShaderPackageChoices}">
                                                         <Separator />
                                                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                                                             <TextBlock VerticalAlignment="Center"
                                                                        TextWrapping="Wrap"
-                                                                       Text="{Binding ShaderPackageHeader}" />
+                                                                       Text="{Binding ShaderPackages.ShaderPackageHeader}" />
                                                             <ComboBox Grid.Column="1"
                                                                       Width="150"
-                                                                      ItemsSource="{Binding ShaderPackageOptions}"
-                                                                      SelectedItem="{Binding SelectedShaderPackage, Mode=TwoWay}"
-                                                                      AutomationProperties.Name="{Binding ShaderPackageHeader}">
+                                                                      ItemsSource="{Binding ShaderPackages.ShaderPackageOptions}"
+                                                                      SelectedItem="{Binding ShaderPackages.SelectedShaderPackage, Mode=TwoWay}"
+                                                                      AutomationProperties.Name="{Binding ShaderPackages.ShaderPackageHeader}">
                                                                 <ComboBox.ItemTemplate>
                                                                     <DataTemplate x:DataType="vm:VideoShaderPackageOption">
                                                                         <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
@@ -809,7 +809,7 @@
 
                                                     <!-- Re-encoding cannot change on a stream in flight, so this reopens it. -->
                                                     <StackPanel Spacing="8"
-                                                                IsVisible="{Binding IsTranscodeOffered}">
+                                                                IsVisible="{Binding Transcode.IsTranscodeOffered}">
                                                         <Separator />
                                                         <TextBlock Text="{Binding VideoPlayer_Transcode, Source={x:Static strings:LocalizedStrings.Instance}}"
                                                                    FontWeight="SemiBold" />
@@ -817,8 +817,8 @@
                                                         <TextBlock Text="{Binding VideoPlayer_TranscodeVideoMode, Source={x:Static strings:LocalizedStrings.Instance}}"
                                                                    FontSize="12" />
                                                         <ComboBox HorizontalAlignment="Stretch"
-                                                                  ItemsSource="{Binding VideoTranscodeOptions}"
-                                                                  SelectedItem="{Binding SelectedVideoTranscode, Mode=TwoWay}">
+                                                                  ItemsSource="{Binding Transcode.VideoTranscodeOptions}"
+                                                                  SelectedItem="{Binding Transcode.SelectedVideoTranscode, Mode=TwoWay}">
                                                             <ComboBox.ItemTemplate>
                                                                 <DataTemplate x:DataType="vm:VideoSettingsOption">
                                                                     <TextBlock Text="{Binding Title}" />
@@ -833,7 +833,7 @@
                                                                        Increment="1"
                                                                        FormatString="0"
                                                                        ClipValueToMinMax="True"
-                                                                       Value="{Binding TranscodeVideoHeight, Mode=TwoWay}" />
+                                                                       Value="{Binding Transcode.TranscodeVideoHeight, Mode=TwoWay}" />
 
                                                         <TextBlock Text="{Binding VideoPlayer_TranscodeVideoBitrate, Source={x:Static strings:LocalizedStrings.Instance}}"
                                                                    FontSize="12" />
@@ -841,13 +841,13 @@
                                                                               Maximum="200"
                                                                               Increment="0.5"
                                                                               FormatString="0.#"
-                                                                              Number="{Binding TranscodeVideoBitrate, Mode=TwoWay}" />
+                                                                              Number="{Binding Transcode.TranscodeVideoBitrate, Mode=TwoWay}" />
 
                                                         <TextBlock Text="{Binding VideoPlayer_TranscodeAudioMode, Source={x:Static strings:LocalizedStrings.Instance}}"
                                                                    FontSize="12" />
                                                         <ComboBox HorizontalAlignment="Stretch"
-                                                                  ItemsSource="{Binding AudioTranscodeOptions}"
-                                                                  SelectedItem="{Binding SelectedAudioTranscode, Mode=TwoWay}">
+                                                                  ItemsSource="{Binding Transcode.AudioTranscodeOptions}"
+                                                                  SelectedItem="{Binding Transcode.SelectedAudioTranscode, Mode=TwoWay}">
                                                             <ComboBox.ItemTemplate>
                                                                 <DataTemplate x:DataType="vm:VideoSettingsOption">
                                                                     <TextBlock Text="{Binding Title}" />
@@ -861,7 +861,7 @@
                                                                               Maximum="4000"
                                                                               Increment="32"
                                                                               FormatString="0"
-                                                                              Number="{Binding TranscodeAudioBitrate, Mode=TwoWay}" />
+                                                                              Number="{Binding Transcode.TranscodeAudioBitrate, Mode=TwoWay}" />
 
                                                         <TextBlock Text="{Binding VideoPlayer_TranscodeRestartNotice, Source={x:Static strings:LocalizedStrings.Instance}}"
                                                                    FontSize="11"
@@ -871,7 +871,7 @@
                                                         <!-- The terms above are only sent when this is pressed, so the
                                                              stream is not reopened on every keystroke in a bitrate box. -->
                                                         <Button HorizontalAlignment="Right"
-                                                                Command="{Binding ApplyTranscodeCommand}"
+                                                                Command="{Binding Transcode.ApplyTranscodeCommand}"
                                                                 Content="{Binding VideoPlayer_TranscodeApply, Source={x:Static strings:LocalizedStrings.Instance}}" />
                                                     </StackPanel>
                                                 </StackPanel>
@@ -1017,7 +1017,7 @@
                         Margin="24"
                         MaxWidth="480"
                         MaxHeight="440"
-                        IsVisible="{Binding IsSubtitleBrowserOpen}"
+                        IsVisible="{Binding SubtitleBrowser.IsSubtitleBrowserOpen}"
                         CornerRadius="8"
                         Background="#F0101010"
                         BorderBrush="#40FFFFFF"
@@ -1032,7 +1032,7 @@
                                        Text="{Binding VideoPlayer_SubtitleBrowserTitle, Source={x:Static strings:LocalizedStrings.Instance}}" />
                             <Button Grid.Column="1"
                                     Classes="transport"
-                                    Command="{Binding CloseSubtitleBrowserCommand}">
+                                    Command="{Binding SubtitleBrowser.CloseSubtitleBrowserCommand}">
                                 <Viewbox Width="16" Height="16"><Path Data="{StaticResource IconClose}" /></Viewbox>
                             </Button>
                         </Grid>
@@ -1042,7 +1042,7 @@
                                       Margin="10,0,10,6"
                                       HorizontalScrollBarVisibility="Auto"
                                       VerticalScrollBarVisibility="Disabled">
-                            <ItemsControl ItemsSource="{Binding SubtitleBrowserPath}">
+                            <ItemsControl ItemsSource="{Binding SubtitleBrowser.SubtitleBrowserPath}">
                                 <ItemsControl.ItemsPanel>
                                     <ItemsPanelTemplate>
                                         <StackPanel Orientation="Horizontal" />
@@ -1066,21 +1066,27 @@
                         </ScrollViewer>
 
                         <ProgressBar Grid.Row="2"
-                                     IsIndeterminate="{Binding IsSubtitleBrowserLoading}"
-                                     IsVisible="{Binding IsSubtitleBrowserLoading}"
+                                     IsVisible="{Binding SubtitleBrowser.IsSubtitleBrowserLoading}"
                                      VerticalAlignment="Top"
-                                     Height="3" />
+                                     Height="3">
+                            <ProgressBar.IsIndeterminate>
+                                <MultiBinding Converter="{x:Static BoolConverters.And}">
+                                    <Binding Path="IsVisible" RelativeSource="{RelativeSource Self}" />
+                                    <Binding Path="IsVisible" ElementName="SubtitleBrowser" />
+                                </MultiBinding>
+                            </ProgressBar.IsIndeterminate>
+                        </ProgressBar>
 
                         <TextBlock Grid.Row="2"
                                    Margin="16,20"
                                    HorizontalAlignment="Center"
                                    Foreground="#A0FFFFFF"
                                    FontSize="12"
-                                   IsVisible="{Binding IsSubtitleBrowserEmpty}"
+                                   IsVisible="{Binding SubtitleBrowser.IsSubtitleBrowserEmpty}"
                                    Text="{Binding VideoPlayer_SubtitleBrowserEmpty, Source={x:Static strings:LocalizedStrings.Instance}}" />
 
                         <ScrollViewer Grid.Row="2" Margin="0,4,0,8">
-                            <ItemsControl ItemsSource="{Binding SubtitleBrowserItems}">
+                            <ItemsControl ItemsSource="{Binding SubtitleBrowser.SubtitleBrowserItems}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate x:DataType="vm:SubtitleBrowserItemViewModel">
                                         <Button Classes="transport listItem"

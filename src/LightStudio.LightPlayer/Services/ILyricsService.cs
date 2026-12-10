@@ -20,10 +20,15 @@ public interface ILyricsService
         MediaReference? media,
         CancellationToken cancellationToken = default);
     Task<IReadOnlyList<ExternalLrcInfo>> SearchAsync(string title, string artist, CancellationToken cancellationToken = default);
-    Task<ParsedLrc?> DownloadAsync(ExternalLrcInfo candidate, string title, string artist, CancellationToken cancellationToken = default);
-    Task<ParsedLrc?> ImportAsync(string title, string artist, string content);
+    Task<ParsedLrc?> DownloadAsync(
+        ExternalLrcInfo candidate,
+        string title,
+        string artist,
+        MediaReference? media,
+        CancellationToken cancellationToken = default);
+    Task<ParsedLrc?> ImportAsync(string title, string artist, MediaReference? media, string content);
     Task SaveAsync(ParsedLrc lyrics);
-    Task ClearAsync(string title, string artist);
+    Task ClearAsync(string title, string artist, MediaReference? media);
 }
 
 public interface IMediaResolverAwareLyricsService

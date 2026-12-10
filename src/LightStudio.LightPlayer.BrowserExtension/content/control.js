@@ -255,12 +255,16 @@
             actionHandler = options.onAction ?? null;
             action.textContent = options.actionLabel ?? '';
             css(action, { display: options.actionLabel ? 'inline-block' : 'none' });
+            // A compact control is the icon alone, with its label as the tooltip.
+            const compact = !!options.compact;
+            css(label, { display: compact ? 'none' : 'inline' });
             css(bar, {
+                padding: compact ? '8px' : '6px 12px',
                 cursor: barHandler ? 'pointer' : 'default',
                 opacity: options.dimmed ? '0.8' : '1',
             });
             bar.setAttribute('role', barHandler ? 'button' : 'status');
-            bar.title = options.title ?? '';
+            bar.title = compact ? options.label : '';
             setProgress(options.progress ?? null);
             startLoop();
             scheduleHide();
@@ -298,8 +302,10 @@
             }
             if (classification === 'file' || classification === 'manifest') {
                 render(target, { mode: 'offer', label: text('controlRedirect'), onBar: handlers.onRedirect });
-            } else if (classification === 'mediaSource') {
-                render(target, { mode: 'offer', label: text('controlArm'), onBar: handlers.onRedirect });
+            } else if (classification === 'mediaSource' || classification === 'ready') {
+                // A video only the page can play gets the icon alone; one kept ready switches without a reload.
+                const offerLabel = text(classification === 'ready' ? 'controlRedirect' : 'controlArm');
+                render(target, { mode: 'offer', label: offerLabel, onBar: handlers.onRedirect, compact: true });
             } else {
                 if (video === target) {
                     hide();

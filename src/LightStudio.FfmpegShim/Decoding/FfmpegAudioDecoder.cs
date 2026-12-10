@@ -37,6 +37,7 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
     private AVFrame* frame;
     private SwrContext* resampler;
     private AVChannelLayout outputLayout;
+    private AVChannelLayout inputLayout;
 
     private AudioStreamFormat outputFormat;
     private double speed = 1.0;
@@ -47,7 +48,6 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
     private int resamplerRate;
     private int inputRate;
     private int inputFormat = -1;
-    private ulong inputLayoutHash;
     private double nextPts = MediaTime.NoTimestamp;
     private bool disposed;
     private long decodedFrames;
@@ -106,6 +106,11 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
                 "FFmpeg.Decode",
                 $"#{id} opened audio decoder '{CodecNameOf(decoder)}': sourceRate={SourceSampleRate}; " +
                 $"sourceChannels={SourceChannelCount}.");
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
         finally
         {
@@ -186,6 +191,8 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
         if (packet.IsEndOfStream)
         {
             int drain = avcodec_send_packet(codec, null);
+            if (FfmpegError.IsTryAgain(drain))
+                return DecoderStatus.NeedMoreInput;
             return drain < 0 && !FfmpegError.IsEndOfFile(drain) ? DecoderStatus.Recovered : DecoderStatus.Ok;
         }
 
@@ -215,7 +222,22 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
                 return DecoderStatus.NeedMoreInput;
 
             if (FfmpegError.IsEndOfFile(ret))
-                return DecoderStatus.EndOfStream;
+            {
+                try
+                {
+                    decoded = DrainResampler();
+                }
+                catch (FfmpegException exception)
+                {
+                    AppLog.Warning("FFmpeg.Decode", $"#{id} audio resampler drain failed.", exception);
+                }
+
+                if (decoded is null)
+                    return DecoderStatus.EndOfStream;
+
+                Interlocked.Increment(ref decodedFrames);
+                return DecoderStatus.Ok;
+            }
 
             if (ret < 0)
             {
@@ -268,11 +290,22 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
             : MediaTime.NoTimestamp;
 
         return stretcher is null
-            ? ResampleDirect(input, maximumOutputSamples, blockPts)
-            : ResampleStretched(input, maximumOutputSamples, blockPts);
+            ? ResampleDirect(input->extended_data, input->nb_samples, maximumOutputSamples, blockPts)
+            : ResampleStretched(input->extended_data, input->nb_samples, maximumOutputSamples, blockPts, false);
     }
 
-    private AudioFrame ResampleDirect(AVFrame* input, int maximumOutputSamples, double blockPts)
+    /// <summary>What swr and the stretcher still hold once the decoder is drained, or null when nothing is left.</summary>
+    private AudioFrame DrainResampler()
+    {
+        int maximumOutputSamples = resampler == null ? 0 : Math.Max(swr_get_out_samples(resampler, 0), 0);
+        if (stretcher is not null)
+            return ResampleStretched(null, 0, maximumOutputSamples, MediaTime.NoTimestamp, true);
+        return maximumOutputSamples > 0
+            ? ResampleDirect(null, 0, maximumOutputSamples, MediaTime.NoTimestamp)
+            : null;
+    }
+
+    private AudioFrame ResampleDirect(byte** input, int inputSamples, int maximumOutputSamples, double blockPts)
     {
         bool pack24 = outputFormat.BitsPerSample == 24;
         int channels = outputFormat.ChannelCount;
@@ -287,7 +320,7 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
         {
             byte** planes = stackalloc byte*[1];
             planes[0] = destination;
-            produced = swr_convert(resampler, planes, maximumOutputSamples, input->extended_data, input->nb_samples);
+            produced = swr_convert(resampler, planes, maximumOutputSamples, input, inputSamples);
             if (produced > 0 && pack24)
                 PackS32ToS24(destination, produced * channels);
         }
@@ -317,27 +350,31 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
 
     /// <summary>
     /// Resamples to float at the device rate, stretches the result to the requested playback rate,
-    /// then writes it out in the device's own sample format.
+    /// then writes it out in the device's own sample format. <paramref name="flush"/> also empties
+    /// the stretcher, at the end of the stream.
     /// </summary>
-    private AudioFrame ResampleStretched(AVFrame* input, int maximumOutputSamples, double blockPts)
+    private AudioFrame ResampleStretched(byte** input, int inputSamples, int maximumOutputSamples, double blockPts, bool flush)
     {
         int channels = outputFormat.ChannelCount;
         int scratchLength = maximumOutputSamples * channels;
         if (stretchScratch.Length < scratchLength)
             stretchScratch = new float[scratchLength];
 
-        int produced;
-        fixed (float* destination = stretchScratch)
+        int produced = 0;
+        if (resampler != null)
         {
-            byte** planes = stackalloc byte*[1];
-            planes[0] = (byte*)destination;
-            produced = swr_convert(resampler, planes, maximumOutputSamples, input->extended_data, input->nb_samples);
+            fixed (float* destination = stretchScratch)
+            {
+                byte** planes = stackalloc byte*[1];
+                planes[0] = (byte*)destination;
+                produced = swr_convert(resampler, planes, maximumOutputSamples, input, inputSamples);
+            }
         }
 
         if (produced < 0)
             throw new FfmpegException("swr_convert failed", produced);
 
-        if (produced == 0)
+        if (produced == 0 && !flush)
             return null;
 
         AnchorStretcher(blockPts);
@@ -347,6 +384,8 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
         double startPts = pendingPts;
         long consumedBefore = stretcher.ConsumedFrames;
         stretcher.Process(stretchScratch.AsSpan(0, produced * channels));
+        if (flush)
+            stretcher.Flush();
         pendingFrames += produced;
 
         long consumed = stretcher.ConsumedFrames - consumedBefore;
@@ -419,20 +458,23 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
 
     private void EnsureResampler(AVFrame* input)
     {
-        AVChannelLayout* inputLayout = &input->ch_layout;
-        ulong layoutHash = HashLayout(inputLayout);
+        AVChannelLayout* frameLayout = &input->ch_layout;
         int targetRate = outputFormat.SampleRate;
 
-        if (resampler != null &&
-            inputRate == input->sample_rate &&
-            inputFormat == input->format &&
-            inputLayoutHash == layoutHash &&
-            resamplerRate == targetRate)
+        fixed (AVChannelLayout* current = &inputLayout)
         {
-            return;
-        }
+            if (resampler != null &&
+                inputRate == input->sample_rate &&
+                inputFormat == input->format &&
+                resamplerRate == targetRate &&
+                av_channel_layout_compare(current, frameLayout) == 0)
+            {
+                return;
+            }
 
-        ReleaseResampler();
+            ReleaseResampler();
+            FfmpegError.ThrowIfError(av_channel_layout_copy(current, frameLayout), "av_channel_layout_copy");
+        }
 
         AVSampleFormat sampleFormat;
         if (stretcher is not null)
@@ -452,7 +494,7 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
                     layout,
                     sampleFormat,
                     targetRate,
-                    inputLayout,
+                    frameLayout,
                     (AVSampleFormat)input->format,
                     input->sample_rate,
                     0,
@@ -464,21 +506,17 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
 
         inputRate = input->sample_rate;
         inputFormat = input->format;
-        inputLayoutHash = layoutHash;
         resamplerRate = targetRate;
         AppLog.Information(
             "FFmpeg.Decode",
             $"#{id} configured audio resampler: inputRate={inputRate}; " +
             $"inputFormat={av_get_sample_fmt_name((AVSampleFormat)inputFormat)}; " +
-            $"inputChannels={inputLayout->nb_channels}; outputRate={targetRate}; " +
+            $"inputChannels={frameLayout->nb_channels}; outputRate={targetRate}; " +
             $"outputChannels={outputFormat.ChannelCount}; outputFormat={av_get_sample_fmt_name(sampleFormat)}.");
     }
 
     private static string CodecNameOf(AVCodec* decoder) =>
         decoder == null || decoder->name == null ? "unknown" : new string((sbyte*)decoder->name);
-
-    private static ulong HashLayout(AVChannelLayout* layout) =>
-        ((ulong)layout->nb_channels << 40) ^ ((ulong)layout->order << 32) ^ layout->u.mask;
 
     /// <summary>
     /// Narrows interleaved S32 to packed S24 by dropping each sample's low byte. Runs in place:
@@ -510,10 +548,11 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
 
         fixed (AVChannelLayout* layout = &outputLayout)
             av_channel_layout_uninit(layout);
+        fixed (AVChannelLayout* layout = &inputLayout)
+            av_channel_layout_uninit(layout);
 
         inputRate = 0;
         inputFormat = -1;
-        inputLayoutHash = 0;
         resamplerRate = 0;
     }
 

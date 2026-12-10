@@ -404,9 +404,6 @@ public sealed partial record CodecParameters
 
     public AVRational NativeTimeBase() => new() { num = TimeBaseNum, den = TimeBaseDen };
 
-    /// <summary>Time base to stamp packets with when none was carried over the wire.</summary>
-    public static AVRational MicrosecondTimeBase => new() { num = 1, den = AV_TIME_BASE };
-
     private unsafe void ApplyChannelLayout(AVChannelLayout* layout)
     {
         if (Kind != MediaStreamKind.Audio || ChannelCount <= 0)
@@ -456,17 +453,21 @@ public sealed partial record CodecParameters
         if (DolbyVisionConfiguration.Length == 0)
             return;
 
+        // The record's size is private to each FFmpeg build, which only ever appends fields, so a
+        // shorter record from an older build is zero-extended to the local layout.
+        int size = Math.Max(sizeof(AVDOVIDecoderConfigurationRecord), DolbyVisionConfiguration.Length);
         AVPacketSideData* sideData = av_packet_side_data_new(
             &parameters->coded_side_data,
             &parameters->nb_coded_side_data,
             AVPacketSideDataType.AV_PKT_DATA_DOVI_CONF,
-            (nuint)DolbyVisionConfiguration.Length,
+            (nuint)size,
             0);
         if (sideData == null)
             throw new FfmpegException("FFmpeg refused Dolby Vision codec side data", 0);
 
-        DolbyVisionConfiguration.AsSpan().CopyTo(
-            new Span<byte>(sideData->data, DolbyVisionConfiguration.Length));
+        var record = new Span<byte>(sideData->data, size);
+        record.Clear();
+        DolbyVisionConfiguration.AsSpan().CopyTo(record);
     }
 
 #if FFMPEG9

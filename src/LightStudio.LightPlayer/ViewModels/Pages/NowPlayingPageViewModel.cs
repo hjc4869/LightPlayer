@@ -327,7 +327,7 @@ public sealed partial class NowPlayingPageViewModel : PageViewModelBase, IDispos
             return;
         }
 
-        var result = await dialogService.ShowLyricSearchAsync(item.Title, item.Artist, lyrics, lastCandidates);
+        var result = await dialogService.ShowLyricSearchAsync(item.Title, item.Artist, item.Media, lyrics, lastCandidates);
         if (result is { Changed: true } && ReferenceEquals(playback.CurrentItem, item))
         {
             SetLyrics(result.Lyrics);

@@ -33,6 +33,7 @@ public sealed partial class AlbumDetailPageViewModel : SelectionPageViewModelBas
     private MediaItemKey? nowPlaying;
     private MediaLibraryAlbum? loadedAlbum;
     private int coverVersion;
+    private bool disposed;
     private int coverPixelSize;
 
     // Raw artist name used to open the artist detail page; empty for albums with
@@ -262,7 +263,7 @@ public sealed partial class AlbumDetailPageViewModel : SelectionPageViewModelBas
 
         AlbumArtService.ApplyOnUiThread(image, art =>
         {
-            if (version == coverVersion)
+            if (!disposed && version == coverVersion)
             {
                 CoverImage = art;
             }
@@ -282,6 +283,7 @@ public sealed partial class AlbumDetailPageViewModel : SelectionPageViewModelBas
     {
         PageSearch.Close();
         Selection.Dispose();
+        disposed = true;
         CoverImage = null;
     }
 

@@ -15,9 +15,8 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
     private readonly List<(MPRemoteCommand Command, NSObject Target)> targets = [];
     private readonly NSObject interruption;
     private readonly NSObject routeChange;
-    private UIImage? artwork;
-    private MPMediaItemArtwork? mediaArtwork;
     private bool playing;
+    private bool resumeAfterInterruption;
     private bool hasItem;
     private bool disposed;
 
@@ -37,12 +36,32 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
         interruption = AVAudioSession.Notifications.ObserveInterruption((_, args) =>
         {
             if (args.InterruptionType == AVAudioSessionInterruptionType.Began)
-                Dispatch(() => { if (playing) PlayPauseRequested?.Invoke(); });
+            {
+                Dispatch(() =>
+                {
+                    if (!playing) return;
+                    resumeAfterInterruption = true;
+                    PlayPauseRequested?.Invoke();
+                });
+            }
+            else
+            {
+                var shouldResume = (args.Option & AVAudioSessionInterruptionOptions.ShouldResume) != 0;
+                Dispatch(() =>
+                {
+                    if (resumeAfterInterruption && shouldResume && !playing) PlayPauseRequested?.Invoke();
+                    resumeAfterInterruption = false;
+                });
+            }
         });
         routeChange = AVAudioSession.Notifications.ObserveRouteChange((_, args) =>
         {
             if (args.Reason == AVAudioSessionRouteChangeReason.OldDeviceUnavailable)
-                Dispatch(() => { if (playing) PlayPauseRequested?.Invoke(); });
+                Dispatch(() =>
+                {
+                    resumeAfterInterruption = false;
+                    if (playing) PlayPauseRequested?.Invoke();
+                });
         });
     }
 
@@ -56,12 +75,15 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
         info.Title = title;
         info.Artist = artist;
         info.AlbumTitle = album;
+        // A new item invalidates the previous artwork until its own is resolved.
+        info.Artwork = null;
         Update();
     });
 
     public void SetPlaybackState(bool isPlaying, bool hasItem) => Dispatch(() =>
     {
         playing = isPlaying;
+        if (isPlaying) resumeAfterInterruption = false;
         this.hasItem = hasItem;
         info.PlaybackRate = isPlaying ? 1 : 0;
         foreach (var (command, _) in targets) command.Enabled = hasItem;
@@ -70,17 +92,13 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
 
     public void SetArtwork(byte[]? artworkContent) => Dispatch(() =>
     {
+        // The system can still run a replaced artwork's request block, so its image is left to the GC.
         info.Artwork = null;
-        mediaArtwork?.Dispose();
-        artwork?.Dispose();
-        mediaArtwork = null;
-        artwork = null;
         if (artworkContent is { Length: > 0 })
         {
             using var data = NSData.FromArray(artworkContent);
-            artwork = UIImage.LoadFromData(data);
-            if (artwork is { } image)
-                info.Artwork = mediaArtwork = new MPMediaItemArtwork(image.Size, _ => image);
+            if (UIImage.LoadFromData(data) is { } image)
+                info.Artwork = new MPMediaItemArtwork(image.Size, _ => image);
         }
         Update();
     });
@@ -106,8 +124,6 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
         }
         targets.Clear();
         MPNowPlayingInfoCenter.DefaultCenter.NowPlaying = null!;
-        mediaArtwork?.Dispose();
-        artwork?.Dispose();
     }
 
     private void Add(MPRemoteCommand command, Action<MPRemoteCommandEvent> action)

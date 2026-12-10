@@ -23,31 +23,33 @@ static public class StringExtensions
         original ??= string.Empty;
         target ??= string.Empty;
         int row = original.Length + 1, column = target.Length + 1;
-        var matrix = new int[row, column];
+        Span<int> rows = column <= 256 ? stackalloc int[2 * column] : new int[2 * column];
+        var previous = rows[..column];
+        var current = rows[column..];
         for (var i = 0; i < column; i++)
         {
-            matrix[0, i] = i;
-        }
-
-        for (var i = 0; i < row; i++)
-        {
-            matrix[i, 0] = i;
+            previous[i] = i;
         }
 
         var cost = 0;
         for (var i = 1; i < row; i++)
         {
+            current[0] = i;
             for (var j = 1; j < column; j++)
             {
                 if (original[i - 1] == target[j - 1])
                     cost = 0;
                 else
                     cost = 1;
-                matrix[i, j] = Min(matrix[i - 1, j] + 1, matrix[i, j - 1] + 1, matrix[i - 1, j - 1] + cost);
+                current[j] = Min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost);
             }
+
+            var completed = current;
+            current = previous;
+            previous = completed;
         }
 
         double length = row > column ? row : column;
-        return 1 - matrix[row - 1, column - 1] / length;
+        return 1 - previous[column - 1] / length;
     }
 }

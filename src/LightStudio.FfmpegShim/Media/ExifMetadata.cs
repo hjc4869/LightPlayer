@@ -167,8 +167,18 @@ public static class ExifMetadata
     private static string? CaptureDate(Fields fields, ushort tag, string? offset) =>
         DateTime.TryParseExact(Text(fields, tag), "yyyy:MM:dd HH:mm:ss",
             CultureInfo.InvariantCulture, DateTimeStyles.None, out var captured)
-            ? captured.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + offset
+            ? captured.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + UtcOffset(offset)
             : null;
+
+    /// <summary>An EXIF time offset in its <c>+HH:MM</c> form, no further than 14 hours from UTC.</summary>
+    private static string? UtcOffset(string? offset)
+    {
+        offset = offset?.Trim();
+        return offset is { Length: 6 } && offset[0] is '+' or '-' && offset[3] == ':' &&
+            int.TryParse(offset.AsSpan(1, 2), NumberStyles.None, CultureInfo.InvariantCulture, out int hours) &&
+            int.TryParse(offset.AsSpan(4, 2), NumberStyles.None, CultureInfo.InvariantCulture, out int minutes) &&
+            minutes < 60 && hours * 60 + minutes <= 14 * 60 ? offset : null;
+    }
 
     private static int? Integer(Fields fields, ushort tag) =>
         Number(fields, tag) is { } value && value is >= int.MinValue and <= int.MaxValue ? (int)value : null;
@@ -417,12 +427,12 @@ public static class ExifMetadata
     private static Fields ReadDirectory(ReadOnlySpan<byte> tiff, uint offset, bool littleEndian, Stream? tiffStream = null)
     {
         var fields = new Fields();
-        ReadOnlySpan<byte> header = FieldData(tiff, offset, 2, tiffStream);
+        ReadOnlySpan<byte> header = FieldData(tiff, offset, 2, 2, tiffStream);
         if (header.Length < 2)
             return fields;
 
         int count = ReadUInt16(header, littleEndian);
-        ReadOnlySpan<byte> ifd = FieldData(tiff, offset, 2 + count * 12, tiffStream);
+        ReadOnlySpan<byte> ifd = FieldData(tiff, offset, 2 + count * 12, 2 + count * 12, tiffStream);
         if (count <= 0 || ifd.IsEmpty)
             return fields;
 
@@ -439,26 +449,28 @@ public static class ExifMetadata
             // A value of four bytes or fewer is written into the entry itself; anything larger
             // leaves an offset from the start of the TIFF block in its place.
             int bytes = (int)components * size;
+            int keptBytes = type == 2 ? bytes : Math.Min(bytes, MaxComponents * size);
             ReadOnlySpan<byte> data = bytes <= 4
                 ? entry.Slice(8, bytes)
-                : FieldData(tiff, ReadUInt32(entry[8..], littleEndian), bytes, tiffStream);
-            if (data.Length != bytes)
+                : FieldData(tiff, ReadUInt32(entry[8..], littleEndian), bytes, keptBytes, tiffStream);
+            if (data.Length != keptBytes)
                 continue;
 
             fields[tag] = type == 2
                 ? new ExifField(ReadText(data), [])
-                : new ExifField(null, ReadComponents(data, type, size, (int)components, littleEndian));
+                : new ExifField(null, ReadComponents(data, type, size, keptBytes / size, littleEndian));
         }
 
         return fields;
     }
 
-    private static ReadOnlySpan<byte> FieldData(ReadOnlySpan<byte> tiff, uint offset, int length, Stream? stream)
+    /// <summary>The first <paramref name="kept"/> bytes of a value, or nothing when the whole value is not there.</summary>
+    private static ReadOnlySpan<byte> FieldData(ReadOnlySpan<byte> tiff, uint offset, int length, int kept, Stream? stream)
     {
         if (length < 0 || length > 4 * 1024 * 1024)
             return default;
         if (offset <= (long)tiff.Length - length)
-            return tiff.Slice((int)offset, length);
+            return tiff.Slice((int)offset, kept);
         if (stream is null || offset > stream.Length - length)
             return default;
 
@@ -466,8 +478,8 @@ public static class ExifMetadata
         try
         {
             stream.Position = offset;
-            var buffer = new byte[length];
-            return stream.ReadAtLeast(buffer, length, false) == length ? buffer : default;
+            var buffer = new byte[kept];
+            return stream.ReadAtLeast(buffer, kept, false) == kept ? buffer : default;
         }
         finally
         {
@@ -497,13 +509,16 @@ public static class ExifMetadata
             ReadOnlySpan<byte> element = data[(i * size)..];
             values[i] = type switch
             {
-                1 or 6 or 7 => element[0],
+                1 or 7 => element[0],
+                6 => (sbyte)element[0],
                 3 => ReadUInt16(element, littleEndian),
                 8 => (short)ReadUInt16(element, littleEndian),
                 4 => ReadUInt32(element, littleEndian),
                 9 => (int)ReadUInt32(element, littleEndian),
                 5 => Ratio(ReadUInt32(element, littleEndian), ReadUInt32(element[4..], littleEndian)),
                 10 => Ratio((int)ReadUInt32(element, littleEndian), (int)ReadUInt32(element[4..], littleEndian)),
+                11 => littleEndian ? BinaryPrimitives.ReadSingleLittleEndian(element) : BinaryPrimitives.ReadSingleBigEndian(element),
+                12 => littleEndian ? BinaryPrimitives.ReadDoubleLittleEndian(element) : BinaryPrimitives.ReadDoubleBigEndian(element),
                 _ => 0,
             };
         }

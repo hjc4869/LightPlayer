@@ -31,9 +31,6 @@ internal static partial class WorkerSourceHost
         sources.Add(id, new Source(stream));
     }
 
-    /// <summary>Fails the worker's current and future waits on the source until it is cleared again.</summary>
-    public static void SetCanceled(int id, bool canceled) => CancelSource(id, canceled);
-
     /// <summary>Cancels reads in flight and disposes the stream once no read is using it.</summary>
     public static async Task ReleaseAsync(int id)
     {
@@ -129,9 +126,6 @@ internal static partial class WorkerSourceHost
 
     [JSImport("failSourceRead", ModuleName)]
     private static partial void FailSourceRead(int request, string message);
-
-    [JSImport("cancelSource", ModuleName)]
-    private static partial void CancelSource(int id, bool canceled);
 
     private sealed class Source(Stream stream)
     {

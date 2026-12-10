@@ -82,6 +82,8 @@ internal sealed class BrowserSourceSession : BrowserLinkSession
         AppendMediaSourceProvider? orphan;
         lock (sourceGate)
         {
+            // The player may keep a provider it took after the session ends.
+            source.BufferedChanged -= OnBufferedChanged;
             orphan = untaken;
             untaken = null;
         }

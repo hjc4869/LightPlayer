@@ -51,8 +51,8 @@ public sealed partial class NowPlayingSheetViewModel : ObservableObject, IDispos
     [NotifyPropertyChangedFor(nameof(IsUpNextTabSelected))]
     private int selectedTab;
 
-    // Created on first expand: building it starts a lyric lookup for the current track, which is
-    // wasted work while the sheet has never been opened.
+    // Created when the sheet starts to open and released once it settles closed: building it starts
+    // a lyric lookup for the current track, which is wasted work while the page is not shown.
     [ObservableProperty]
     private NowPlayingPageViewModel? content;
 
@@ -114,7 +114,7 @@ public sealed partial class NowPlayingSheetViewModel : ObservableObject, IDispos
     internal static double GetSurfaceOpacity(double progress) => Math.Clamp(progress * 2.2d, 0d, 1d);
 
     /// <summary>
-    /// Builds the lyrics / metadata content on first use. Called by the view model when the sheet
+    /// Builds the lyrics / metadata content when it is not there. Called by the view model when the sheet
     /// opens and by the view before it starts an opening drag, so the page is populated by the time
     /// it fades in.
     /// </summary>
@@ -154,7 +154,23 @@ public sealed partial class NowPlayingSheetViewModel : ObservableObject, IDispos
             // Nothing is playing (or the shell went wide): the sheet is gone, so it must not stay
             // logically open and re-appear expanded the next time it is shown.
             IsExpanded = false;
+            ReleaseContent();
         }
+    }
+
+    partial void OnProgressChanged(double value)
+    {
+        if (value <= 0d && !IsExpanded)
+        {
+            ReleaseContent();
+        }
+    }
+
+    private void ReleaseContent()
+    {
+        var released = Content;
+        Content = null;
+        released?.Dispose();
     }
 
     private void LeaveFor(IRelayCommand? command)
@@ -176,7 +192,6 @@ public sealed partial class NowPlayingSheetViewModel : ObservableObject, IDispos
         }
 
         disposed = true;
-        Content?.Dispose();
-        Content = null;
+        ReleaseContent();
     }
 }

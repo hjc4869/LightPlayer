@@ -221,7 +221,8 @@ public static unsafe class SegmentParser
         {
             // libavformat may have replaced the buffer, so the current one is freed.
             av_freep(&io->buffer);
-            av_free(io);
+            AVIOContext* context = io;
+            avio_context_free(&context);
             io = null;
         }
     }

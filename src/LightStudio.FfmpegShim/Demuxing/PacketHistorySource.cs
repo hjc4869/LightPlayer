@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using LightStudio.FfmpegShim.Core;
 using LightStudio.FfmpegShim.Media;
@@ -52,7 +51,13 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
     public void SelectAudioStream(int streamIndex)
     {
         source.SelectAudioStream(streamIndex);
-        selectedAudioTrackId = streamIndex;
+        lock (sync)
+        {
+            int previous = selectedAudioTrackId;
+            selectedAudioTrackId = streamIndex;
+            if (streamIndex != previous)
+                RetireRetainedLocked(previous);
+        }
     }
 
     public PacketReadStatus Read(MediaPacket packet)
@@ -65,7 +70,10 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
             if (replay.TryDequeue(out RetainedPacket retained))
             {
                 packet.ReferenceFrom(retained.Packet);
-                history.Enqueue(retained);
+                if (retained.Stale)
+                    Discard(retained);
+                else
+                    history.Enqueue(retained);
                 return PacketReadStatus.Ok;
             }
         }
@@ -159,7 +167,7 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
         buffered.AddRange(history);
         buffered.AddRange(replay);
 
-        int resume = FindResumeIndex(buffered, target);
+        int resume = FindResumeIndex(buffered.GetEnumerator(), target);
         if (resume < 0)
             return false;
 
@@ -181,46 +189,42 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
             return;
 
         double cutoff = playbackPositionSeconds - PacketHistoryBudget.DurationSeconds;
-        int resume = FindResumeIndex(history.ToList(), cutoff);
+        int resume = FindResumeIndex(history.GetEnumerator(), cutoff);
         for (var index = 0; index < resume; index++)
             Discard(history.Dequeue());
     }
 
-    private int FindResumeIndex(List<RetainedPacket> buffered, double target)
+    private int FindResumeIndex<TPackets>(TPackets buffered, double target)
+        where TPackets : IEnumerator<RetainedPacket>
     {
         bool hasVideo = VideoStreamIndex >= 0;
         int anchorTrack = hasVideo ? VideoStreamIndex : selectedAudioTrackId;
-        var awaiting = new List<int>(SelectedTrackIds());
+        int awaitingVideo = VideoStreamIndex;
+        int awaitingAudio = selectedAudioTrackId != VideoStreamIndex ? selectedAudioTrackId : -1;
         var anchor = -1;
 
-        for (var index = 0; index < buffered.Count; index++)
+        for (var index = 0; buffered.MoveNext(); index++)
         {
-            RetainedPacket retained = buffered[index];
+            RetainedPacket retained = buffered.Current;
             if (!MediaTime.IsValid(retained.Time))
                 continue;
 
             if (retained.Time > target)
             {
-                awaiting.Remove(retained.Packet.StreamIndex);
+                if (retained.Packet.StreamIndex == awaitingVideo)
+                    awaitingVideo = -1;
+                else if (retained.Packet.StreamIndex == awaitingAudio)
+                    awaitingAudio = -1;
             }
-            else if (retained.Packet.StreamIndex == anchorTrack &&
+            else if (!retained.Stale &&
+                     retained.Packet.StreamIndex == anchorTrack &&
                      (retained.Packet.IsKeyFrame || !hasVideo))
             {
                 anchor = index;
             }
         }
 
-        return anchor >= 0 && awaiting.Count == 0 ? anchor : -1;
-    }
-
-    private int[] SelectedTrackIds()
-    {
-        var tracks = new List<int>(2);
-        if (VideoStreamIndex >= 0)
-            tracks.Add(VideoStreamIndex);
-        if (selectedAudioTrackId >= 0 && !tracks.Contains(selectedAudioTrackId))
-            tracks.Add(selectedAudioTrackId);
-        return tracks.ToArray();
+        return anchor >= 0 && awaitingVideo < 0 && awaitingAudio < 0 ? anchor : -1;
     }
 
     private double PacketTime(MediaPacket packet)
@@ -245,7 +249,8 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
         int anchorTrack = hasVideo ? VideoStreamIndex : selectedAudioTrackId;
         foreach (RetainedPacket retained in packets)
         {
-            if (retained.Packet.StreamIndex == anchorTrack &&
+            if (!retained.Stale &&
+                retained.Packet.StreamIndex == anchorTrack &&
                 (!hasVideo || retained.Packet.IsKeyFrame) &&
                 MediaTime.IsValid(retained.Time))
             {
@@ -254,6 +259,27 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
         }
 
         return MediaTime.NoTimestamp;
+    }
+
+    /// <summary>
+    /// Retained packets hold none of a newly selected sound track. The previous track's are dropped;
+    /// the rest still play through for continuity but no longer serve a seek.
+    /// </summary>
+    private void RetireRetainedLocked(int previousAudioTrackId)
+    {
+        while (history.TryDequeue(out RetainedPacket retained))
+            Discard(retained);
+
+        for (int count = replay.Count; count > 0; count--)
+        {
+            RetainedPacket retained = replay.Dequeue();
+            if (retained.Packet.StreamIndex == previousAudioTrackId)
+                Discard(retained);
+            else
+                replay.Enqueue(retained with { Stale = true });
+        }
+
+        UpdateHistoryStartLocked();
     }
 
     private void ClearRetainedLocked()
@@ -270,5 +296,5 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
         retained.Packet.Recycle();
     }
 
-    private readonly record struct RetainedPacket(MediaPacket Packet, double Time);
+    private readonly record struct RetainedPacket(MediaPacket Packet, double Time, bool Stale = false);
 }

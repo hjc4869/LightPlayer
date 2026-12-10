@@ -127,6 +127,33 @@
     "optionsPortInvalid": {
         "message": "Enter a port between 1 and 65535."
     },
+    "optionsReadySitesHeader": {
+        "message": "Switch without reloading",
+        "description": "Options section listing the sites where videos switch to the application and back without a page reload."
+    },
+    "optionsReadySitesHint": {
+        "message": "On these sites, a video that only the page can play moves to Light Media Center and back without reloading the page. For this, the media the page loaded is kept in memory. Changes apply to pages loaded afterwards."
+    },
+    "optionsReadySitesLabel": {
+        "message": "Add a site"
+    },
+    "optionsReadySitesAdd": {
+        "message": "Add"
+    },
+    "optionsReadySitesRemove": {
+        "message": "Remove",
+        "description": "Button next to one site of the list that removes it."
+    },
+    "optionsReadySitesInvalid": {
+        "message": "Enter a site name, such as example.com."
+    },
+    "optionsReadySitesEmpty": {
+        "message": "No sites are listed."
+    },
+    "optionsReadySitesReset": {
+        "message": "Restore defaults",
+        "description": "Button that replaces the site list with the built-in one."
+    },
     "optionsSiteAccessHeader": {
         "message": "Website access"
     },
@@ -164,7 +191,7 @@
     },
     "controlArm": {
         "message": "Reload and play in Light Media Center",
-        "description": "Button over a video that only the page itself can play; it reloads the page so the video can be sent to the application."
+        "description": "Tooltip of the icon button over a video that only the page itself can play; it reloads the page so the video can be sent to the application."
     },
     "videoArm": {
         "message": "Reload and play in app",

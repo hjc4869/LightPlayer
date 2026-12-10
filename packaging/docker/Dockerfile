@@ -49,7 +49,6 @@ COPY Directory.Build.props Directory.Build.targets Directory.Packages.props nuge
 COPY build/ ./build/
 COPY src/ ./src/
 COPY tools/LightStudio.LightPlayer.Generators/ ./tools/LightStudio.LightPlayer.Generators/
-COPY tools/NativeBindings/ ./tools/NativeBindings/
 COPY tools/package-web.py ./tools/package-web.py
 RUN dotnet publish src/LightStudio.LightPlayer.Web/LightStudio.LightPlayer.Web.csproj \
         -c Release -o /out/web \
@@ -76,7 +75,6 @@ COPY Directory.Build.props Directory.Build.targets Directory.Packages.props nuge
 COPY build/ ./build/
 COPY src/ ./src/
 COPY tools/LightStudio.LightPlayer.Generators/ ./tools/LightStudio.LightPlayer.Generators/
-COPY tools/NativeBindings/ ./tools/NativeBindings/
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) RID=linux-x64;   PLATFORM=x64 ;; \

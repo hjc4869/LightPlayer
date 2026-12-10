@@ -127,7 +127,14 @@ internal sealed unsafe class AppleNativeContextMenu : INativeContextMenuPresente
     public bool TryShowSelection(TopLevel topLevel, IReadOnlyList<string> items, int selectedIndex,
         NativeContextMenuAnchor anchor, Action<int> completed)
     {
-        if (isActive || items.Count == 0 || GetView(topLevel) == IntPtr.Zero)
+        if (isActive)
+        {
+            // As in TryShow: claiming the request keeps the drop-down from stacking on the tracked menu.
+            completed(-1);
+            return true;
+        }
+
+        if (items.Count == 0 || GetView(topLevel) == IntPtr.Zero)
         {
             return false;
         }

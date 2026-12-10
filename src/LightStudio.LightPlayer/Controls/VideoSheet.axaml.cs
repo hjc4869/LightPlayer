@@ -316,6 +316,12 @@ public partial class VideoSheet : UserControl
             return;
         }
 
+        // Another finger neither takes over nor drops a drag in progress.
+        if (sheet.IsDragging && cardPointerId != e.Pointer.Id)
+        {
+            return;
+        }
+
         sheet.Abandon();
         cardPointerId = null;
 

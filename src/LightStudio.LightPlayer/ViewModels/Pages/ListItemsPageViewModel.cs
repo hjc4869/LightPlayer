@@ -25,6 +25,8 @@ public sealed partial class ListItemsPageViewModel
 {
     private readonly GridItemsPageViewModelBase browse;
     private readonly Func<LibraryTileModel, Action, PageViewModelBase?> detailFactory;
+    private readonly string detailPlaceholderHeaderKey;
+    private readonly string detailPlaceholderDescriptionKey;
     private MediaItemKey? nowPlaying;
     private string? pendingDetailKey;
     private bool disposed;
@@ -41,13 +43,13 @@ public sealed partial class ListItemsPageViewModel
     public ListItemsPageViewModel(
         GridItemsPageViewModelBase browse,
         Func<LibraryTileModel, Action, PageViewModelBase?> detailFactory,
-        string detailPlaceholderHeader,
-        string detailPlaceholderDescription)
+        string detailPlaceholderHeaderKey,
+        string detailPlaceholderDescriptionKey)
     {
         this.browse = browse;
         this.detailFactory = detailFactory;
-        DetailPlaceholderHeader = detailPlaceholderHeader;
-        DetailPlaceholderDescription = detailPlaceholderDescription;
+        this.detailPlaceholderHeaderKey = detailPlaceholderHeaderKey;
+        this.detailPlaceholderDescriptionKey = detailPlaceholderDescriptionKey;
         Title = browse.Title;
         browse.Items.CollectionChanged += OnBrowseItemsChanged;
         browse.PropertyChanged += OnBrowsePropertyChanged;
@@ -59,9 +61,15 @@ public sealed partial class ListItemsPageViewModel
 
     public override PageSearchModel PageSearch => browse.PageSearch;
 
-    public string DetailPlaceholderHeader { get; }
+    public string DetailPlaceholderHeader => Localized(detailPlaceholderHeaderKey);
 
-    public string DetailPlaceholderDescription { get; }
+    public string DetailPlaceholderDescription => Localized(detailPlaceholderDescriptionKey);
+
+    public override void OnLocalizedTextChanged()
+    {
+        Title = browse.Title;
+        base.OnLocalizedTextChanged();
+    }
 
     /// <inheritdoc />
     public LibraryItemKind Kind => browse.Kind;

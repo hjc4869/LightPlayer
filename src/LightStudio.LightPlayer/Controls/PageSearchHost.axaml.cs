@@ -26,6 +26,7 @@ public partial class PageSearchHost : ContentControl
         AvaloniaProperty.RegisterAttached<PageSearchHost, Control, bool>("IsSearchEnabled", true, inherits: true);
 
     private PageSearchBar? searchBar;
+    private readonly Stack<Visual> matchWalk = new();
     private PageSearchHighlightLayer? highlights;
     private PageSearchService? service;
     private PageSearchModel? observedSearch;
@@ -216,32 +217,42 @@ public partial class PageSearchHost : ContentControl
             control.IsEffectivelyVisible && ReferenceEquals(control.Content, item));
     }
 
-    internal IEnumerable<(Control Control, object Item)> GetMatchControls()
+    /// <summary>Adds the visible matches in visual tree order; a hidden visual hides its whole subtree.</summary>
+    internal void CollectMatchControls(List<(Control Control, object Item)> matches)
     {
         if (Search is not { IsOpen: true } search || Content is not Control content)
         {
-            yield break;
+            return;
         }
 
-        foreach (var control in content.GetVisualDescendants().OfType<Control>().Prepend(content))
+        matchWalk.Push(content);
+        while (matchWalk.TryPop(out var visual))
         {
-            if (!control.IsEffectivelyVisible)
+            if (!visual.IsEffectivelyVisible)
             {
                 continue;
             }
 
-            if (GetTarget(control) is { } target && search.IsMatch(target))
+            if (visual is Control control && GetTarget(control) is { } target && search.IsMatch(target))
             {
-                yield return (control, target);
+                matches.Add((control, target));
             }
-            else if (control is ItemsControl owner)
+            else if (visual is ItemsControl owner)
             {
                 foreach (var container in owner.GetRealizedContainers())
                 {
                     if (owner.ItemFromContainer(container) is { } item && search.IsMatch(item))
                     {
-                        yield return (container, item);
+                        matches.Add((container, item));
                     }
+                }
+            }
+
+            if (visual.GetVisualChildren() is IReadOnlyList<Visual> children)
+            {
+                for (var index = children.Count - 1; index >= 0; index--)
+                {
+                    matchWalk.Push(children[index]);
                 }
             }
         }

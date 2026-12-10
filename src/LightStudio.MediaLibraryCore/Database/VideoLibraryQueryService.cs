@@ -77,7 +77,7 @@ public sealed class VideoLibraryQueryService : IVideoLibraryQueryService, ILibra
         if (string.IsNullOrEmpty(normalized))
             return [];
 
-        var likePattern = $"%{normalized.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_")}%";
+        var likePattern = MediaLibraryDatabase.ContainsPattern(normalized);
         return await QueryAsync(database => database.SearchImageFilesAsync(likePattern, cancellationToken)).ConfigureAwait(false);
     }
 
@@ -118,12 +118,17 @@ public sealed class VideoLibraryQueryService : IVideoLibraryQueryService, ILibra
             return [];
         }
 
-        var likePattern = $"%{normalized}%";
+        var likePattern = MediaLibraryDatabase.ContainsPattern(normalized);
         return await QueryAsync(database => database.SearchVideoFilesAsync(likePattern, cancellationToken)).ConfigureAwait(false);
     }
 
     public async Task<DbVideoFile?> GetVideoByPathAsync(string path) =>
         await QueryAsync(database => database.GetVideoFileByPathAsync(path)).ConfigureAwait(false);
+
+    public async Task<DbVideoFile?> GetVideoOwningPathAsync(string path) =>
+        await QueryAsync(async database =>
+            await database.GetVideoFileByPathAsync(path).ConfigureAwait(false)
+            ?? await database.GetVideoFileBySidecarPathAsync(path).ConfigureAwait(false)).ConfigureAwait(false);
 
     public async Task<byte[]?> GetVideoPreviewAsync(string path, CancellationToken cancellationToken = default)
     {
