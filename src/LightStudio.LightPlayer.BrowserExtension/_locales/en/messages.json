@@ -13,7 +13,7 @@
     },
     "controlRedirect": {
         "message": "Play in Light Media Center",
-        "description": "Button shown over a video that sends it to the application."
+        "description": "Tooltip of the icon button over a video, and over the placeholder of a waiting video, that sends it to the application."
     },
     "controlUnavailable": {
         "message": "This video can't be sent to Light Media Center yet",

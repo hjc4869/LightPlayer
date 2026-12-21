@@ -295,6 +295,7 @@
                              Background="Transparent"
                              BorderThickness="0"
                              SelectionMode="Single"
+                             services:ContextMenuHold.ConsumesRelease="True"
                              KeyDown="OnQueueKeyDown"
                              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                         <controls:ReleaseSelectingListBox.ItemTemplate>

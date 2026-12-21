@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Avalonia;
@@ -197,7 +198,7 @@ internal static class FastImageGpu
 
     public static void Dispose(SKImage image, GRContext? context)
     {
-        if (context is null || context.IsAbandoned)
+        if (IsGone(context))
         {
             image.Dispose();
             return;
@@ -220,7 +221,7 @@ internal static class FastImageGpu
     {
         while (pending.TryDequeue(out var entry))
         {
-            if (entry.Context.IsAbandoned || !platforms.TryGetValue(entry.Context, out IPlatformGraphicsContext? platform) ||
+            if (IsGone(entry.Context) || !platforms.TryGetValue(entry.Context, out IPlatformGraphicsContext? platform) ||
                 platform is null)
             {
                 entry.Image.Dispose();
@@ -241,6 +242,10 @@ internal static class FastImageGpu
                 entry.Image.Dispose();
         }
     }
+
+    // A context Avalonia replaced after a loss is disposed, and querying a disposed one reads a null native pointer.
+    private static bool IsGone([NotNullWhen(false)] GRContext? context) =>
+        context is null || context.Handle == IntPtr.Zero || context.IsAbandoned;
 
     private sealed class Disposer : CompositionCustomVisualHandler
     {

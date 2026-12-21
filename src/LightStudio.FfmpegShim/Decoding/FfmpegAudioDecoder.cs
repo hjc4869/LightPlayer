@@ -24,8 +24,8 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
 {
     private static long nextId;
 
-    // A source whose timestamps jump further than this is a break rather than jitter, and the
-    // stretcher is restarted instead of carrying its seam state across the gap.
+    // A source whose timestamps jump further than this is a break rather than jitter: the
+    // stretcher restarts instead of carrying its seam state across it, and no silence spans it.
     private const double DiscontinuityTolerance = 0.05;
 
     private readonly IPacketSource source;
@@ -49,6 +49,17 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
     private int inputRate;
     private int inputFormat = -1;
     private double nextPts = MediaTime.NoTimestamp;
+    // The media carried by packets the decoder rejected is made up with silence ahead of the next
+    // frame, so the playout clock keeps real time instead of jumping past it.
+    private long sentTimestamp = AV_NOPTS_VALUE;
+    private long sentDuration;
+    private bool sentUncharged;
+    private double lostSeconds;
+    private double lostStart = MediaTime.NoTimestamp;
+    private double lostEnd = MediaTime.NoTimestamp;
+    private double expectedPts = MediaTime.NoTimestamp;
+    private long owedSilence;
+    private bool frameHeld;
     private bool disposed;
     private long decodedFrames;
 
@@ -161,6 +172,12 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
         stretcher?.Reset();
         pendingFrames = 0;
         nextPts = MediaTime.NoTimestamp;
+        av_frame_unref(frame);
+        frameHeld = false;
+        owedSilence = 0;
+        sentUncharged = false;
+        lostSeconds = 0;
+        expectedPts = lostStart = lostEnd = MediaTime.NoTimestamp;
     }
 
     private void ConfigureStretcher()
@@ -196,6 +213,9 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
             return drain < 0 && !FfmpegError.IsEndOfFile(drain) ? DecoderStatus.Recovered : DecoderStatus.Ok;
         }
 
+        sentTimestamp = packet.Pts != AV_NOPTS_VALUE ? packet.Pts : packet.Dts;
+        sentDuration = packet.Duration;
+        sentUncharged = true;
         int ret = avcodec_send_packet(codec, packet.Handle);
         if (ret >= 0)
             return DecoderStatus.Ok;
@@ -204,7 +224,69 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
             return DecoderStatus.NeedMoreInput;
 
         AppLog.Warning("FFmpeg.Decode", $"#{id} audio packet decode failed: {FfmpegError.Describe(ret)}.");
+        MarkSentPacketLost();
         return DecoderStatus.Recovered;
+    }
+
+    /// <summary>Counts the last packet sent as rejected, once, whether the send or a later receive failed.</summary>
+    private void MarkSentPacketLost()
+    {
+        if (!sentUncharged)
+            return;
+
+        sentUncharged = false;
+        long origin = sentTimestamp != AV_NOPTS_VALUE ? sentTimestamp : 0;
+        double duration = sentDuration > 0
+            ? source.ToSeconds(streamIndex, origin + sentDuration) - source.ToSeconds(streamIndex, origin)
+            : MediaTime.NoTimestamp;
+        if (!(duration > 0))
+            duration = codec->frame_size > 0 && codec->sample_rate > 0 ? (double)codec->frame_size / codec->sample_rate : 0;
+
+        double start = sentTimestamp != AV_NOPTS_VALUE ? source.ToSeconds(streamIndex, sentTimestamp) : MediaTime.NoTimestamp;
+        if (MediaTime.IsValid(lostStart))
+            CloseLostPacket(start);
+        else if (MediaTime.IsValid(start) && MediaTime.IsValid(expectedPts) &&
+            Math.Abs(start - expectedPts) <= DiscontinuityTolerance)
+            lostSeconds += start - expectedPts;
+
+        if (MediaTime.IsValid(start))
+        {
+            lostStart = start;
+            lostEnd = start + duration;
+        }
+        else
+        {
+            lostSeconds += duration;
+        }
+    }
+
+    /// <summary>
+    /// Counts the pending rejected packet up to where <paramref name="next"/> starts, which keeps
+    /// rounded durations from adding up, or only its own duration when a break follows it.
+    /// </summary>
+    private void CloseLostPacket(double next)
+    {
+        if (!MediaTime.IsValid(lostStart))
+            return;
+
+        lostSeconds += MediaTime.IsValid(next) && Math.Abs(next - lostEnd) <= DiscontinuityTolerance
+            ? next - lostStart
+            : lostEnd - lostStart;
+        lostStart = lostEnd = MediaTime.NoTimestamp;
+    }
+
+    /// <summary>
+    /// Input samples of silence for the media the rejected packets carried, at most the hole before
+    /// <paramref name="framePts"/>. Holes and jumps that no rejected packet carried are left alone.
+    /// </summary>
+    private long TakeLostSamples(double framePts, int sampleRate)
+    {
+        CloseLostPacket(framePts);
+        double lost = lostSeconds;
+        lostSeconds = 0;
+        if (MediaTime.IsValid(expectedPts) && MediaTime.IsValid(framePts))
+            lost = Math.Min(lost, framePts - expectedPts);
+        return lost > 0 ? (long)Math.Round(lost * sampleRate) : 0;
     }
 
     public DecoderStatus Receive(out AudioFrame decoded)
@@ -217,7 +299,7 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
         // always become a block. Looping keeps that from being reported as a stall.
         while (true)
         {
-            int ret = avcodec_receive_frame(codec, frame);
+            int ret = frameHeld ? 0 : avcodec_receive_frame(codec, frame);
             if (FfmpegError.IsTryAgain(ret))
                 return DecoderStatus.NeedMoreInput;
 
@@ -242,6 +324,7 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
             if (ret < 0)
             {
                 AppLog.Warning("FFmpeg.Decode", $"#{id} audio frame decode failed: {FfmpegError.Describe(ret)}.");
+                MarkSentPacketLost();
                 av_frame_unref(frame);
                 return DecoderStatus.Recovered;
             }
@@ -252,12 +335,15 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
             }
             catch (FfmpegException exception)
             {
+                frameHeld = false;
+                owedSilence = 0;
                 AppLog.Warning("FFmpeg.Decode", $"#{id} audio resampling failed.", exception);
                 return DecoderStatus.Recovered;
             }
             finally
             {
-                av_frame_unref(frame);
+                if (!frameHeld)
+                    av_frame_unref(frame);
             }
 
             if (decoded is null)
@@ -272,26 +358,47 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
     {
         EnsureResampler(input);
 
+        long timestamp = input->best_effort_timestamp != AV_NOPTS_VALUE ? input->best_effort_timestamp : input->pts;
+        double framePts = source.ToSeconds(streamIndex, timestamp);
+        if (!frameHeld)
+            owedSilence = TakeLostSamples(framePts, input->sample_rate);
+
+        // The frame waits, held, until the silence owed ahead of it has left in blocks of the
+        // frame's own size, so queues counted in blocks still hold as much time as usual.
+        long silence = Math.Min(owedSilence, Math.Max(1, input->nb_samples));
+        if (silence > 0)
+        {
+            FfmpegError.ThrowIfError(swr_inject_silence(resampler, (int)silence), "swr_inject_silence");
+            owedSilence -= silence;
+        }
+
+        frameHeld = owedSilence > 0;
+        int inputSamples = frameHeld ? 0 : input->nb_samples;
+
         // Samples already buffered inside swr precede this frame, so the block we are about to
         // produce starts that much earlier than the frame's own timestamp. Asked for in input
         // samples, so the delay and the frame can be rescaled to the output rate together.
         long bufferedInputSamples = swr_get_delay(resampler, input->sample_rate);
 
         int maximumOutputSamples = (int)av_rescale_rnd(
-            bufferedInputSamples + input->nb_samples,
+            bufferedInputSamples + inputSamples,
             resamplerRate,
             input->sample_rate,
             AVRounding.AV_ROUND_UP);
 
-        long timestamp = input->best_effort_timestamp != AV_NOPTS_VALUE ? input->best_effort_timestamp : input->pts;
-        double framePts = source.ToSeconds(streamIndex, timestamp);
         double blockPts = MediaTime.IsValid(framePts)
-            ? framePts - ((double)bufferedInputSamples / input->sample_rate)
+            ? framePts - ((double)(bufferedInputSamples + owedSilence) / input->sample_rate)
             : MediaTime.NoTimestamp;
+        if (!frameHeld)
+        {
+            expectedPts = MediaTime.IsValid(framePts)
+                ? framePts + ((double)input->nb_samples / input->sample_rate)
+                : MediaTime.NoTimestamp;
+        }
 
         return stretcher is null
-            ? ResampleDirect(input->extended_data, input->nb_samples, maximumOutputSamples, blockPts)
-            : ResampleStretched(input->extended_data, input->nb_samples, maximumOutputSamples, blockPts, false);
+            ? ResampleDirect(input->extended_data, inputSamples, maximumOutputSamples, blockPts)
+            : ResampleStretched(input->extended_data, inputSamples, maximumOutputSamples, blockPts, false);
     }
 
     /// <summary>What swr and the stretcher still hold once the decoder is drained, or null when nothing is left.</summary>
@@ -502,7 +609,13 @@ public sealed unsafe partial class FfmpegAudioDecoder : IAudioDecoder
                 "swr_alloc_set_opts2");
         }
 
-        FfmpegError.ThrowIfError(swr_init(resampler), "swr_init");
+        // A context that failed to initialize must not reach the drain: swr asserts on it there.
+        int initialized = swr_init(resampler);
+        if (initialized < 0)
+        {
+            ReleaseResampler();
+            FfmpegError.ThrowIfError(initialized, "swr_init");
+        }
 
         inputRate = input->sample_rate;
         inputFormat = input->format;

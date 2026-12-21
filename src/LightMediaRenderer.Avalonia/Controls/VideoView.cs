@@ -36,7 +36,7 @@ namespace LightMediaRenderer.Avalonia.Controls;
 /// <see cref="VideoDrawOperation"/>. Invalidations are coalesced, so a decoder that briefly runs
 /// ahead of the compositor cannot flood the dispatcher.
 /// </remarks>
-public class VideoView : Control, IVideoSink, IVideoDrawFeedback
+public partial class VideoView : Control, IVideoFrameQueue, IVideoDrawFeedback
 {
     private const double ScRgbNitsPerUnit = 80;
 
@@ -450,14 +450,14 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         }
     }
 
-    /// <summary>Size the picture is meant to be seen at, with pixel aspect and rotation applied.</summary>
-    private static Size NaturalSize(VideoFrame frame)
+    /// <summary>Size the picture is meant to be seen at, with rotation and, unless turned off, pixel aspect applied.</summary>
+    private static Size NaturalSize(VideoFrame frame, bool applyPixelAspect = true)
     {
         // The decoded size, so that a picture the decoder's device already resized still lays out
         // where the picture itself says, rather than where the last output size put it.
         int coded = frame.SourceWidth > 0 ? frame.SourceWidth : frame.Width;
         int rows = frame.SourceHeight > 0 ? frame.SourceHeight : frame.Height;
-        double width = coded * (frame.PixelAspectRatio > 0 ? frame.PixelAspectRatio : 1.0);
+        double width = coded * (applyPixelAspect && frame.PixelAspectRatio > 0 ? frame.PixelAspectRatio : 1.0);
         return frame.Rotation is 90 or 270 ? new Size(rows, width) : new Size(width, rows);
     }
 
@@ -559,24 +559,18 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         if (!VideoFrameCapabilities.IsExternalTextureCurrent(frame))
             return;
 
-        TimeSpan time = Math.Abs(frame.Pts) <= MaximumFrameSeconds ? TimeSpan.FromSeconds(frame.Pts) : TimeSpan.Zero;
         VideoFrame? previous;
-        VideoDeinterlaceHistory? previousHistory = null;
+        VideoDeinterlaceHistory? previousHistory;
+        VideoFrame[]? discarded;
         lock (frameSync)
         {
-            previous = currentFrame;
-            currentFrame = frame.AddRef();
-            currentFrameTime = time;
-            frameSequence++;
-            if (!frame.FieldOrder.IsInterlaced())
-            {
-                previousHistory = deinterlaceHistory;
-                deinterlaceHistory = null;
-            }
+            ShowFrameLocked(frame.AddRef(), out previous, out previousHistory);
+            discarded = TakeQueuedFramesLocked();
         }
 
         previous?.Release();
         previousHistory?.Release();
+        ReleaseDiscarded(discarded);
         RequestRedraw();
     }
 
@@ -584,6 +578,7 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
     {
         VideoFrame? previous;
         VideoDeinterlaceHistory? previousHistory;
+        VideoFrame[]? discarded;
         lock (frameSync)
         {
             previous = currentFrame;
@@ -591,12 +586,40 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
             currentFrameTime = default;
             previousHistory = deinterlaceHistory;
             deinterlaceHistory = null;
+            shownShape = null;
+            discarded = TakeQueuedFramesLocked();
         }
 
         drawn.Pulse();
         previous?.Release();
         previousHistory?.Release();
+        ReleaseDiscarded(discarded);
         RequestRedraw();
+    }
+
+    /// <summary>Makes <paramref name="frame"/>, whose reference the view takes over, the one on screen.</summary>
+    /// <returns>Whether anything the UI thread derives from the frame changed.</returns>
+    private bool ShowFrameLocked(VideoFrame frame, out VideoFrame? previous, out VideoDeinterlaceHistory? previousHistory)
+    {
+        previous = currentFrame;
+        currentFrame = frame;
+        currentFrameTime = Math.Abs(frame.Pts) <= MaximumFrameSeconds ? TimeSpan.FromSeconds(frame.Pts) : TimeSpan.Zero;
+        frameSequence++;
+        previousHistory = null;
+        if (!frame.FieldOrder.IsInterlaced())
+        {
+            previousHistory = deinterlaceHistory;
+            deinterlaceHistory = null;
+        }
+
+        if (!RenderThreadPresentation)
+            return false;
+
+        FrameShape shape = FrameShape.Of(frame);
+        if (shownShape == shape)
+            return false;
+        shownShape = shape;
+        return true;
     }
 
     bool IVideoDrawFeedback.IsDrawPending
@@ -621,6 +644,12 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         IBrush? background = Background;
         if (background is not null)
             context.FillRectangle(background, bounds);
+
+        if (presenterVisual is { } presenter)
+        {
+            RenderWithPresenter(context, bounds, presenter);
+            return;
+        }
 
         // Filling crops the picture at the control's edges, which also keeps the pipeline's work to what shows.
         using DrawingContext.PushedState clip = Stretch == Stretch.UniformToFill ? context.PushClip(bounds) : default;
@@ -651,6 +680,7 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         // Without a picture the subtitles still have to land somewhere, so they use the whole control.
         Rect destination = bounds;
         SKSize storage = default;
+        SKSize scriptStorage = default;
 
         if (frame is not null)
         {
@@ -678,9 +708,12 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
                         outputWidth,
                         outputHeight);
 
-                // VSFilter measured \frx, \fry and \blur in video pixels, not script pixels.
+                // VSFilter measured \frx, \fry and \blur in video pixels, not script pixels, and
+                // stretched text along with non-square pixels.
                 Size natural = NaturalSize(frame);
                 storage = new SKSize((float)natural.Width, (float)natural.Height);
+                Size coded = NaturalSize(frame, applyPixelAspect: false);
+                scriptStorage = new SKSize((float)coded.Width, (float)coded.Height);
 
                 // The operation takes over the reference and releases it once the render thread is done.
                 context.Custom(new VideoDrawOperation(
@@ -700,7 +733,8 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
                     frameSequence: sequence,
                     compositor: ElementComposition.GetElementVisual(this)?.Compositor,
                     toneMapping: ToneMapping,
-                    toneMappingOutputChanged: IsHdrContent ? ReportAutomaticToneMapping : null));
+                    toneMappingOutputChanged: IsHdrContent ? ReportAutomaticToneMapping : null,
+                    captureArea: destination));
             }
             else
             {
@@ -730,7 +764,7 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
                 time,
                 bounds,
                 subtitles.IsPlainText ? destination.Intersect(bounds) : destination,
-                storage,
+                scriptStorage,
                 SubtitleBrightnessMode,
                 outputLuminance));
         }
@@ -935,7 +969,9 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         return frame.Width == width && frame.Height == height;
     }
 
-    private Rect ComputeDestination(VideoFrame frame, Rect bounds)
+    private Rect ComputeDestination(VideoFrame frame, Rect bounds) => ComputeDestination(frame, bounds, Stretch);
+
+    private static Rect ComputeDestination(VideoFrame frame, Rect bounds, Stretch stretch)
     {
         Size natural = NaturalSize(frame);
         double width = natural.Width;
@@ -943,7 +979,7 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
 
         double scaleX;
         double scaleY;
-        switch (Stretch)
+        switch (stretch)
         {
             case Stretch.Fill:
                 scaleX = bounds.Width / width;
@@ -974,6 +1010,9 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
 
     private void RequestRedraw()
     {
+        if (presenterAttached)
+            RequestPresenterRedraw();
+
         // Coalesce: the presentation thread can produce several frames before the compositor picks
         // one up, and posting an invalidation for each would only grow the dispatcher queue.
         if (Interlocked.Exchange(ref invalidationPending, 1) == 1)
@@ -1090,6 +1129,7 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         for (int i = chapters.Count; i < current.Count; i++)
             chapters.Add(current[i]);
 
+        hasChapters = chapters.Count != 0;
         if (chapters.Count == 0)
             SetSelectedChapter(null);
         else
@@ -1225,9 +1265,11 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         VideoSurfaceTransfers.Bt709PreferenceChanged += RequestRedraw;
 
         // Some decoders can only hand over their output on the thread that owns the rendering
-        // context, and this is the earliest point at which that thread can be reached.
+        // context, and this is the earliest point at which that thread can be reached. The
+        // presenter reaches it as well, and takes the element's child visual slot.
         PrepareRenderTarget();
-        RenderThreadScheduler.Attach(this);
+        if (!AttachPresenter())
+            RenderThreadScheduler.Attach(this);
     }
 
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
@@ -1243,6 +1285,7 @@ public class VideoView : Control, IVideoSink, IVideoDrawFeedback
         }
         history?.Release();
 
+        DetachPresenter();
         RenderThreadScheduler.Detach(this);
         captureRedrawTimer?.Stop();
 

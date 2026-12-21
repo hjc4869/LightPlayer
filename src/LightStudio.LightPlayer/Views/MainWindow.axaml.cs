@@ -168,7 +168,8 @@ public partial class MainWindow : Window
     // level: that composes its own approximation of the material, in the client area only, which no
     // caption can ever match. The real material is set by the platform hook once the window has a
     // native handle. Dropped altogether when the preference is off, leaving the classic opaque
-    // window untouched.
+    // window untouched, and in full screen, where nothing shows behind the window and an opaque
+    // presentation is cheaper for the compositor.
     private void ApplyBackdrop()
     {
         if (themeService is not { IsMicaSupported: true } service)
@@ -176,7 +177,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (service.IsMicaEnabled)
+        if (service.IsMicaEnabled && WindowState != WindowState.FullScreen)
         {
             Background = Brushes.Transparent;
 
@@ -258,6 +259,7 @@ public partial class MainWindow : Window
         {
             UpdateWindowControls();
             ApplyToolbarTitleBar();
+            ApplyBackdrop();
         }
     }
 

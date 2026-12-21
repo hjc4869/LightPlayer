@@ -1629,6 +1629,12 @@
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve">
     <value>Subtitle track</value>
   </data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve">
+    <value>Loading subtitles...</value>
+  </data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve">
+    <value>Skip</value>
+  </data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve">
     <value>Font size</value>
   </data>
@@ -2053,6 +2059,9 @@
   </data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve">
     <value>Refreshing</value>
+  </data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve">
+    <value>Saving</value>
   </data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve">
     <value>Remove remote library</value>
@@ -2601,5 +2610,20 @@
   </data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve">
     <value>Remove</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve">
+    <value>Keep running in the background</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve">
+    <value>Music keeps playing after the window is closed, and the app stays in the menu bar.</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve">
+    <value>Music keeps playing after the window is closed, and the app stays in the system tray.</value>
+  </data>
+  <data name="TrayIcon_Open" xml:space="preserve">
+    <value>Open Light Media Center</value>
+  </data>
+  <data name="TrayIcon_Quit" xml:space="preserve">
+    <value>Quit Light Media Center</value>
   </data>
 </root>

@@ -1,3 +1,4 @@
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
@@ -9,7 +10,7 @@ using LightMediaRenderer.Avalonia.Rendering;
 namespace LightMediaRenderer.Avalonia.Controls;
 
 /// <summary>
-/// An invisible control that asks the graphics backend, as the shell first draws, whether it can
+/// An invisible control that asks the graphics backend, as its window first draws, whether it can
 /// import decoder surfaces, and draws again whenever a decoder retires a surface pool so the
 /// imports of it are released.
 /// </summary>
@@ -19,12 +20,14 @@ namespace LightMediaRenderer.Avalonia.Controls;
 /// <see cref="VideoView"/> asks the same question while it is empty, but it only exists once the
 /// player page is on screen, which is the same moment the decoder for that file opens -- the first
 /// video of a session would lose the race and be decoded to readback. Living in the shell instead
-/// means the question is settled while the library is still being looked at.
+/// means the question is settled while the library is still being looked at; a window that plays
+/// as soon as it opens awaits <see cref="Evaluation"/> first.
 /// </remarks>
 public sealed class VideoSurfaceProbe : Control
 {
     // Bounded, since a raster backend never has a GPU context to wait for.
     private const int MaximumEvaluationDraws = 120;
+    private readonly TaskCompletionSource evaluation = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int evaluationDraws;
 
     public VideoSurfaceProbe()
@@ -36,9 +39,17 @@ public sealed class VideoSurfaceProbe : Control
         IsHitTestVisible = false;
     }
 
+    /// <summary>
+    /// Completes once the backend has been evaluated, or once this probe stops asking without an
+    /// answer, so a decoder opened afterwards does not open ahead of it.
+    /// </summary>
+    public Task Evaluation => evaluation.Task;
+
     public override void Render(DrawingContext context)
     {
         bool evaluated = VideoSurfaceImport.IsEvaluated;
+        if (evaluated)
+            evaluation.TrySetResult();
         if (evaluated && !VideoFrameCapabilities.HasRetiredSurfacePools)
             return;
 
@@ -50,8 +61,12 @@ public sealed class VideoSurfaceProbe : Control
 
         // The first draws of a window can be composited without a GPU context, which answers
         // nothing; keep asking for a while until one of them does.
-        if (!evaluated && ++evaluationDraws < MaximumEvaluationDraws)
+        if (evaluated)
+            return;
+        if (++evaluationDraws < MaximumEvaluationDraws)
             Dispatcher.UIThread.Post(InvalidateVisual, DispatcherPriority.Background);
+        else
+            evaluation.TrySetResult();
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)

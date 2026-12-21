@@ -785,6 +785,7 @@
                 options = {
                     text: text(link ? 'placeholderWaiting' : endMessages[lastEnd] ?? 'messageError'),
                     actionLabel: text('controlRedirect'),
+                    actionIcon: true,
                     onAction: () => requestLink(relay, true),
                     secondaryLabel: text('controlReturn'),
                     onSecondary: () => returnToBrowser(),

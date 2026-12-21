@@ -20,7 +20,7 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
     private readonly object gate = new();
     private readonly IAppSettingsStore settings;
     private readonly Func<bool>? isIndexing;
-    private readonly string filePath;
+    private readonly QueuedFileWriter writer;
     private readonly List<DevicePlaybackHistoryEntry> entries;
 
     public DevicePlaybackHistoryService(
@@ -30,8 +30,9 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
     {
         this.settings = settings;
         this.isIndexing = isIndexing;
-        this.filePath = filePath ?? Path.Combine(AppPaths.DataDirectory, "playback-history.json");
-        entries = Load(this.filePath);
+        filePath ??= Path.Combine(AppPaths.DataDirectory, "playback-history.json");
+        writer = QueuedFileWriter.For(filePath);
+        entries = Load(filePath);
     }
 
     public event EventHandler<MusicPlaybackItemModel>? NewEntryAdded;
@@ -102,13 +103,15 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
     {
         try
         {
-            if (!File.Exists(path))
+            // A version still queued for writing is newer than the file.
+            var json = QueuedFileWriter.For(path).Unwritten ?? (File.Exists(path) ? File.ReadAllText(path) : null);
+            if (json is null)
             {
                 return [];
             }
 
             var persisted = JsonSerializer.Deserialize(
-                File.ReadAllText(path),
+                json,
                 DevicePlaybackHistoryJsonContext.Default.PersistedDevicePlaybackHistory);
             return persisted?.SchemaVersion == SchemaVersion
                 ? persisted.Entries
@@ -127,24 +130,14 @@ public sealed class DevicePlaybackHistoryService : IPlaybackHistoryService
 
     private void SaveLocked()
     {
-        try
+        var persisted = new PersistedDevicePlaybackHistory
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
-            var persisted = new PersistedDevicePlaybackHistory
-            {
-                SchemaVersion = SchemaVersion,
-                Entries = entries,
-            };
-            AtomicFile.WriteAllText(
-                filePath,
-                JsonSerializer.Serialize(
-                    persisted,
-                    DevicePlaybackHistoryJsonContext.Default.PersistedDevicePlaybackHistory));
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            AppLog.Warning("PlaybackHistory", $"Could not save playback history at {filePath}.", exception);
-        }
+            SchemaVersion = SchemaVersion,
+            Entries = entries,
+        };
+        _ = writer.WriteAsync(JsonSerializer.Serialize(
+            persisted,
+            DevicePlaybackHistoryJsonContext.Default.PersistedDevicePlaybackHistory));
     }
 
     private static DevicePlaybackHistoryEntry FromModel(

@@ -187,7 +187,7 @@ internal static class PhotoSearchTileFactory
             tile.OpenFolderCommand = new RelayCommand(() => folder(photo));
         tile.PreviewLoader = async (model, token) =>
         {
-            var bitmap = photo.IsLocal
+            var bitmap = photo.Source == LibrarySourceId.Local
                 ? await services.Photos.GetThumbnailAsync(photo.Path, token).ConfigureAwait(false)
                 : await services.Previews.GetPreviewAsync(photo.Media, token).ConfigureAwait(false);
             if (bitmap is not null)

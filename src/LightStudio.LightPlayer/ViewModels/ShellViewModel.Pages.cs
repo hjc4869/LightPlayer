@@ -89,7 +89,7 @@ public partial class ShellViewModel
             request,
             new PhotoViewerCallbacks
             {
-                LoadPreview = (media, token) => media.SourceId.IsLocal
+                LoadPreview = (media, token) => media.SourceId == LibrarySourceId.Local
                     ? photoFolderService.GetThumbnailAsync(media.Path, token)
                     : videoPreviewService?.GetPreviewAsync(media, token) ?? Task.FromResult<IImage?>(null),
                 Close = NavigateBack,

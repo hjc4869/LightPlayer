@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using LightMediaRenderer.Avalonia.Pipeline;
 using LightStudio.FfmpegShim.Demuxing;
@@ -23,7 +25,19 @@ public sealed partial class VideoPlayerPageViewModel
     /// </summary>
     private static string? preferredSubtitleName;
 
+    /// <summary>How long a subtitle read runs before the page says it is under way.</summary>
+    private static readonly TimeSpan SubtitleLoadingDelay = TimeSpan.FromSeconds(0.3);
+
     private SubtitleTrack? hiddenSubtitleTrack;
+
+    /// <summary>The read of the subtitle selected last, which the subtitle menu can cancel.</summary>
+    private SubtitleLoad? subtitleLoad;
+
+    /// <summary>The subtitle last put on screen, which canceling a read goes back to.</summary>
+    private SubtitleTrack? shownSubtitleTrack;
+
+    /// <summary>Ends playback's wait for its subtitles: true starts playback, false gives way to another video.</summary>
+    private TaskCompletionSource<bool>? subtitleWait;
 
     private bool suppressTrackSync;
     private bool restoringTracks;
@@ -68,6 +82,21 @@ public sealed partial class VideoPlayerPageViewModel
 
     [ObservableProperty]
     private MediaChapter? selectedChapter;
+
+    /// <summary>Whether the subtitle menu says the selected subtitle is still being read.</summary>
+    [ObservableProperty]
+    private bool isSubtitleLoading;
+
+    /// <summary>Whether playback is held until the selected subtitle has been read.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsPlaybackBusy))]
+    private bool isWaitingForSubtitles;
+
+    private sealed record SubtitleLoad(
+        SubtitleTrack? Track,
+        bool IsUserChoice,
+        CancellationTokenSource Cancellation,
+        Task<bool> Completion);
 
     public bool HasSubtitles => SubtitleTracks.Count > 0;
 
@@ -252,7 +281,7 @@ public sealed partial class VideoPlayerPageViewModel
             return;
         }
 
-        Player.SelectSubtitleTrack(value);
+        LoadSubtitleTrack(value, isUserChoice: !restoringTracks);
 
         if (!restoringTracks && value is not null)
         {
@@ -260,6 +289,131 @@ public sealed partial class VideoPlayerPageViewModel
         }
 
         SaveSubtitleTrackPreference();
+    }
+
+    /// <summary>Selects the track in the player, giving up on the read of the one selected before.</summary>
+    private SubtitleLoad LoadSubtitleTrack(SubtitleTrack? track, bool isUserChoice)
+    {
+        DropSubtitleLoad();
+        var cancellation = new CancellationTokenSource();
+        var load = new SubtitleLoad(track, isUserChoice, cancellation,
+            Player.SelectSubtitleTrackAsync(track, cancellation.Token));
+        subtitleLoad = load;
+        _ = WatchSubtitleLoadAsync(load);
+        return load;
+    }
+
+    private void DropSubtitleLoad()
+    {
+        if (subtitleLoad is { } previous)
+        {
+            if (!previous.Completion.IsCompleted)
+            {
+                previous.Cancellation.Cancel();
+            }
+
+            previous.Cancellation.Dispose();
+        }
+
+        subtitleLoad = null;
+        IsSubtitleLoading = false;
+    }
+
+    /// <summary>Shows in the subtitle menu that a read is under way once it has run long enough to notice.</summary>
+    private async Task WatchSubtitleLoadAsync(SubtitleLoad load)
+    {
+        if (await Task.WhenAny(load.Completion, Task.Delay(SubtitleLoadingDelay)).ConfigureAwait(true) != load.Completion &&
+            ReferenceEquals(subtitleLoad, load))
+        {
+            IsSubtitleLoading = true;
+        }
+
+        var shown = false;
+        try
+        {
+            shown = await load.Completion.ConfigureAwait(true);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            ErrorMessage = AppErrorReporter.LogAndGetMessage("Video.Subtitles", "Could not select subtitles.", exception);
+        }
+
+        if (!ReferenceEquals(subtitleLoad, load))
+        {
+            return;
+        }
+
+        IsSubtitleLoading = false;
+        if (shown)
+        {
+            shownSubtitleTrack = load.Track;
+        }
+    }
+
+    /// <summary>Gives up on the subtitle being read and goes back to the one shown before it.</summary>
+    private void CancelSubtitleLoad()
+    {
+        if (subtitleLoad is not { Completion.IsCompleted: false } load)
+        {
+            return;
+        }
+
+        var previous = shownSubtitleTrack is { } shown && SubtitleTracks.Contains(shown) ? shown : null;
+        load.Cancellation.Cancel();
+        IsSubtitleLoading = false;
+
+        // Going back is remembered only when the canceled subtitle was the user's own choice.
+        var wasRestoring = restoringTracks;
+        restoringTracks = !load.IsUserChoice;
+        try
+        {
+            SelectedSubtitleTrack = previous;
+        }
+        finally
+        {
+            restoringTracks = wasRestoring;
+        }
+    }
+
+    /// <summary>
+    /// Holds playback until the selected subtitle has been read, so the video starts with it on
+    /// screen. A read that fails or is canceled lets playback start without it, and skipping leaves
+    /// the read going on behind playback. Returns false when another video was opened meanwhile.
+    /// </summary>
+    private async Task<bool> WaitForSubtitlesAsync()
+    {
+        if (SelectedSubtitleTrack is not { } track)
+        {
+            return true;
+        }
+
+        // The player may already be reading the track it picked when it opened the video.
+        var load = subtitleLoad is { } current && ReferenceEquals(current.Track, track) &&
+            !current.Cancellation.IsCancellationRequested
+                ? current
+                : LoadSubtitleTrack(track, isUserChoice: false);
+        var ended = new TaskCompletionSource<bool>();
+        subtitleWait = ended;
+        try
+        {
+            // Failures are reported where the read is watched.
+            Task waiting = Task.WhenAny(load.Completion, ended.Task);
+            if (await Task.WhenAny(waiting, Task.Delay(SubtitleLoadingDelay)).ConfigureAwait(true) != waiting)
+            {
+                IsWaitingForSubtitles = true;
+            }
+
+            await waiting.ConfigureAwait(true);
+            return !ended.Task.IsCompleted || ended.Task.Result;
+        }
+        finally
+        {
+            subtitleWait = null;
+            IsWaitingForSubtitles = false;
+        }
     }
 
     private void SyncSubtitleOption()
@@ -336,7 +490,10 @@ public sealed partial class VideoPlayerPageViewModel
             return;
         }
 
-        SelectedSubtitleTrack = hiddenSubtitleTrack ?? SubtitleTracks.FirstOrDefault();
+        // The remembered track may belong to a video that is no longer open.
+        SelectedSubtitleTrack = hiddenSubtitleTrack is { } hidden && SubtitleTracks.Contains(hidden)
+            ? hidden
+            : SubtitleTracks.FirstOrDefault();
     }
 
     private void RefreshTracks()

@@ -221,7 +221,10 @@
             } else {
                 const step = () => {
                     place();
-                    loop = { frame: requestAnimationFrame(step) };
+                    // Placing hides the control and stops the loop once the video left the document.
+                    if (video) {
+                        loop = { frame: requestAnimationFrame(step) };
+                    }
                 };
                 step();
             }
@@ -255,8 +258,8 @@
             actionHandler = options.onAction ?? null;
             action.textContent = options.actionLabel ?? '';
             css(action, { display: options.actionLabel ? 'inline-block' : 'none' });
-            // A compact control is the icon alone, with its label as the tooltip.
-            const compact = !!options.compact;
+            // An offer is the icon alone, with its label as the tooltip.
+            const compact = mode === 'offer';
             css(label, { display: compact ? 'none' : 'inline' });
             css(bar, {
                 padding: compact ? '8px' : '6px 12px',
@@ -300,12 +303,10 @@
                 scheduleHide();
                 return;
             }
-            if (classification === 'file' || classification === 'manifest') {
-                render(target, { mode: 'offer', label: text('controlRedirect'), onBar: handlers.onRedirect });
-            } else if (classification === 'mediaSource' || classification === 'ready') {
-                // A video only the page can play gets the icon alone; one kept ready switches without a reload.
-                const offerLabel = text(classification === 'ready' ? 'controlRedirect' : 'controlArm');
-                render(target, { mode: 'offer', label: offerLabel, onBar: handlers.onRedirect, compact: true });
+            if (classification === 'file' || classification === 'manifest' || classification === 'ready' || classification === 'mediaSource') {
+                // A video only the page can play is sent after a reload; one kept ready switches without one.
+                const offerLabel = text(classification === 'mediaSource' ? 'controlArm' : 'controlRedirect');
+                render(target, { mode: 'offer', label: offerLabel, onBar: handlers.onRedirect });
             } else {
                 if (video === target) {
                     hide();

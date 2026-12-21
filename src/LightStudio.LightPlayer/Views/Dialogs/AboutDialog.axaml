@@ -37,7 +37,7 @@
                 IsVisible="False" />
             <Button x:Name="ResetIndexDatabaseButton"
                     Content="{Binding About_ResetIndexDatabase, Source={x:Static strings:LocalizedStrings.Instance}}" />
-            <Button x:Name="OkButton" Content="{Binding Common_OK, Source={x:Static strings:LocalizedStrings.Instance}}" IsDefault="True" />
+            <Button x:Name="OkButton" Content="{Binding Common_OK, Source={x:Static strings:LocalizedStrings.Instance}}" IsDefault="True" IsCancel="True" />
         </WrapPanel>
     </StackPanel>
 </Window>

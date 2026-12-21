@@ -73,7 +73,7 @@ internal sealed class SubtitleFontCache : IDisposable
     {
         // Skia scales horizontally after sizing, so vertical scale goes into the size and the
         // horizontal scale becomes their ratio. Both end up exact unless quantized.
-        float height = (float)Math.Max(1.0, emSize * scaleY);
+        float height = (float)Math.Max(0, emSize * scaleY);
         float horizontal = scaleY > 0 ? (float)(scaleX / scaleY) : 1f;
         float skew = italic && font.SyntheticItalic ? -0.25f : 0f;
         if (quantize)

@@ -1063,15 +1063,15 @@ public sealed partial class HomePageViewModel : PageViewModelBase, IDisposable, 
     }
 
     /// <summary>
-    /// A picture's thumbnail: decoded here when the picture is on this device, and asked of the
-    /// server otherwise, since pulling a whole remote picture over just to shrink it would cost far
-    /// more than the tile is worth.
+    /// A picture's thumbnail: decoded here when the picture is a file on this device, and asked of
+    /// the system library or server otherwise, since pulling a whole remote picture over just to
+    /// shrink it would cost far more than the tile is worth.
     /// </summary>
     private Task<IImage?> PhotoThumbnailAsync(
         LibrarySourceId sourceId,
         string path,
         CancellationToken cancellationToken) =>
-        sourceId.IsLocal
+        sourceId == LibrarySourceId.Local
             ? media!.Photos.GetThumbnailAsync(path, cancellationToken)
             : media!.Previews.GetPreviewAsync(new MediaReference(sourceId, path), cancellationToken);
 

@@ -79,6 +79,10 @@ public static class LrcParser
 
                 times.Add(time);
                 pos = close + 1;
+                while (pos < line.Length && char.IsWhiteSpace(line[pos]))
+                {
+                    pos++;
+                }
             }
 
             var content = RemoveWordTimes(line.Substring(pos));

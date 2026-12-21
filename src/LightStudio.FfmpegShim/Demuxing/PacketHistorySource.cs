@@ -114,11 +114,13 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
             return false;
 
         double target = Math.Max(0, positionSeconds);
-        UpdatePlaybackPosition(target);
         lock (sync)
         {
             if (TrySeekWithinHistoryLocked(target))
+            {
+                UpdatePlaybackPosition(target);
                 return true;
+            }
         }
 
         if (!source.Seek(target))
@@ -130,6 +132,7 @@ public sealed partial class PacketHistorySource : IBufferedPacketSource
             UpdateHistoryStartLocked();
         }
 
+        UpdatePlaybackPosition(target);
         Volatile.Write(ref bufferedSeconds, MediaTime.NoTimestamp);
         return true;
     }

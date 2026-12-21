@@ -89,6 +89,9 @@
         <Setter Property="Background" Value="{DynamicResource AppAccentBrush}" />
         <Setter Property="Opacity" Value="0.9" />
     </Style>
+    <Style Selector="Button.accent:disabled /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="Background" Value="{DynamicResource AccentButtonBackgroundDisabled}" />
+    </Style>
 
     <!-- Accent button sized like a plain one, for inline actions that sit beside them. -->
     <Style Selector="Button.accent.compact">
@@ -206,13 +209,13 @@
     </Style>
 
     <!--
-        Indeterminate circular spinner used by the navigation-rail scan indicator. A single arc
-        (drawn as a stroke with a large dash gap) spins continuously by animating a RotateTransform
-        around its center. Avalonia has no animator for the composite RenderTransform property, so
-        the angle is animated via the RotateTransform.Angle keyframe target. The host row toggles
-        visibility. The animation is applied separately through the active class because Avalonia
-        keeps style animations ticking when a control is hidden, which is especially costly on
-        Wayland.
+        Indeterminate circular spinner drawn by LoadingSpinner. A single arc (drawn as a stroke with
+        a large dash gap) spins continuously by animating a RotateTransform around its center.
+        Avalonia has no animator for the composite RenderTransform property, so the angle is animated
+        via the RotateTransform.Angle keyframe target. The animation is applied separately through
+        the chromeVisible class, which LoadingSpinner sets only while it and its ancestors are shown
+        and in view, because Avalonia keeps style animations ticking when a control is hidden, which
+        is especially costly on Wayland.
     -->
     <Style Selector="Ellipse.spinner">
         <Setter Property="Width" Value="18" />

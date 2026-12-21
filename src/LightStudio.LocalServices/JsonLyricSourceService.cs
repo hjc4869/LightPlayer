@@ -176,25 +176,22 @@ public sealed class JsonLyricSourceService : ILyricSourceService
     {
         var safeTitle = title ?? string.Empty;
         var safeArtist = artist ?? string.Empty;
-        var results = new List<ExternalLrcInfo>();
         using var engineSet = await Task.Run(AcquireEngines).ConfigureAwait(false);
-        var failures = new List<Exception>();
-        foreach (var engine in engineSet.Sources.Values)
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Sources are queried at once; every lookup finishes before the engines are released.
+        (ExternalLrcInfo[] Results, Exception? Failure)[] outcomes;
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                results.AddRange(await engine.LookupLrcAsync(safeTitle, safeArtist, cancellationToken));
-            }
-            catch (Exception) when (cancellationToken.IsCancellationRequested)
-            {
-                throw new OperationCanceledException(cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                failures.Add(SourceFailure(engine.Name, ex));
-            }
+            outcomes = await Task.WhenAll(engineSet.Sources.Values.Select(LookupOneAsync)).ConfigureAwait(false);
         }
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        var results = outcomes.SelectMany(outcome => outcome.Results).ToList();
+        var failures = outcomes.Where(outcome => outcome.Failure is not null).Select(outcome => outcome.Failure!).ToList();
 
         // A failing source only fails the lookup when no other source found anything.
         if (results.Count == 0 && failures.Count + engineSet.Failures.Count > 0)
@@ -210,6 +207,18 @@ public sealed class JsonLyricSourceService : ILyricSourceService
 
         results.Sort(new SimilarityComparer(safeTitle, safeArtist));
         return results;
+
+        async Task<(ExternalLrcInfo[] Results, Exception? Failure)> LookupOneAsync(IJsDownloadSource engine)
+        {
+            try
+            {
+                return (await engine.LookupLrcAsync(safeTitle, safeArtist, cancellationToken), null);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                return ([], SourceFailure(engine.Name, ex));
+            }
+        }
     }
 
     public async Task<LyricDownload?> DownloadAsync(

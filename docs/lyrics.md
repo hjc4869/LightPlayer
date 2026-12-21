@@ -8,8 +8,9 @@ to provide text and links for source-selection interfaces. See
 [`lrclib.js`](../src/LightStudio.LightPlayer/Resource/lrclib.js) for the bundled
 implementation.
 
-Scripts are trusted code. Browser scripts execute in the page's JavaScript
-environment with access to its origin's resources. Only install extensions from
+Scripts are trusted code. The web client runs each source in a worker of its own
+with an opaque origin, so a script there cannot reach the app's storage, cookies,
+or page; on the installed heads it runs inside the app. Only install extensions from
 sources you trust. Each source keeps its own function scope and state between calls.
 
 ## Interface
@@ -73,17 +74,18 @@ Both functions may return values directly or through an async `Promise`.
 A function that returns nothing reports no candidates or no lyrics, as does
 `getSourceInfo` for no source information.
 Calls for one source are serialized, receive an `AbortSignal`, and
-have a 120-second promise timeout. On installed heads, script execution for a
-call, including synchronous loops, also stops when the call is canceled or after
-120 seconds. Pass the signal to `fetch` so canceled lookups also stop their
-network requests. Browser timeouts cannot interrupt synchronous JavaScript that
-blocks the page's event loop.
+have a 120-second timeout. Script execution for a call, including synchronous
+loops, stops when the call is canceled or times out. On installed heads, pass the
+signal to `fetch` so canceled lookups also stop their network requests. The web
+client stops such a call by terminating the source's worker, which also ends its
+requests, and starts the script again with fresh state for the next call.
 
 ## Runtime APIs
 
 Use standard JavaScript and web APIs. Jint enables its web APIs and `fetch`
-support with a 120-second HTTP timeout. The web client uses the page's native
-APIs, including `fetch`, `AbortController`, and promises.
+support with a 120-second HTTP timeout. The web client uses the native APIs of a
+dedicated worker, including `fetch`, `AbortController`, and promises; the DOM and
+the origin's storage are not available there.
 
 For example:
 
@@ -129,9 +131,15 @@ WebAssembly trimming. The browser dependency graph contains no Jint packages.
 is added or removed. Lookups and downloads already running keep the sources they
 started with, and replaced sources are disposed when the last of them finishes.
 
-The browser host evaluates trusted script content with `Function`. A custom
-Content Security Policy must permit this with `script-src 'unsafe-eval'`.
-The current hosting configuration does not set a Content Security Policy.
+The browser host adds a hidden `sandbox="allow-scripts"` frame to the page.
+The frame starts one worker per source from a `data:` URL, so the worker has an
+opaque origin in every browser, and the script is evaluated there with
+`Function`. The page and each worker exchange structured messages over a
+private `MessageChannel`. The page cannot wait for a worker synchronously, so
+the web head reads the `getSourceInfo` results of its bundled scripts at
+startup. A custom Content Security Policy must allow the frame's inline script,
+`data:` workers (`worker-src data:`), and `'unsafe-eval'`. The current hosting
+configuration does not set a Content Security Policy.
 
 ### HTTP Behavior Per Head
 
@@ -142,7 +150,7 @@ validation uses the platform trust facilities.
 | Head | Handler | What differs |
 | --- | --- | --- |
 | Desktop/Mobile, server, `lrctest` | `SocketsHttpHandler` | HTTP and HTTPS requests follow the host's network policy. |
-| Browser (WebAssembly) | Native browser `fetch` | Providers must allow cross-origin requests and any non-safelisted request headers. The browser controls forbidden headers and applies mixed-content, cookie, and credential policies. The browser head provisions `lrclib.js` alone. |
+| Browser (WebAssembly) | Native browser `fetch` in an opaque-origin worker | Requests carry `Origin: null` and no cookies, so providers must allow cross-origin requests from any origin (`Access-Control-Allow-Origin: *` or `null`) and any non-safelisted request headers. The browser controls forbidden headers and applies mixed-content, cookie, and credential policies. The browser head provisions `lrclib.js` alone. |
 
 The macOS and iOS HTTP paths use managed sockets rather than `NSURLSession`.
 Apple's [App Transport Security (ATS)](https://developer.apple.com/documentation/security/preventing-insecure-network-connections)

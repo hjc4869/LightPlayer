@@ -170,7 +170,9 @@ Settings > Playback > Video lists installed packages in priority order. Automati
 3. accepts the current physical scale window, and
 4. supports the input signal domain.
 
-The video-sheet settings menu can choose Automatic, Off, or any installed package. Manual choices include globally disabled and resolution-ineligible packages and are saved per video.
+With no enabled package, Automatic attaches no stage, which keeps device-side scaling available as if no package were installed.
+
+The video-sheet settings menu can choose Automatic, Off, or any installed package. Manual choices include globally disabled and resolution-ineligible packages and are saved per video. A saved choice naming a package that is no longer installed attaches no stage, so device-side scaling stays available.
 
 ## Testing
 

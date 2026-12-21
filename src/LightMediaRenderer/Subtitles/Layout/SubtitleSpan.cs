@@ -30,7 +30,8 @@ internal readonly struct SubtitleSpan
 
     public static SubtitleSpan FromDrawing(string commands, SpanStyle style) => new(commands, style, false, false, true);
 
-    public static SubtitleSpan LineBreak(bool hard) => new(string.Empty, null, true, hard, false);
+    /// <param name="style">The style in effect at the break, which sizes a line holding nothing else.</param>
+    public static SubtitleSpan LineBreak(bool hard, SpanStyle style) => new(string.Empty, style, true, hard, false);
 }
 
 /// <summary>The region an event is confined to, from <c>\clip</c> or <c>\iclip</c>.</summary>

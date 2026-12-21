@@ -19,6 +19,7 @@ using LightStudio.Logging;
 using LightStudio.MediaLibraryCore.Database;
 using LightStudio.MediaLibraryCore.Database.Entities;
 using LightStudio.MediaLibraryCore.IO;
+using LightStudio.MediaLibraryCore.Tools;
 
 namespace LightStudio.LocalServices.Photos;
 
@@ -253,6 +254,12 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
             var installedDirectory = ModelDirectory(modelId);
             if (!Directory.Exists(installedDirectory))
                 Directory.Move(staging, installedDirectory);
+            else
+            {
+                // A repeated import restores files that went missing from the installed copy.
+                foreach (var name in selected.Keys.Where(name => !File.Exists(Path.Combine(installedDirectory, name))))
+                    File.Move(Path.Combine(staging, name), Path.Combine(installedDirectory, name));
+            }
             var replacement = settings with
             {
                 Models = settings.Models.Where(existing => existing.Id != modelId).Append(installed).ToArray(),
@@ -530,17 +537,21 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
         {
             var indexDatabase = await GetDatabaseAsync(cancellationToken).ConfigureAwait(false);
             var roots = locations.GetVideoFolderPaths();
+            var excluded = PathExclusion.GetExcludedPath(platform);
             var systemPhotos = UseSystemPhotos
                 ? await nativeLibrary!.GetPhotosAsync(cancellationToken).ConfigureAwait(false) : null;
             var retainedRoots = settingsStore?.VideoFolderPaths ?? roots;
             await indexDatabase.RemoveOtherRootsAsync(nativeLibrary?.SupportsPhotosAndVideos == true
                 ? retainedRoots.Append(SystemPhotoRoot).ToArray() : retainedRoots, cancellationToken).ConfigureAwait(false);
             var visited = new HashSet<string>(StringComparer.Ordinal);
+            var indexedStates = await indexDatabase.GetIndexedFileStatesAsync(modelId, cancellationToken).ConfigureAwait(false);
             var run = Guid.NewGuid().ToString("N");
             var constrained = OperatingSystem.IsAndroid() || GC.GetGCMemoryInfo().TotalAvailableMemoryBytes < 8L * 1024 * 1024 * 1024;
             var workers = OperatingSystem.IsBrowser() ? 1 : Math.Clamp(Environment.ProcessorCount / 2, 1, constrained ? 2 : 8);
             var batchSize = constrained ? 2 : settings.Options.DeviceId == provider.DefaultDeviceId ? 4 : 8;
             var completedRoots = new List<string>();
+            var inaccessibleFolders = new List<string>();
+            var inaccessiblePhotos = new List<string>();
             var pending = new List<PreparedPhoto>(batchSize);
             var unchanged = new List<PhotoMetadata>(UnchangedBatchSize);
             using var pipelineCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -602,7 +613,8 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                 PreparedPhoto result;
                 try
                 {
-                    if (await indexDatabase.IsUnchangedAsync(file.Path, file.SizeInBytes, file.LastModifiedUtc, modelId, preparationToken).ConfigureAwait(false))
+                    if (indexedStates.TryGetValue(file.Path, out var state) && state.Size == file.SizeInBytes &&
+                        state.ModifiedTicks == file.LastModifiedUtc.Ticks)
                     {
                         result = new PreparedPhoto(metadata, null, null);
                     }
@@ -672,7 +684,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                 await preparation.ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 foreach (var root in completedRoots)
-                    await indexDatabase.RemoveMissingAsync(root, run, token).ConfigureAwait(false);
+                    await indexDatabase.RemoveMissingAsync(root, run, [.. inaccessibleFolders, .. inaccessiblePhotos], token).ConfigureAwait(false);
             }
             finally
             {
@@ -713,15 +725,15 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                     while (folders.TryPop(out var folder))
                     {
                         enumerationToken.ThrowIfCancellationRequested();
-                        if (!visited.Add(folder))
+                        if (!visited.Add(folder) || excluded.Any(path => folder.IsSubPathOf(path)))
                             continue;
                         IFile[] files;
                         try
                         {
                             if (!await platform.FolderExistsAsync(folder, enumerationToken).ConfigureAwait(false))
                                 throw new DirectoryNotFoundException(folder);
-                            files = await platform.ListFilesFullNameInPathAsync(folder).ConfigureAwait(false);
-                            foreach (var child in await platform.ListFoldersFullNameInPathAsync(folder).ConfigureAwait(false))
+                            files = await platform.ListFilesFullNameInPathAsync(folder, enumerationToken).ConfigureAwait(false);
+                            foreach (var child in await platform.ListFoldersFullNameInPathAsync(folder, enumerationToken).ConfigureAwait(false))
                             {
                                 if (Path.IsPathFullyQualified(child) && new DirectoryInfo(child).LinkTarget is not null)
                                     continue;
@@ -730,7 +742,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                         }
                         catch (Exception exception) when (FileAccessErrors.IsAccessDenied(exception))
                         {
-                            complete = false;
+                            inaccessibleFolders.Add(folder);
                             AppLog.Warning("PhotoIndex", $"Skipping inaccessible photo folder {folder}.", exception);
                             continue;
                         }
@@ -741,7 +753,8 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
                             AppLog.Warning("PhotoIndex", $"Could not enumerate photo folder {folder}.", exception);
                             continue;
                         }
-                        foreach (var file in files.Where(file => MediaContainerFormats.IsImage(file.Name)))
+                        foreach (var file in files.Where(file => MediaContainerFormats.IsImage(file.Name) &&
+                            !excluded.Any(path => file.Path.IsSubPathOf(path))))
                         {
                             Interlocked.Increment(ref discovered);
                             yield return (file, root);
@@ -837,6 +850,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
             {
                 if (FileAccessErrors.IsAccessDenied(exception))
                 {
+                    inaccessiblePhotos.Add(metadata.Path);
                     AppLog.Warning("PhotoIndex", $"Skipping inaccessible photo {metadata.Path}.", exception);
                     return;
                 }
@@ -1095,17 +1109,7 @@ public sealed class PhotoIndexService : IPhotoIndexService, IDisposable, IAsyncD
     private void SaveSettings(PhotoIndexSettings replacement)
     {
         Directory.CreateDirectory(dataDirectory);
-        var temporary = settingsPath + ".tmp";
-        try
-        {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(replacement, PhotoIndexJsonContext.Default.PhotoIndexSettings));
-            File.Move(temporary, settingsPath, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporary))
-                File.Delete(temporary);
-        }
+        AtomicFile.WriteAllText(settingsPath, JsonSerializer.Serialize(replacement, PhotoIndexJsonContext.Default.PhotoIndexSettings));
     }
 
     private void Update(Func<PhotoIndexStatus, PhotoIndexStatus> change)

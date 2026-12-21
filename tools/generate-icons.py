@@ -215,6 +215,9 @@ def generate_macos(renderer):
     icon = renderer.compose(MACOS, plate="squircle", shadow=True)
     write_icns(ROOT / "packaging" / "macos" / "AppIcon.icns",
                {size: renderer.render(icon, size) for size in sorted({size for _, size in ICNS_TYPES})})
+    # The menu bar draws its icon as a template image, from the alpha alone.
+    save(renderer.render(renderer.fit_mono(22 / 24), 96),
+         ROOT / "src" / "LightStudio.LightPlayer" / "Assets" / "tray-icon-template.png")
 
 
 def generate_ios(renderer):

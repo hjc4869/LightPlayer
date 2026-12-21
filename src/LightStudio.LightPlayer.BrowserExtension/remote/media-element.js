@@ -887,7 +887,10 @@
     reachEnd(events) {
       if (this.host.loop) {
         const seekable = this.seekableRanges();
-        events.push(() => this.seek(seekable.length ? seekable[0][0] : 0));
+        // The end can be reached again before this task runs; the first seek leaves it.
+        events.push(() => {
+          if (!this.seekingAny) this.seek(seekable.length ? seekable[0][0] : 0);
+        });
         return;
       }
       this.ended = true;

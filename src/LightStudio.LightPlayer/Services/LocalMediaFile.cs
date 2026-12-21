@@ -14,10 +14,11 @@ namespace LightStudio.LightPlayer.Services;
 /// before it can be handed the file.
 /// </summary>
 /// <remarks>
-/// An item on this device already has such a name -- a filesystem path, or on Android a content URI
-/// the platform layer resolves -- and is passed through untouched. One in a remote library exists
-/// only on its server, so it is written into the cache first; the copy is left there rather than
-/// deleted, because the app it is handed to reads it after this call has returned.
+/// An item on this device usually already has such a name -- a filesystem path, or on Android a
+/// content URI the platform layer resolves -- and is passed through untouched. One in a remote
+/// library exists only on its server, and a system photo library asset on Apple platforms has only
+/// the library's own identifier, so either is written into the cache first; the copy is left there
+/// rather than deleted, because the app it is handed to reads it after this call has returned.
 /// </remarks>
 internal static class LocalMediaFile
 {
@@ -28,7 +29,8 @@ internal static class LocalMediaFile
         IClientMediaResolver resolver,
         CancellationToken cancellationToken = default)
     {
-        if (media.SourceId.IsLocal)
+        if (media.SourceId == LibrarySourceId.Local ||
+            media.SourceId == LibrarySourceId.System && media.Path.StartsWith("content://", StringComparison.OrdinalIgnoreCase))
         {
             return media.Path;
         }

@@ -257,14 +257,23 @@ internal sealed class BrowserSourceSession : BrowserLinkSession
         previous.BufferedChanged -= OnBufferedChanged;
         next.BufferedChanged += OnBufferedChanged;
         AppendMediaSourceProvider? orphan;
+        bool ended;
         lock (sourceGate)
         {
             source = next;
             orphan = ReferenceEquals(untaken, previous) ? previous : null;
-            untaken = next;
+            // Once the session has ended, nothing takes the new provider.
+            ended = IsEnded;
+            untaken = ended ? null : next;
         }
 
         orphan?.Dispose();
+        if (ended)
+        {
+            next.Dispose();
+            return;
+        }
+
         AppLog.Information(LogCategory, $"#{Connection.Id} the new source has other kinds of tracks; playback opens again.");
         PostSourceChange(replaced: true);
     }

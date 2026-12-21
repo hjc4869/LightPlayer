@@ -46,6 +46,7 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
     private long openGeneration;
     private long resetGeneration;
     private int pendingSeeks;
+    private double seekTarget;
     private bool playing;
     private bool seeking;
     private bool previewReady;
@@ -154,6 +155,13 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
                 videoScheduler.Sink = value;
             if (previous is not null && !ReferenceEquals(previous, value))
                 previous.ClearVideo();
+
+            // A paused player presents nothing new, so the sink taking over starts from the frame on screen.
+            if (value is not null && !ReferenceEquals(previous, value) && videoScheduler?.AcquireLastPresentedFrame() is { } frame)
+            {
+                try { value.Present(frame); }
+                finally { frame.Release(); }
+            }
         }
     }
 
@@ -229,7 +237,7 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
             watchdog = PollAsync(opened, token);
             SetState(PlaybackState.Paused);
             PublishTracks();
-            opened.SelectSubtitleTrack(opened.SubtitleTracks.FirstOrDefault(track => track.IsDefault));
+            _ = opened.SelectSubtitleTrackAsync(opened.SubtitleTracks.FirstOrDefault(track => track.IsDefault));
         }
         catch
         {
@@ -290,9 +298,17 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
         playing = true;
         if (state == PlaybackState.EndOfStream)
         {
-            await SeekCoreAsync(TimeSpan.Zero);
+            // Playing again starts over, unless a seek still on its way already leaves the end.
+            await SeekCoreAsync(seekCancellation is null ? TimeSpan.Zero : TimeSpan.FromSeconds(seekTarget));
             if (!playing || disposed || !ReferenceEquals(session, current) || current.IsFaulted)
                 return;
+
+            // A source that could not be rewound stays at its end.
+            if (videoEnded || audioEnded)
+            {
+                playing = false;
+                return;
+            }
         }
         SetState(PlaybackState.Playing);
         await ResumePlaybackAsync();
@@ -356,12 +372,17 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
         seekCancellation?.Cancel();
         var request = CancellationTokenSource.CreateLinkedTokenSource(cancellation!.Token);
         seekCancellation = request;
+        seekTarget = target;
         pendingSeeks++;
         try
         {
             await seekGate.WaitAsync(request.Token);
             try { await current.SeekAsync(target, request.Token); }
             finally { seekGate.Release(); }
+
+            // Moving away from the end leaves it behind, so Play continues from the new position.
+            if (state == PlaybackState.EndOfStream && !playing && ReferenceEquals(session, current) && !videoEnded && !audioEnded)
+                SetState(PlaybackState.Paused);
         }
         finally
         {
@@ -479,7 +500,8 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
         return owner.VideoBufferBlockedByAudio ? 0 : int.MaxValue;
     }
 
-    private bool IsWaitingForAudioPlayback() => HasAudio && !audioEnded && audioRenderer?.IsWaitingForPlayback == true;
+    private bool IsWaitingForAudioPlayback() => HasAudio && !audioEnded && audioRenderer?.IsWaitingForPlayback == true &&
+        session?.AudioBlockedByVideo != true;
     private bool IsStarved() => HasVideo
         ? !videoEnded && (videoScheduler?.IsBuffering == true || IsWaitingForAudioPlayback())
         : HasAudio && !audioEnded && (session?.AudioFrames.Count ?? 0) == 0;
@@ -541,11 +563,11 @@ public sealed class MediaPlayer : IDisposable, IAsyncDisposable
         await script.CopyToAsync(bytes);
         return (await AddSubtitleFileAsync(path, bytes.ToArray()))[0];
     }
-    public void SelectSubtitleTrack(SubtitleTrack? track) => Observe(dispatcher.InvokeAsync(() =>
-    {
-        RequireSession().SelectSubtitleTrack(track);
-        return Task.CompletedTask;
-    }));
+    public void SelectSubtitleTrack(SubtitleTrack? track) => Observe(SelectSubtitleTrackAsync(track));
+
+    /// <inheritdoc cref="MediaDecodeSession.SelectSubtitleTrackAsync"/>
+    public Task<bool> SelectSubtitleTrackAsync(SubtitleTrack? track, CancellationToken cancellationToken = default) =>
+        dispatcher.InvokeAsync(() => RequireSession().SelectSubtitleTrackAsync(track, cancellationToken));
     private IMediaDecodeSession RequireSession() => session ?? throw new InvalidOperationException("No media is open.");
 
     public VideoFrame? CaptureFrame() => videoScheduler?.AcquireLastPresentedFrame();

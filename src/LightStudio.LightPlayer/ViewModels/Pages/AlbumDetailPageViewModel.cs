@@ -194,13 +194,13 @@ public sealed partial class AlbumDetailPageViewModel : SelectionPageViewModelBas
             AlbumTitle = LibrarySortKeys.Fallback(album.Title, Strings.Resources.Common_UnknownAlbum);
             ArtistName = LibrarySortKeys.Fallback(album.Artist, Strings.Resources.Common_UnknownArtist);
             artistQueryName = album.Artist ?? string.Empty;
-            artistExists = !string.IsNullOrWhiteSpace(artistQueryName);
 
             var files = await libraryQuery.GetAlbumTracksAsync(
                 identifier.SourceId,
                 album.Title,
                 album.ArtistForQuery,
                 albumGroupingKey: album.AlbumGroupingKey);
+            artistExists = LibraryItemReference.HasArtistPage(album, files.Select(file => file.Value));
             var rows = files
                 .Select(file => TrackRowFactory.CreateRow(file, commands.TrackActions, () => Tracks))
                 .OrderBy(row => row.DiscNumber)

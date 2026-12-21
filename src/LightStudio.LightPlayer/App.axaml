@@ -8,7 +8,8 @@
              <!-- "Default" ThemeVariant follows system theme variant. "Dark" or "Light" are other available options. -->
     <NativeMenu.Menu>
         <NativeMenu>
-            <NativeMenuItem Header="{x:Static strings:Resources.Common_About}" />
+            <NativeMenuItem Header="{Binding Common_About, Source={x:Static strings:LocalizedStrings.Instance}}"
+                            Click="OnAboutMenuClick" />
         </NativeMenu>
     </NativeMenu.Menu>
     <Application.DataTemplates>

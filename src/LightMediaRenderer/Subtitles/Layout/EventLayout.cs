@@ -31,6 +31,9 @@ internal sealed class LayoutRun : IDisposable
 
     public required float Width { get; init; }
 
+    /// <summary>Height of the run's own line box above the baseline.</summary>
+    public required float Ascent { get; init; }
+
     /// <summary>How far into its karaoke syllable this run starts; syllables can span runs.</summary>
     public float KaraokeOffset { get; set; }
 

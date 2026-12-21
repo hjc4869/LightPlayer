@@ -608,15 +608,15 @@ public sealed partial class MediaPageViewModel
         Items.Where(item => item.Photo is not null).Select(item => item.Photo!).ToList();
 
     /// <summary>
-    /// A picture's tile thumbnail: decoded here when the picture is on this device, and asked of the
-    /// server otherwise, since pulling a whole remote photo library over just to shrink it would
-    /// cost far more than the tiles are worth.
+    /// A picture's tile thumbnail: decoded here when the picture is a file on this device, and asked
+    /// of the system library or server otherwise, since pulling a whole remote photo library over
+    /// just to shrink it would cost far more than the tiles are worth.
     /// </summary>
     private Task<IImage?> PhotoThumbnailAsync(
         LibrarySourceId source,
         string path,
         CancellationToken cancellationToken) =>
-        source.IsLocal
+        source == LibrarySourceId.Local
             ? photos.GetThumbnailAsync(path, cancellationToken)
             : previews.GetPreviewAsync(new MediaReference(source, path), cancellationToken);
 
@@ -794,7 +794,7 @@ public sealed partial class MediaPageViewModel
         }
 
         var folderPhotos = photos.List(folder.SourceId, listing);
-        var count = listing.Entries.Count + folderPhotos.Count;
+        var count = listing.Entries.Count;
         if (!cancellationToken.IsCancellationRequested)
         {
             var subtitle = FormatItemCount(count);
@@ -1001,7 +1001,7 @@ public sealed partial class MediaPageViewModel
 
             foreach (var entry in listing.Entries)
             {
-                if (entry.Kind != VideoFolderEntryKind.Folder)
+                if (entry.Kind == VideoFolderEntryKind.Video)
                 {
                     yield return (listedPath, entry);
                 }

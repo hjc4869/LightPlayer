@@ -431,7 +431,9 @@ public static unsafe partial class FfmpegSubtitleReader
             for (uint i = 0; i < subtitle.num_rects; i++)
             {
                 AVSubtitleRect* rectangle = subtitle.rects[i];
-                if (rectangle == null || rectangle->type != AVSubtitleType.SUBTITLE_BITMAP)
+                // Damaged PGS display sets leave a rectangle empty instead of failing.
+                if (rectangle == null || rectangle->type != AVSubtitleType.SUBTITLE_BITMAP ||
+                    rectangle->w <= 0 || rectangle->h <= 0)
                     continue;
 
                 rectangles.Add(CopyBitmapRectangle(rectangle));
@@ -447,7 +449,7 @@ public static unsafe partial class FfmpegSubtitleReader
 
     private static BitmapSubtitleRectangle CopyBitmapRectangle(AVSubtitleRect* rectangle)
     {
-        if (rectangle->w <= 0 || rectangle->h <= 0 || rectangle->data[0] == null || rectangle->data[1] == null)
+        if (rectangle->data[0] == null || rectangle->data[1] == null)
             throw new InvalidDataException("FFmpeg returned an incomplete bitmap subtitle rectangle.");
 
         long pixelCount = checked((long)rectangle->w * rectangle->h);

@@ -449,7 +449,7 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
 
     private static readonly string[] PlayerPropertyNames =
     {
-        "PlaybackStatus", "LoopStatus", "Rate", "Shuffle", "Metadata", "Volume",
+        "PlaybackStatus", "Rate", "Metadata", "Volume",
         "Position", "MinimumRate", "MaximumRate", "CanGoNext", "CanGoPrevious",
         "CanPlay", "CanPause", "CanSeek", "CanControl",
     };
@@ -537,17 +537,11 @@ internal sealed class MprisSystemMediaControls : IPathMethodHandler, ISystemMedi
             case "PlaybackStatus":
                 writer.WriteVariantString(CurrentStatus());
                 return true;
-            case "LoopStatus":
-                writer.WriteVariantString("None");
-                return true;
             case "Rate":
             case "MinimumRate":
             case "MaximumRate":
             case "Volume":
                 writer.WriteVariantDouble(1.0);
-                return true;
-            case "Shuffle":
-                writer.WriteVariantBool(false);
                 return true;
             case "Metadata":
                 WriteMetadataVariant(ref writer);

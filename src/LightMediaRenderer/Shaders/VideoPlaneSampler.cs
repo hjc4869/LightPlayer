@@ -50,7 +50,8 @@ internal sealed class VideoPlaneSampler : IDisposable
         float[]? lumaTexel = null,
         float[]? chromaTexel = null,
         float[]? imageTexel = null,
-        bool texelByTexel = false)
+        bool texelByTexel = false,
+        float[]? imageBounds = null)
     {
         Variant = variant;
         this.images = images;
@@ -69,6 +70,7 @@ internal sealed class VideoPlaneSampler : IDisposable
         ChromaTexel = chromaTexel;
         ImageTexel = imageTexel;
         TexelByTexel = texelByTexel;
+        ImageBounds = imageBounds;
     }
 
     public VideoSourceVariant Variant { get; }
@@ -97,6 +99,9 @@ internal sealed class VideoPlaneSampler : IDisposable
 
     /// <summary>Where byte-pair pixels lie, for a packed image the shader interpolates itself.</summary>
     private float[]? ImageTexel { get; }
+
+    /// <summary>The first and last byte-pair pixel centers of a packed image.</summary>
+    private float[]? ImageBounds { get; }
 
     /// <summary>Whether byte-pair planes are read texel by texel rather than filtered by the sampler.</summary>
     private bool TexelByTexel { get; }
@@ -154,6 +159,7 @@ internal sealed class VideoPlaneSampler : IDisposable
         Add("lumaTexel", LumaTexel);
         Add("chromaTexel", ChromaTexel);
         Add("imageTexel", ImageTexel);
+        Add("imageBounds", ImageBounds);
 
         void Add(string name, float[]? values)
         {
@@ -211,7 +217,10 @@ internal sealed class VideoPlaneSampler : IDisposable
                     [VideoShaderChildren.Image] = shader,
                 },
                 premultipliedAlpha: image.AlphaType == SKAlphaType.Premul && colorModel == VideoExternalTextureColorModel.Rgb,
-                imageTexel: bytePairs && Filters(sampling) ? [1, 1, -origin.X, -origin.Y] : null);
+                imageTexel: bytePairs && Filters(sampling) ? [1, 1, -origin.X, -origin.Y] : null,
+                imageBounds: bytePairs
+                    ? [origin.X + 0.5f, origin.Y + 0.5f, origin.X + image.Width / 2 - 0.5f, origin.Y + image.Height - 0.5f]
+                    : null);
     }
 
     /// <summary>

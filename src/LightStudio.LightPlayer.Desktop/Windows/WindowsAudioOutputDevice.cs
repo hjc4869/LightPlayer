@@ -21,6 +21,10 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
     private static readonly TimeSpan DefaultBufferTarget = TimeSpan.FromMilliseconds(750);
     private const int GaplessHandoffTimeoutMilliseconds = 100;
 
+    // How long a position that stopped advancing keeps the time it was last seen moving at, before
+    // the stream is taken as stalled there.
+    private const double StalledPositionSeconds = 0.05;
+
     // Ignore session-volume notifications for a short window after the app pushes a value: they are
     // almost always the mixer echoing our own write. Genuine external changes arrive once quiet.
     private static readonly long VolumeEchoSuppressionTicks = (long)(Stopwatch.Frequency * 0.15);
@@ -33,6 +37,7 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
     private readonly int[] outputFormatCandidates;
     private readonly AudioTimelineMap timeline = new();
     private AudioPlayoutSnapshot playoutSnapshot = AudioPlayoutSnapshot.Empty;
+    private bool snapshotFromStep;
     private WaveFormat waveFormat;
     private int outputBitsPerSample;
     private byte[] readScratch = Array.Empty<byte>();
@@ -483,6 +488,19 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
             }
 
             Interlocked.Add(ref submittedBytes, written);
+
+            if (underrun > 0)
+            {
+                // A zero-byte read ends the WASAPI stream, so a starved read is padded with silence
+                // that the position math discounts like paused silence. Exclusive mode releases whole
+                // buffers and gets the full remainder; shared mode needs one frame only when nothing
+                // else was written.
+                var silenceFrames = settings.Exclusive ? frames - writtenFrames : writtenFrames == 0 ? 1 : 0;
+                var silenceBytes = silenceFrames * outputBlockAlign;
+                buffer.Slice(outputBytesWritten, silenceBytes).Clear();
+                Interlocked.Add(ref pausedSilenceFrames, silenceFrames);
+                outputBytesWritten += silenceBytes;
+            }
         }
 
         if (error is not null || underrun > 0)
@@ -742,7 +760,16 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
         }
 
         var player = builder.Build();
-        player.Init(this);
+        try
+        {
+            player.Init(this);
+        }
+        catch
+        {
+            player.Dispose();
+            throw;
+        }
+
         return player;
     }
 
@@ -816,19 +843,32 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
 
         var submitted = Interlocked.Read(ref submittedBytes);
         // Frames map one-to-one between the provider and the device (only bit depth and channel
-        // count are ever adapted), so the silence written while paused is discounted in frames.
+        // count are ever adapted), so the silence written while paused or starved is discounted in frames.
         var pausedSilenceBytes = Interlocked.Read(ref pausedSilenceFrames) * Format.BlockAlign;
         var playedBytes = TryGetDevicePlayedBytes(submitted + pausedSilenceBytes, out var devicePlayedBytes)
             ? devicePlayedBytes
             : (long)(Math.Max(0, currentOutput.GetPosition()) * ((double)Format.ByteRate / outputByteRate));
         var inputBytesAtPosition = Math.Max(0, playedBytes - pausedSilenceBytes);
         var candidate = Math.Min(submitted, outputPositionBaseByte + inputBytesAtPosition);
-        if (candidate > Interlocked.Read(ref renderedBytes))
+        var advanced = candidate > Interlocked.Read(ref renderedBytes);
+        if (advanced)
         {
             Interlocked.Exchange(ref renderedBytes, candidate);
         }
-        Volatile.Write(ref playoutSnapshot, new AudioPlayoutSnapshot(
-            PlayedMediaPosition, PlayedDuration, LightStudio.FfmpegShim.Core.MediaTime.Now));
+
+        // A coarse device position that has not moved since its last step keeps that step's time,
+        // which would otherwise pull the clock back until the next step.
+        var now = LightStudio.FfmpegShim.Core.MediaTime.Now;
+        var position = PlayedMediaPosition;
+        var previous = Volatile.Read(ref playoutSnapshot);
+        if (!advanced && snapshotFromStep && previous.Position == position &&
+            now - previous.ObservedAt < StalledPositionSeconds)
+        {
+            return;
+        }
+
+        snapshotFromStep = advanced;
+        Volatile.Write(ref playoutSnapshot, new AudioPlayoutSnapshot(position, PlayedDuration, now));
     }
 
     /// <summary>
@@ -926,7 +966,9 @@ internal sealed class WindowsAudioOutputDevice : IAudioOutputDevice, IWaveProvid
         {
             playbackThread.Post(() =>
             {
-                if (!ReferenceEquals(sender, output) || State != AudioOutputState.Playing)
+                // A paused stream keeps running, so it can lose its device too; it reopens without playing.
+                if (!ReferenceEquals(sender, output) ||
+                    State is not (AudioOutputState.Playing or AudioOutputState.Paused))
                 {
                     return;
                 }

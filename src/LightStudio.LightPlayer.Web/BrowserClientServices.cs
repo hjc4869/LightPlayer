@@ -14,6 +14,10 @@ namespace LightStudio.LightPlayer.Web;
 [SupportedOSPlatform("browser")]
 internal sealed class BrowserClientServices : ILocalServices, IPlaybackHistoryServiceFactory
 {
+    // Only lrclib is bundled here: netease answers no cross-origin request, so a page cannot
+    // reach it however the script is written. The user's own scripts are added from settings.
+    private static readonly string[] BundledLyricSources = ["lrclib"];
+
     private BrowserClientServices(IKeyValueStore state)
     {
         Settings = new KeyValueAppSettingsStore(state);
@@ -21,12 +25,10 @@ internal sealed class BrowserClientServices : ILocalServices, IPlaybackHistorySe
         Playlists = new KeyValuePlaylistService(state);
         VideoPlaylists = new KeyValuePlaylistService(state, PlaylistKind.Video);
 
-        // Only lrclib is bundled here: netease answers no cross-origin request, so a page cannot
-        // reach it however the script is written. The user's own scripts are added from settings.
         Scripts = new JsonLyricSourceService(
             static (content, name) => new BrowserJsDownloadSource(content, name),
             ScriptDirectory,
-            ["lrclib"]);
+            BundledLyricSources);
         Lyrics = new LyricsService(Scripts);
         PlaybackHistory = this;
 
@@ -44,9 +46,11 @@ internal sealed class BrowserClientServices : ILocalServices, IPlaybackHistorySe
     internal static async Task<BrowserClientServices> CreateAsync(IKeyValueStore state)
     {
         var services = new BrowserClientServices(state);
+        var lyricSourceInfo = BrowserJsDownloadSource.LoadBundledSourceInfoAsync(BundledLyricSources);
         await ApplicationServiceBase.App.ConfigureServicesAsync().ConfigureAwait(false);
         await services.Playlists.InitializeAsync().ConfigureAwait(false);
         await services.VideoPlaylists.InitializeAsync().ConfigureAwait(false);
+        await lyricSourceInfo.ConfigureAwait(false);
         return services;
     }
 

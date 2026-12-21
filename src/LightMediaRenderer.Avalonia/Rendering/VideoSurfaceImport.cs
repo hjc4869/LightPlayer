@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading;
 using Avalonia.OpenGL.Egl;
 using Avalonia.Platform;
 using Avalonia.Skia;
@@ -44,7 +45,7 @@ internal static class VideoSurfaceImport
     /// Whether a graphics context has been inspected yet. False while the backend has not drawn
     /// anything with one, which is when a decoder opening would still have to assume the worst.
     /// </summary>
-    public static bool IsEvaluated => evaluated;
+    public static bool IsEvaluated => Volatile.Read(ref evaluated);
 
     /// <summary>
     /// Establishes whether this backend can import decoder surfaces, so decoders know whether
@@ -60,26 +61,33 @@ internal static class VideoSurfaceImport
         evaluatedFor = lease.GrContext;
         importer = null;
         VideoFrameCapabilities.ClearSupportedSurfaceKind();
-        evaluated = true;
 
-        using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
-        if (api?.Context is not { } context)
+        try
         {
-            Debug.WriteLine("Decoder surfaces need a platform graphics context.");
-            return;
+            using ISkiaSharpPlatformGraphicsApiLease? api = lease.TryLeasePlatformGraphicsApi();
+            if (api?.Context is not { } context)
+            {
+                Debug.WriteLine("Decoder surfaces need a platform graphics context.");
+                return;
+            }
+
+            foreach (IVideoSurfaceImporter candidate in VideoSurfaceImporterFactory.Importers)
+            {
+                if (!candidate.IsSupportedBy(context))
+                    continue;
+
+                importer = candidate;
+                Debug.WriteLine(
+                    $"Decoder surfaces can be imported here as {candidate.Kind}; " +
+                    "hardware frames will skip the readback.");
+                VideoFrameCapabilities.SetSupportedSurfaceKind(candidate.Kind, candidate.Device);
+                return;
+            }
         }
-
-        foreach (IVideoSurfaceImporter candidate in VideoSurfaceImporterFactory.Importers)
+        finally
         {
-            if (!candidate.IsSupportedBy(context))
-                continue;
-
-            importer = candidate;
-            Debug.WriteLine(
-                $"Decoder surfaces can be imported here as {candidate.Kind}; " +
-                "hardware frames will skip the readback.");
-            VideoFrameCapabilities.SetSupportedSurfaceKind(candidate.Kind, candidate.Device);
-            return;
+            // Last, so that another thread seeing the evaluation done also sees what it published.
+            Volatile.Write(ref evaluated, true);
         }
     }
 

@@ -40,8 +40,7 @@ internal sealed partial class BrowserVideoPlanes(int resource, int planeCount, b
         string current = CurrentContext();
         if (contextIdentity != current)
         {
-            foreach (var image in images) image?.Dispose();
-            Array.Clear(images);
+            ReleaseImages();
             contextIdentity = current;
         }
         if (images[index] is { } existing) return existing;
@@ -161,11 +160,23 @@ internal sealed partial class BrowserVideoPlanes(int resource, int planeCount, b
         Interlocked.Increment(ref ReleasedCount);
         Observe(BrowserMainThread.InvokeAsync(async () =>
         {
-            foreach (var image in images) image?.Dispose();
-            Array.Clear(images);
+            ReleaseImages();
             if (textureToken != 0) ReleaseTexture(textureToken);
             await ReleaseFrame(resource);
         }));
+    }
+
+    // Converted planes own GPU surfaces, which Skia deletes through the context current at release.
+    private void ReleaseImages()
+    {
+        if (contextIdentity is not { } identity) return;
+        int previous = EnterContext(identity);
+        try
+        {
+            foreach (var image in images) image?.Dispose();
+            Array.Clear(images);
+        }
+        finally { RestoreContext(identity, previous); }
     }
 
     internal static Task ReleaseAsync(int resource) => BrowserMainThread.InvokeAsync(() => ReleaseFrame(resource));
@@ -181,6 +192,10 @@ internal sealed partial class BrowserVideoPlanes(int resource, int planeCount, b
     private static partial string UploadPlane(int resource, int index, int width, int height, int channels);
     [JSImport("currentContext", MediaWorkerConnection.ModuleName)]
     private static partial string CurrentContext();
+    [JSImport("enterContext", MediaWorkerConnection.ModuleName)]
+    private static partial int EnterContext(string identity);
+    [JSImport("restoreContext", MediaWorkerConnection.ModuleName)]
+    private static partial void RestoreContext(string identity, int previous);
     [JSImport("releaseTexture", MediaWorkerConnection.ModuleName)]
     private static partial void ReleaseTexture(int token);
     [JSImport("releaseFrame", MediaWorkerConnection.ModuleName)]

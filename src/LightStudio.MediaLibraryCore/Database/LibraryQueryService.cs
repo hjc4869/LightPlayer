@@ -164,18 +164,18 @@ public sealed class LibraryQueryService : ILibraryQueryService,
 
         // SQLite LIKE folds ASCII case only, so the keyword keeps its case for other letters.
         var likePattern = MediaLibraryDatabase.ContainsPattern(trimmedKeyword);
-        var normalizedKeyword = trimmedKeyword.ToLower();
+        var normalizedKeyword = trimmedKeyword.ToLowerInvariant();
         var (albums, artists, files) = await QueryAsync(async database => (
             await database.SearchAlbumsAsync(likePattern).ConfigureAwait(false),
             await database.SearchArtistsAsync(likePattern).ConfigureAwait(false),
             await database.SearchMediaFilesAsync(likePattern).ConfigureAwait(false))).ConfigureAwait(false);
 
         results.Albums = albums
-            .OrderByDescending(album => (album.Title ?? string.Empty).ToLower().Similarity(normalizedKeyword)).ToList();
+            .OrderByDescending(album => (album.Title ?? string.Empty).ToLowerInvariant().Similarity(normalizedKeyword)).ToList();
         results.Artists = artists
-            .OrderByDescending(artist => (artist.Name ?? string.Empty).ToLower().Similarity(normalizedKeyword)).ToList();
+            .OrderByDescending(artist => (artist.Name ?? string.Empty).ToLowerInvariant().Similarity(normalizedKeyword)).ToList();
         results.Files = files
-            .OrderByDescending(file => (file.Title ?? string.Empty).ToLower().Similarity(normalizedKeyword)).ToList();
+            .OrderByDescending(file => (file.Title ?? string.Empty).ToLowerInvariant().Similarity(normalizedKeyword)).ToList();
         return results;
     }
 

@@ -347,9 +347,7 @@ public sealed class AudioSeparationService : IAudioSeparationService
     private void SaveSettings(AudioSeparationSettings replacement)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
-        var temporary = settingsPath + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(replacement, AudioSeparationJsonContext.Default.AudioSeparationSettings));
-        File.Move(temporary, settingsPath, true);
+        AtomicFile.WriteAllText(settingsPath, JsonSerializer.Serialize(replacement, AudioSeparationJsonContext.Default.AudioSeparationSettings));
         lock (sync)
         {
             if (settings.Options != replacement.Options || settings.ModelId != replacement.ModelId)

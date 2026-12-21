@@ -32,7 +32,9 @@ internal sealed partial class StandaloneFileWindow : Window
 {
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private const int SiblingProbeConcurrency = 4;
     private readonly IAppSettingsStore settings;
+    private readonly IShellStateStore windowState;
     private readonly IThemeService themeService;
     private readonly DesktopMultimediaPlatformIO platform;
     private readonly IClientMediaResolver resolver;
@@ -44,16 +46,23 @@ internal sealed partial class StandaloneFileWindow : Window
     private WindowState previousWindowState;
     private bool closing;
     private bool playbackReleased;
+    private bool volumeChanged;
 
     public StandaloneFileWindow(string path, IAppSettingsStore settings, IShellStateStore windowState)
     {
         InitializeComponent();
         this.settings = settings;
+        this.windowState = windowState;
         WindowPlacementManager.Attach(this, windowState);
         platform = new DesktopMultimediaPlatformIO(AppPaths.DataDirectory);
         platform.InitializePlatform();
         resolver = new CapturedPlatformMediaResolver(platform);
         PlatformServices.ConfigureWindowChrome?.Invoke(this);
+
+        // Nothing shows through this window on Windows, whose composition swapchain is otherwise
+        // transparent by default and costlier for the compositor.
+        if (OperatingSystem.IsWindows())
+            TransparencyLevelHint = [WindowTransparencyLevel.None];
         themeService = new AvaloniaThemeService(settings);
         themeService.BackdropStyleChanged += ApplyTitleBar;
         PlatformServices.FileShareService ??= new DesktopFileShareService();
@@ -80,6 +89,7 @@ internal sealed partial class StandaloneFileWindow : Window
             if (closing)
                 return;
             closing = true;
+            SaveVolume();
             cancellation.Cancel();
             Content = null;
             try
@@ -223,6 +233,8 @@ internal sealed partial class StandaloneFileWindow : Window
         try
         {
             var siblings = await Task.Run(() => FindSiblings(path), cancellation.Token);
+            // A decoder decides at open whether to share the renderer's device, so the backend has to be known first.
+            await SurfaceProbe.Evaluation.WaitAsync(cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (MediaContainerFormats.IsImage(path))
             {
@@ -247,57 +259,33 @@ internal sealed partial class StandaloneFileWindow : Window
             }
             else
             {
-                var savedVolume = Task.Run(ReadSavedVolume, cancellation.Token);
-                var videos = new List<Sourced<DbVideoFile>>();
-                foreach (var sibling in siblings.Where(candidate =>
+                var savedVolume = windowState.PlaybackVolume is { } standaloneVolume
+                    ? Task.FromResult<double?>(standaloneVolume)
+                    : Task.Run(ReadSavedVolume, cancellation.Token);
+                var candidates = siblings.Where(candidate =>
                     MediaContainerFormats.Video.Contains(Path.GetExtension(candidate)) ||
-                    MediaContainerFormats.DiscImage.Contains(Path.GetExtension(candidate))))
-                {
-                    cancellation.Token.ThrowIfCancellationRequested();
-                    try
-                    {
-                        var probe = await platform.ProbeVideoAsync(sibling, withPreview: false,
-                            cancellation.Token);
-                        if (probe is not null && !probe.IsStillImage)
-                        {
-                            videos.Add(new(LibrarySourceId.Local, new DbVideoFile
-                            {
-                                Path = sibling,
-                                FileName = Path.GetFileName(sibling),
-                                FolderPath = Path.GetDirectoryName(sibling) ?? string.Empty,
-                                Title = probe.Title,
-                                Duration = probe.Duration,
-                                Width = probe.Width,
-                                Height = probe.Height,
-                                FrameRate = probe.FrameRate,
-                                VideoCodec = probe.VideoCodec,
-                                VideoStreamIndex = probe.VideoStreamIndex,
-                                MediaKind = probe.MediaKind,
-                                DiscTitle = probe.DiscTitle,
-                                ExternalAudioPaths = FindSidecars(sibling, siblings, MediaContainerFormats.ExternalAudio),
-                                ExternalSubtitlePaths = FindSidecars(sibling, siblings, MediaContainerFormats.ExternalSubtitle),
-                            }));
-                        }
-                    }
-                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
-                    catch (Exception exception)
-                    {
-                        AppLog.Warning("Desktop.Activation", $"Could not probe {sibling}.", exception);
-                    }
-                }
+                    MediaContainerFormats.DiscImage.Contains(Path.GetExtension(candidate))).ToArray();
+                var audio = IndexSidecars(siblings, MediaContainerFormats.ExternalAudio);
+                var subtitles = IndexSidecars(siblings, MediaContainerFormats.ExternalSubtitle);
+                var videos = new Sourced<DbVideoFile>?[candidates.Length];
+                var selectedIndex = Array.FindIndex(candidates, candidate => PathComparer.Equals(candidate, path));
+                if (selectedIndex >= 0)
+                    videos[selectedIndex] = await TryProbeVideoAsync(candidates[selectedIndex], audio, subtitles,
+                        cancellation.Token);
 
                 cancellation.Token.ThrowIfCancellationRequested();
-                var selected = videos.FirstOrDefault(video => PathComparer.Equals(video.Value.Path, path))
+                var selected = (selectedIndex >= 0 ? videos[selectedIndex] : null)
                     ?? new Sourced<DbVideoFile>(LibrarySourceId.Local, new DbVideoFile
                     {
                         Path = path, FileName = Path.GetFileName(path),
                         FolderPath = Path.GetDirectoryName(path) ?? string.Empty,
                     });
-                if (!videos.Contains(selected))
-                    videos.Insert(0, selected);
                 playback = new PlaybackController(mediaResolver: resolver);
                 if (await savedVolume is { } volume)
                     playback.SetVolume(volume);
+                playback.PropertyChanged += (_, args) =>
+                    volumeChanged |= args.PropertyName == nameof(PlaybackController.Volume);
+                playback.PersistRequested += SaveVolume;
                 var model = new VideoPlayerPageViewModel(settings, playback, new SessionVideoStates(),
                     dialogs, null, resolver, SetFullScreen, _ => { },
                     keepOn => PlatformServices.KeepScreenOnRequested?.Invoke(keepOn),
@@ -313,7 +301,19 @@ internal sealed partial class StandaloneFileWindow : Window
                 DataContext = model;
                 MediaHost.Content = new VideoPlayerPageView { DataContext = model };
                 shortcuts = new VideoKeyboardShortcutHandler(this, useGlobalHandlers: true, standalonePlayer: model);
-                await model.OpenAsync(selected, videos, resume: false);
+                await model.OpenAsync(selected, [selected], resume: false);
+
+                // The rest of the folder joins the list once probed, so it never delays the selection.
+                await Task.Run(() => Parallel.ForEachAsync(
+                    Enumerable.Range(0, candidates.Length).Where(index => index != selectedIndex),
+                    new ParallelOptions { MaxDegreeOfParallelism = SiblingProbeConcurrency, CancellationToken = cancellation.Token },
+                    async (index, token) => videos[index] = await TryProbeVideoAsync(candidates[index], audio, subtitles, token)),
+                    cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                var playlist = videos.OfType<Sourced<DbVideoFile>>().ToList();
+                if (!playlist.Contains(selected))
+                    playlist.Insert(0, selected);
+                model.ReplaceSiblings(playlist);
             }
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
@@ -323,6 +323,14 @@ internal sealed partial class StandaloneFileWindow : Window
             if (!cancellation.IsCancellationRequested)
                 await dialogs.ShowWarningDetailsAsync(Path.GetFileName(path), exception.ToString());
         }
+    }
+
+    // Viewers share their state file on a best-effort basis: the last successful write wins, and a
+    // write another process blocks is logged and skipped. Only a volume changed here is saved.
+    private void SaveVolume()
+    {
+        if (volumeChanged && playback is not null)
+            windowState.PlaybackVolume = playback.Volume;
     }
 
     // The main app owns its shell state: a viewer only reads the volume saved there, and keeps the
@@ -376,10 +384,55 @@ internal sealed partial class StandaloneFileWindow : Window
         return thumbnail is null ? null : PhotoBitmap.Create(thumbnail);
     }
 
-    private static string FindSidecars(string video, IReadOnlyList<string> siblings, IReadOnlySet<string> formats) =>
-        DbVideoFile.JoinPaths(siblings.Where(sibling => !PathComparer.Equals(sibling, video) &&
-            Path.GetFileName(sibling).StartsWith(Path.GetFileNameWithoutExtension(video) + ".", StringComparison.OrdinalIgnoreCase) &&
-            formats.Contains(Path.GetExtension(sibling))));
+    private async Task<Sourced<DbVideoFile>?> TryProbeVideoAsync(string file, ILookup<string, string> audio,
+        ILookup<string, string> subtitles, CancellationToken token)
+    {
+        try
+        {
+            var probe = await platform.ProbeVideoAsync(file, withPreview: false, token);
+            if (probe is null || probe.IsStillImage)
+                return null;
+            return new(LibrarySourceId.Local, new DbVideoFile
+            {
+                Path = file,
+                FileName = Path.GetFileName(file),
+                FolderPath = Path.GetDirectoryName(file) ?? string.Empty,
+                Title = probe.Title,
+                Duration = probe.Duration,
+                Width = probe.Width,
+                Height = probe.Height,
+                FrameRate = probe.FrameRate,
+                VideoCodec = probe.VideoCodec,
+                VideoStreamIndex = probe.VideoStreamIndex,
+                MediaKind = probe.MediaKind,
+                DiscTitle = probe.DiscTitle,
+                ExternalAudioPaths = FindSidecars(file, audio),
+                ExternalSubtitlePaths = FindSidecars(file, subtitles),
+            });
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+        catch (Exception exception)
+        {
+            AppLog.Warning("Desktop.Activation", $"Could not probe {file}.", exception);
+            return null;
+        }
+    }
+
+    // A sidecar is filed under every dot-separated prefix of its name, so "a.en.srt" serves both "a.mkv" and "a.en.mkv".
+    private static ILookup<string, string> IndexSidecars(IReadOnlyList<string> siblings, IReadOnlySet<string> formats) =>
+        siblings.Where(sibling => formats.Contains(Path.GetExtension(sibling)))
+            .SelectMany(sibling => BaseNames(Path.GetFileName(sibling)), (sibling, name) => (Sibling: sibling, Name: name))
+            .ToLookup(entry => entry.Name, entry => entry.Sibling, StringComparer.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> BaseNames(string fileName)
+    {
+        for (var index = fileName.IndexOf('.'); index >= 0; index = fileName.IndexOf('.', index + 1))
+            yield return fileName[..index];
+    }
+
+    private static string FindSidecars(string video, ILookup<string, string> sidecars) =>
+        DbVideoFile.JoinPaths(sidecars[Path.GetFileNameWithoutExtension(video)]
+            .Where(sidecar => !PathComparer.Equals(sidecar, video)));
 
     private void SetFullScreen(bool fullScreen)
     {

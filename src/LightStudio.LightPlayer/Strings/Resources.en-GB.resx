@@ -1531,6 +1531,12 @@
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve">
     <value>Subtitle track</value>
   </data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve">
+    <value>Loading subtitles...</value>
+  </data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve">
+    <value>Skip</value>
+  </data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve">
     <value>Font size</value>
   </data>
@@ -1798,6 +1804,7 @@
   <data name="RemoteLibraries_StatusIncompatible" xml:space="preserve"><value>Incompatible server</value></data>
   <data name="RemoteLibraries_StatusDisabled" xml:space="preserve"><value>Disabled</value></data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve"><value>Refreshing</value></data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve"><value>Saving</value></data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve"><value>Remove remote library</value></data>
   <data name="RemoteLibraries_RemoveMessageFormat" xml:space="preserve"><value>Remove '{0}'? Playlist and queue references will remain unavailable; cached data will be deleted.</value></data>
   <data name="RemoteLibraries_AddHeader" xml:space="preserve"><value>Add remote library</value></data>
@@ -2252,4 +2259,19 @@
   <data name="BrowserLinkSettings_PairedEmpty" xml:space="preserve"><value>No browsers are paired yet.</value></data>
   <data name="BrowserLinkSettings_PairedOnFormat" xml:space="preserve"><value>Paired on {0}</value></data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve"><value>Remove</value></data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve">
+    <value>Keep running in the background</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve">
+    <value>Music keeps playing after the window is closed, and the app stays in the menu bar.</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve">
+    <value>Music keeps playing after the window is closed, and the app stays in the system tray.</value>
+  </data>
+  <data name="TrayIcon_Open" xml:space="preserve">
+    <value>Open Light Media Center</value>
+  </data>
+  <data name="TrayIcon_Quit" xml:space="preserve">
+    <value>Quit Light Media Center</value>
+  </data>
 </root>

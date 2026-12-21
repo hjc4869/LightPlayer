@@ -149,14 +149,28 @@ internal static class NextcloudMusicLoginFlow
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
             var server = RequireServerHost(requestedServer, ServerRoot(RequiredString(document.RootElement, "server")));
-            if (server.Scheme != Uri.UriSchemeHttps)
-            {
-                throw new InvalidDataException("Nextcloud Login Flow returned a non-HTTPS server address.");
-            }
-            return new LoginCredentials(
+            var credentials = new LoginCredentials(
                 server.ToString().TrimEnd('/'),
                 RequiredString(document.RootElement, "loginName"),
                 RequiredString(document.RootElement, "appPassword"));
+            if (server.Scheme != Uri.UriSchemeHttps)
+            {
+                // The app password is already granted; revoke it so the refused sign-in leaves none behind.
+                var refusal = new InvalidDataException("Nextcloud Login Flow returned a non-HTTPS server address.");
+                try
+                {
+                    await RevokeAppPasswordAsync(client, credentials, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception revocationFailure)
+                {
+                    throw new AggregateException(
+                        "Nextcloud authentication and credential cleanup failed.",
+                        refusal,
+                        revocationFailure);
+                }
+                throw refusal;
+            }
+            return credentials;
         }
 
         throw new TimeoutException("Nextcloud browser authentication was not completed within 20 minutes.");

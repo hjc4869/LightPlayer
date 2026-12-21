@@ -186,6 +186,14 @@ public interface IAppSettingsStore
     /// <summary>Windowing backend chosen on the Linux desktop head. Inert on every other head.</summary>
     WaylandMode WaylandMode { get; set; }
 
+    /// <summary>
+    /// Whether closing the main window leaves the app running with a tray icon. Inert where
+    /// <see cref="PlatformServices.SupportsKeepRunningInBackground"/> is false.
+    /// </summary>
+    bool KeepRunningInBackground { get; set; }
+
+    event EventHandler? KeepRunningInBackgroundChanged;
+
     /// <summary>When true, bundled third-party lyric sources are provisioned and used.</summary>
     bool EnableThirdPartyLyrics { get; set; }
 

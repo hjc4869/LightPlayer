@@ -104,6 +104,9 @@ public sealed class VideoFrame : IMediaQueueItem
     /// <summary>Color matrix the chroma planes were encoded with. Meaningless for BGRA frames.</summary>
     public VideoColorSpace ColorSpace { get; set; }
 
+    /// <summary>Whether a BT.2020 <see cref="ColorSpace"/> is its constant-luminance form, with luma formed in linear light.</summary>
+    public bool ConstantLuminance { get; set; }
+
     /// <summary>Chromaticities of the RGB signal represented by this frame.</summary>
     public VideoColorPrimaries ColorPrimaries { get; set; }
 
@@ -433,6 +436,7 @@ public sealed class VideoFrame : IMediaQueueItem
         Layout = VideoPlanarLayout.For(format);
         IsEndOfStream = endOfStream;
         ColorSpace = VideoColorSpace.Bt709;
+        ConstantLuminance = false;
         ColorPrimaries = VideoColorPrimaries.Bt709;
         ColorTransfer = VideoColorTransfer.Bt709;
         HdrPeakLuminance = 0;

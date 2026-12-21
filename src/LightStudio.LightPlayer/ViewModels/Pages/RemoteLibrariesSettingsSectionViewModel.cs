@@ -115,8 +115,22 @@ public sealed partial class RemoteLibrariesSettingsSectionViewModel : ViewModelB
             return;
         }
 
-        Sources.Clear();
         var definitions = manager.Definitions;
+
+        // Rows that still describe their library keep their place, so a refresh or save in progress
+        // stays on screen with its result instead of being replaced by a fresh row.
+        if (Sources.Count == definitions.Count &&
+            Sources.Select((row, index) => row.Shows(definitions[index], index, definitions.Count)).All(shown => shown))
+        {
+            foreach (var row in Sources)
+            {
+                row.RefreshStatus();
+            }
+
+            return;
+        }
+
+        Sources.Clear();
         for (var index = 0; index < definitions.Count; index++)
         {
             Sources.Add(new RemoteLibraryRowViewModel(
@@ -162,6 +176,7 @@ public sealed partial class RemoteLibraryRowViewModel : ViewModelBase
     private readonly RemoteLibrariesSettingsSectionViewModel owner;
     private readonly IRemoteLibraryManager manager;
     private readonly RemoteLibraryDefinition definition;
+    private readonly LibrarySourceServices? services;
     private bool loaded;
 
     [ObservableProperty]
@@ -206,7 +221,8 @@ public sealed partial class RemoteLibraryRowViewModel : ViewModelBase
         RemoveCommand = new AsyncRelayCommand(() => owner.RemoveAsync(definition));
         RefreshCommand = new AsyncRelayCommand(RefreshAsync, CanRefresh);
         RetryCommand = new AsyncRelayCommand(RetryAsync, CanRetry);
-        if (Source?.Services is { } services)
+        services = Source?.Services;
+        if (services is not null)
         {
             AddCache(
                 services.MediaBlockCache,
@@ -300,6 +316,21 @@ public sealed partial class RemoteLibraryRowViewModel : ViewModelBase
     private ILibrarySource? Source =>
         manager.Registry.TryGetSource(definition.Id, out var source) ? source : null;
 
+    /// <summary>Whether this row is the one for the library at that place, connected as it was when the row was built.</summary>
+    internal bool Shows(RemoteLibraryDefinition other, int index, int count) =>
+        definition == other && Index == index && Count == count && ReferenceEquals(Source?.Services, services);
+
+    internal void RefreshStatus()
+    {
+        OnPropertyChanged(nameof(Status));
+        OnPropertyChanged(nameof(StatusText));
+        OnPropertyChanged(nameof(ErrorText));
+        OnPropertyChanged(nameof(HasError));
+        OnPropertyChanged(nameof(ShowRetry));
+        RefreshCommand.NotifyCanExecuteChanged();
+        RetryCommand.NotifyCanExecuteChanged();
+    }
+
     partial void OnLoadMusicChanged(bool value) => SaveCategories();
 
     partial void OnLoadVideoChanged(bool value) => SaveCategories();
@@ -321,7 +352,7 @@ public sealed partial class RemoteLibraryRowViewModel : ViewModelBase
     private async Task SaveCategoriesAsync()
     {
         IsSavingCategories = true;
-        CategoryStatus = "Saving";
+        CategoryStatus = Strings.Resources.RemoteLibraries_StatusSaving;
         try
         {
             await manager.SaveAsync(

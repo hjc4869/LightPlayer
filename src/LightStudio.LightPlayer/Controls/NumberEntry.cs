@@ -1,6 +1,7 @@
 using System;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Data;
 using Avalonia.Input;
 
@@ -35,6 +36,17 @@ public sealed class NumberEntry : NumericUpDown
     // The theme is keyed on the base type; without this the field would come up unstyled.
     protected override Type StyleKeyOverride => typeof(NumericUpDown);
 
+    // A bound number equal to the default raises no change, which would leave the field empty.
+    protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
+    {
+        base.OnApplyTemplate(e);
+
+        if (Value is null)
+        {
+            SetCurrentValue(ValueProperty, Number);
+        }
+    }
+
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
@@ -47,6 +59,13 @@ public sealed class NumberEntry : NumericUpDown
         {
             SetCurrentValue(NumberProperty, value);
         }
+    }
+
+    // The spinner buttons take no focus, so a binding that waits for focus to leave would never see a step.
+    protected override void OnSpin(SpinEventArgs e)
+    {
+        base.OnSpin(e);
+        BindingOperations.GetBindingExpressionBase(this, NumberProperty)?.UpdateSource();
     }
 
     protected override void OnLostFocus(FocusChangedEventArgs e)

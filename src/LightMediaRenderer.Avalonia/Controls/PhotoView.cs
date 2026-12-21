@@ -6,6 +6,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.GestureRecognizers;
+using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Rendering.Composition;
 using Avalonia.Threading;
@@ -191,6 +192,7 @@ public partial class PhotoView : Control
     private Rect tapBounds;
     private bool previousWasTap;
     private bool doubleTapPending;
+    private bool touchpadScrolling;
 
     static PhotoView()
     {
@@ -265,6 +267,10 @@ public partial class PhotoView : Control
         // enough to magnify about but not to be carried by, so the contacts are read directly here.
         DoubleTapped += OnDoubleTapped;
         PointerTouchPadGestureMagnify += OnTouchpadMagnify;
+        AddHandler(PointerTouchPadWheelGestureStartedEvent, (_, _) => touchpadScrolling = true,
+            RoutingStrategies.Bubble, handledEventsToo: true);
+        AddHandler(PointerTouchPadWheelGestureEndedEvent, (_, _) => touchpadScrolling = false,
+            RoutingStrategies.Bubble, handledEventsToo: true);
     }
 
     /// <summary>
@@ -815,15 +821,11 @@ public partial class PhotoView : Control
         if (PictureViewport is null || e.Delta == default)
             return;
 
-        bool touchpad = false;
-    #if LMR_AVALONIA_FORK
-        touchpad = e.IsTouchpad;
-    #endif
-        if (touchpad && !e.KeyModifiers.HasFlag(KeyModifiers.Control))
+        if (touchpadScrolling && !e.KeyModifiers.HasFlag(KeyModifiers.Control))
             SetOffset(offset + e.Delta * DipsPerWheelDelta);
         else if (e.Delta.Y != 0)
         {
-            if (touchpad)
+            if (touchpadScrolling)
                 ApplyZoom(zoom * Math.Pow(WheelZoomStep, e.Delta.Y), e.GetPosition(this));
             else
                 AnimateZoom((zoomTarget ?? zoom) * Math.Pow(WheelZoomStep, e.Delta.Y), e.GetPosition(this));
@@ -1492,6 +1494,7 @@ public partial class PhotoView : Control
             reportedDisplayToneTarget = null;
 
         gesturing = false;
+        touchpadScrolling = false;
         contacts.Clear();
         activeContacts.Clear();
         dragPointer = null;

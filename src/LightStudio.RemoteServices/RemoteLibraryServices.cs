@@ -443,6 +443,7 @@ public sealed class RemoteLibraryQueryService(RemoteApiClient client) : ILibrary
 public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(1);
 
     private readonly RemoteApiClient client;
     private readonly CancellationTokenSource disposeCancellation = new();
@@ -451,6 +452,9 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
 
     /// <summary>Guarded by <see cref="followers"/>.</summary>
     private long? eventCursor;
+
+    /// <summary>Guarded by <see cref="followers"/>.</summary>
+    private bool pollFailing;
 
     public RemoteLibraryScanService(RemoteApiClient client)
     {
@@ -474,7 +478,7 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
         ScanFollower? follower = null;
         lock (followers)
         {
-            if (eventCursor is not null)
+            if (eventCursor is not null && !pollFailing)
             {
                 follower = new ScanFollower();
                 followers.Add(follower);
@@ -563,6 +567,7 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
 
     private async Task PollEventsAsync(CancellationToken cancellationToken)
     {
+        var retryDelay = RetryDelay;
         while (!cancellationToken.IsCancellationRequested)
         {
             RemoteScanEvents? page = null;
@@ -595,7 +600,10 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
                 lock (followers)
                 {
                     eventCursor = page.Cursor;
+                    pollFailing = false;
                 }
+
+                retryDelay = RetryDelay;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -603,10 +611,14 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
             }
             catch (Exception exception)
             {
+                var delay = RetryDelay;
                 if (page is null)
                 {
+                    delay = retryDelay;
+                    retryDelay = TimeSpan.FromTicks(Math.Min(retryDelay.Ticks * 2, MaxRetryDelay.Ticks));
                     lock (followers)
                     {
+                        pollFailing = true;
                         foreach (var follower in followers.Where(follower => follower.Started))
                         {
                             follower.Fail(exception);
@@ -616,8 +628,8 @@ public sealed class RemoteLibraryScanService : ILibraryScanService, IDisposable
 
                 // Any failure here is transient by nature (the server restarted, the request timed
                 // out, the connection dropped mid-response); giving up would silently stop scan
-                // progress for the rest of the session.
-                await Task.Delay(RetryDelay, cancellationToken).ConfigureAwait(false);
+                // progress for the rest of the session, so it backs off while the server stays away.
+                await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
             }
         }
     }

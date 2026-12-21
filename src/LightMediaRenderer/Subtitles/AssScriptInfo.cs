@@ -20,6 +20,9 @@ internal sealed class AssScriptInfo
     /// </remarks>
     public int LayoutResY { get; set; }
 
+    /// <summary>Width of the video the script was laid out on; with <see cref="LayoutResY"/> it sets the text aspect.</summary>
+    public int LayoutResX { get; set; }
+
     public string? Title { get; set; }
 
     /// <summary>0 and 3 = smart wrap, 1 = wrap at the end of the line, 2 = no wrapping.</summary>
@@ -27,6 +30,9 @@ internal sealed class AssScriptInfo
 
     /// <summary>When set, border and shadow widths follow the script-to-screen scale.</summary>
     public bool ScaledBorderAndShadow { get; set; } = true;
+
+    /// <summary>Whether the font's kerning is applied; VSFilter never applied it, so scripts opt in.</summary>
+    public bool Kerning { get; set; }
 
     public AssScriptInfo Clone() => (AssScriptInfo)MemberwiseClone();
 }

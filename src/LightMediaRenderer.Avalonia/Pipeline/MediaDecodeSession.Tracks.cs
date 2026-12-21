@@ -189,11 +189,14 @@ public sealed partial class MediaDecodeSession
     }
 
     /// <summary>
-    /// Shows <paramref name="track"/>, or turns subtitles off when it is <c>null</c>. Returns at once:
-    /// a track that has not been read yet reaches the screen through <see cref="SubtitlesChanged"/>
-    /// when its stream has been gone over.
+    /// Shows <paramref name="track"/>, or turns subtitles off when it is <c>null</c>. The selection
+    /// applies at once; a track that has not been read yet reaches the screen through
+    /// <see cref="SubtitlesChanged"/> when its stream has been gone over. The task completes with
+    /// <c>true</c> once the subtitles are ready and <c>false</c> when they could not be read, which
+    /// <see cref="ErrorOccurred"/> reports. It is canceled when another selection or
+    /// <paramref name="cancellationToken"/> stops the read.
     /// </summary>
-    public void SelectSubtitleTrack(SubtitleTrack? track)
+    public Task<bool> SelectSubtitleTrackAsync(SubtitleTrack? track, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (track is not null)
@@ -205,10 +208,17 @@ public sealed partial class MediaDecodeSession
             }
         }
 
-        if (ReferenceEquals(activeSubtitleTrack, track))
-            return;
+        // Selecting the track again joins its read, unless that read was stopped.
+        if (ReferenceEquals(activeSubtitleTrack, track) && !subtitleReadCancellation.IsCancellationRequested)
+        {
+            LinkReadCancellation(subtitleReadCancellation, cancellationToken);
+            return subtitleRead;
+        }
 
         int generation = Interlocked.Increment(ref subtitleGeneration);
+        subtitleReadCancellation.Cancel();
+        var readCancellation = new CancellationTokenSource();
+        subtitleReadCancellation = readCancellation;
         activeSubtitleTrack = track;
         SubtitleTrackChanged?.Invoke(this, track);
 
@@ -228,52 +238,77 @@ public sealed partial class MediaDecodeSession
         if (track is null || cachedText is not null || cachedBitmaps is not null)
         {
             PublishSubtitles(cachedText, cachedBitmaps, generation);
-            return;
+            return subtitleRead = Task.FromResult(true);
         }
 
         // Clear what is on screen while the new track is read, so the old subtitle does not linger
         // over the picture it no longer belongs to.
         PublishSubtitles(null, null, generation);
-        _ = RunAuxiliaryAsync(async token =>
+        // Canceled at once, even while a transport that ignores the token finishes in the background.
+        LinkReadCancellation(readCancellation, cancellationToken);
+        return subtitleRead = RunAuxiliaryAsync(lifetimeToken =>
+                ReadSelectedSubtitlesAsync(track, generation, readCancellation.Token, lifetimeToken))
+            .WaitAsync(readCancellation.Token);
+    }
+
+    private async Task<bool> ReadSelectedSubtitlesAsync(
+        SubtitleTrack track,
+        int generation,
+        CancellationToken readToken,
+        CancellationToken lifetimeToken)
+    {
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken, readToken);
+        CancellationToken token = cancellation.Token;
+        try
         {
-            try
+            if (track.IsBitmap)
             {
-                if (track.IsBitmap)
+                BitmapSubtitleDocument document = await input.ReadBitmapSubtitlesAsync(engine, track.StreamIndex,
+                    SidecarOf(track), token).ConfigureAwait(false);
+                lock (trackSync)
                 {
-                    BitmapSubtitleDocument document = await input.ReadBitmapSubtitlesAsync(engine, track.StreamIndex,
-                        SidecarOf(track), token).ConfigureAwait(false);
-                    lock (trackSync)
-                    {
-                        if (subtitleTracks.Contains(track))
-                            bitmapSubtitleDocuments[track] = document;
-                    }
-
-                    PublishSubtitles(null, document, generation);
+                    if (subtitleTracks.Contains(track))
+                        bitmapSubtitleDocuments[track] = document;
                 }
-                else
-                {
-                    AssDocument document = await ReadSubtitlesAsync(track, token).ConfigureAwait(false);
-                    lock (trackSync)
-                    {
-                        if (subtitleTracks.Contains(track))
-                            subtitleDocuments[track] = document;
-                    }
 
-                    PublishSubtitles(document, null, generation);
-                }
+                PublishSubtitles(null, document, generation);
             }
-            catch (Exception exception) when (!token.IsCancellationRequested)
+            else
             {
-                if (Volatile.Read(ref subtitleGeneration) == generation)
+                AssDocument document = await ReadSubtitlesAsync(track, token).ConfigureAwait(false);
+                lock (trackSync)
                 {
-                    string message = $"Cannot read those subtitles: {exception.Message}";
-                    AppLog.Warning("Video.Subtitles", message, exception);
-                    ErrorOccurred?.Invoke(this, message);
+                    if (subtitleTracks.Contains(track))
+                        subtitleDocuments[track] = document;
                 }
+
+                PublishSubtitles(document, null, generation);
             }
 
             return true;
-        });
+        }
+        catch (Exception exception) when (!token.IsCancellationRequested)
+        {
+            if (Volatile.Read(ref subtitleGeneration) == generation)
+            {
+                string message = $"Cannot read those subtitles: {exception.Message}";
+                AppLog.Warning("Video.Subtitles", message, exception);
+                ErrorOccurred?.Invoke(this, message);
+            }
+
+            return false;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // A transport stopped part way can fail with an error of its own.
+            throw new OperationCanceledException("The subtitle read was canceled.", exception, token);
+        }
+    }
+
+    private static void LinkReadCancellation(CancellationTokenSource read, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.CanBeCanceled)
+            cancellationToken.Register(static state => ((CancellationTokenSource)state!).Cancel(), read);
     }
 
     private async Task<AssDocument> ReadSubtitlesAsync(SubtitleTrack track, CancellationToken token)

@@ -1854,18 +1854,25 @@ public sealed class RemoteVideoPacketSource : IRelayablePacketSource, IAsyncDisp
             SignalArrivalLocked();
         }
 
-        WebSocket? current;
-        Task sending;
-        lock (socketSync)
-        {
-            current = socket;
-            sending = sendChain;
-        }
-
+        WebSocket? current = null;
+        Task sending = Task.CompletedTask;
         try
         {
-            if (receiveTask is not null)
-                await receiveTask.ConfigureAwait(false);
+            // The receive loop may still swap in a reopened socket, so the one to close is taken after it ends.
+            try
+            {
+                if (receiveTask is not null)
+                    await receiveTask.ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (socketSync)
+                {
+                    current = socket;
+                    sending = sendChain;
+                }
+            }
+
             await sending.ConfigureAwait(false);
             if (current?.State == WebSocketState.Open)
             {

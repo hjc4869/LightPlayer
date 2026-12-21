@@ -5,9 +5,8 @@ using System.Text;
 using System.Xml;
 using System.Xml.Linq;
 using LightStudio.LightPlayer.Models;
-using LightStudio.MediaLibraryCore.Tools;
 
-namespace LightStudio.LocalServices;
+namespace LightStudio.LightPlayer.Services;
 
 /// <summary>
 /// Reads and writes the Windows Media Playlist format (<c>.wpl</c>), a SMIL XML
@@ -38,7 +37,7 @@ public static class WplPlaylistFormat
 
             var mediaItem = MediaReferenceUri.TryParse(src, out var parsed)
                 ? parsed
-                : new MediaItemKey(MediaReference.Local(PathUtils.ResolveRelativeTo(baseDirectory, src)), null);
+                : new MediaItemKey(MediaReference.Local(PlaylistEntryPath.ResolveRelativeTo(baseDirectory, src)), null);
             var resolvedPath = mediaItem.Media.Path;
             items.Add(new PlaylistItemModel(
                 Path.GetFileNameWithoutExtension(resolvedPath),

@@ -188,10 +188,15 @@ internal sealed record CubicVideoScaler(VideoScalingQuality Quality, float B, fl
             float4 total = float4(0.0);
             float weight = 0.0;
 
+            float columnWeights[4];
+            for (int column = -1; column <= 2; ++column) {
+                columnWeights[column + 1] = cubicKernel(float(column) - offset.x);
+            }
+
             for (int row = -1; row <= 2; ++row) {
                 float rowWeight = cubicKernel(float(row) - offset.y);
                 for (int column = -1; column <= 2; ++column) {
-                    float tapWeight = rowWeight * cubicKernel(float(column) - offset.x);
+                    float tapWeight = rowWeight * columnWeights[column + 1];
                     float2 tap = base + float2(float(column), float(row));
                     total += tapWeight * float4(source.eval(tap));
                     weight += tapWeight;
@@ -249,10 +254,15 @@ internal sealed record LanczosVideoScaler : IVideoScaler
             float4 total = float4(0.0);
             float weight = 0.0;
 
+            float columnWeights[6];
+            for (int column = -2; column <= 3; ++column) {
+                columnWeights[column + 2] = lanczosKernel(float(column) - offset.x);
+            }
+
             for (int row = -2; row <= 3; ++row) {
                 float rowWeight = lanczosKernel(float(row) - offset.y);
                 for (int column = -2; column <= 3; ++column) {
-                    float tapWeight = rowWeight * lanczosKernel(float(column) - offset.x);
+                    float tapWeight = rowWeight * columnWeights[column + 2];
                     float2 tap = base + float2(float(column), float(row));
                     total += tapWeight * float4(source.eval(tap));
                     weight += tapWeight;

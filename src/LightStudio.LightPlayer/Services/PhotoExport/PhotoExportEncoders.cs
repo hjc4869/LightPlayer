@@ -388,7 +388,8 @@ internal static unsafe class PhotoExportEncoders
         bool gray = pixelFormat == PhotoExportPixelFormat.Gray8;
         bool alpha = picture.HasAlpha && !gray;
         SKColorType type = gray ? SKColorType.Gray8 : wide ? SKColorType.Rgba16161616 : SKColorType.Rgba8888;
-        using SKColorSpace space = picture.Primaries switch
+        // Gray samples use the sRGB transfer untagged: an RGB ICC profile is invalid in a grayscale file.
+        using SKColorSpace? space = gray ? null : picture.Primaries switch
         {
             PhotoExportPrimaries.DisplayP3 => SKColorSpace.CreateRgb(SKColorSpaceTransferFn.Srgb, SKColorSpaceXyz.DisplayP3),
             PhotoExportPrimaries.Bt2020 => SKColorSpace.CreateRgb(SKColorSpaceTransferFn.Srgb, SKColorSpaceXyz.Rec2020),

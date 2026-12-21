@@ -11,9 +11,10 @@ namespace LightMediaRenderer.Subtitles;
 /// </summary>
 /// <remarks>
 /// Everything is laid out once, in the script's own <c>PlayRes</c> coordinate system, and the canvas
-/// carries the transform to the video rectangle. Plain text uses an aspect-aware layout width to
-/// preserve font proportions. Skia rasterizes glyphs at the true device size instead of scaling a
-/// pre-rendered bitmap.
+/// carries the transform to the video rectangle. Glyphs are laid out narrower or wider than that
+/// system so they keep VSFilter's proportions whatever its aspect. Plain text uses an aspect-aware
+/// layout width to preserve font proportions. Skia rasterizes glyphs at the true device size instead
+/// of scaling a pre-rendered bitmap.
 ///
 /// Instances are not thread safe on their own but guard themselves with a lock, because a render
 /// thread may still be inside <see cref="Render"/> when the owner disposes them.
@@ -31,6 +32,9 @@ public sealed class AssSubtitleRenderer : IDisposable
     /// </summary>
     private const float PerspectiveDistance = 312.5f;
 
+    /// <summary>Relative change in glyph scale below which cached layouts are kept.</summary>
+    private const float GlyphScaleTolerance = 0.001f;
+
     /// <summary>Converts a <c>\blur</c> radius to a Gaussian sigma, as libass does.</summary>
     private static readonly double BlurSigmaScale = 2 / Math.Sqrt(Math.Log(256));
 
@@ -46,12 +50,14 @@ public sealed class AssSubtitleRenderer : IDisposable
 
     private AssDocument? cachedDocument;
     private AssScriptInfo cachedScriptInfo = new();
+    private float cachedGlyphScaleX = 1f;
     private bool drawTextAsPath;
     private float strokeStep;
     private bool eventPerspective;
     private bool snapShadows;
     private SKMatrix eventMatrix;
     private SKMatrix eventInverse;
+    private EventLean? eventLean;
     private bool disposed;
 
     /// <summary>
@@ -60,10 +66,11 @@ public sealed class AssSubtitleRenderer : IDisposable
     /// </summary>
     /// <param name="opacity">Multiplied into every color, for the control's own opacity.</param>
     /// <param name="storage">
-    /// Native pixel size of the video. VSFilter measured perspective and blur in video pixels rather
-    /// than script pixels, so a script with a small <c>PlayRes</c> over a large picture gets a
-    /// stronger <c>\frx</c> and a narrower <c>\blur</c> and <c>\be</c>. Leave it empty to measure both in
-    /// <c>PlayRes</c>, which is also what happens when the size is not known.
+    /// Coded pixel size of the video, before any pixel aspect is applied. VSFilter measured perspective
+    /// and blur in video pixels rather than script pixels, so a script with a small <c>PlayRes</c> over
+    /// a large picture gets a stronger <c>\frx</c> and a narrower <c>\blur</c> and <c>\be</c>, and it
+    /// stretched text along with non-square pixels. Leave it empty to measure perspective and blur in
+    /// <c>PlayRes</c> and keep text unstretched, which is also what happens when the size is not known.
     /// </param>
     public void Render(
         SKCanvas canvas,
@@ -102,15 +109,21 @@ public sealed class AssSubtitleRenderer : IDisposable
             int playResX = document.IsPlainText
                 ? Math.Max(1, (int)Math.Round(target.Width / target.Height * document.ScriptInfo.PlayResY))
                 : document.ScriptInfo.PlayResX;
-            if (!ReferenceEquals(document, cachedDocument) || cachedScriptInfo.PlayResX != playResX)
+            float glyphScaleX = document.IsPlainText ? 1f : GlyphScaleX(document.ScriptInfo, target, storage);
+            if (!ReferenceEquals(document, cachedDocument) || cachedScriptInfo.PlayResX != playResX ||
+                MathF.Abs(glyphScaleX - cachedGlyphScaleX) > cachedGlyphScaleX * GlyphScaleTolerance)
             {
                 DropLayouts();
                 cachedDocument = document;
+                cachedGlyphScaleX = glyphScaleX;
                 cachedScriptInfo = document.ScriptInfo;
                 if (document.IsPlainText)
                 {
                     cachedScriptInfo = cachedScriptInfo.Clone();
                     cachedScriptInfo.PlayResX = playResX;
+
+                    // Generated styles do not have to reproduce VSFilter's spacing.
+                    cachedScriptInfo.Kerning = true;
                 }
             }
 
@@ -149,7 +162,7 @@ public sealed class AssSubtitleRenderer : IDisposable
 
                 int eventRestore = canvas.Save();
                 ApplyClip(canvas, layout);
-                ApplyTransform(canvas, layout, anchorX, anchorY, blockX, blockY, layoutScale);
+                eventLean = ApplyTransform(canvas, layout, anchorX, anchorY, blockX, blockY, layoutScale, cachedGlyphScaleX);
                 PrepareEvent(canvas.TotalMatrix, layout.IsAnimated, scaleY);
                 DrawEvent(canvas, layout, blockX, blockY, borderScale, layoutScale, opacity * fade, colorScale, elapsed);
                 canvas.RestoreToCount(eventRestore);
@@ -181,6 +194,26 @@ public sealed class AssSubtitleRenderer : IDisposable
             if (!string.IsNullOrWhiteSpace(family) && !family.StartsWith('@'))
                 families.Add(family.Trim());
         }
+    }
+
+    /// <summary>
+    /// Horizontal scale of glyphs against the script's x axis, so that they keep VSFilter's
+    /// proportions whatever the <c>PlayRes</c> aspect.
+    /// </summary>
+    /// <remarks>
+    /// VSFilter sized text by the vertical script scale alone and stretched it sideways only as far as
+    /// the video's own pixels were stretched for display, while positions followed each axis. The
+    /// video the script was laid out on is <c>LayoutResX</c> by <c>LayoutResY</c> when both are given,
+    /// else the coded video, else the picture rectangle itself, as in libass.
+    /// </remarks>
+    private static float GlyphScaleX(AssScriptInfo info, SKRect target, SKSize storage)
+    {
+        double aspect = info.LayoutResX > 0 && info.LayoutResY > 0
+            ? (double)info.LayoutResX / info.LayoutResY
+            : storage.Width > 0 && storage.Height > 0
+                ? (double)storage.Width / storage.Height
+                : (double)target.Width / target.Height;
+        return (float)((double)info.PlayResX / info.PlayResY / aspect);
     }
 
     /// <summary>How many script pixels one layout pixel is worth; 1 when the resolutions agree.</summary>
@@ -262,31 +295,35 @@ public sealed class AssSubtitleRenderer : IDisposable
     /// free. Building it that way keeps glyphs vector-sharp instead of projecting a rendered bitmap.
     ///
     /// Rotation turns about <c>\org</c> or the alignment anchor, but the shear does not: VSFilter
-    /// leans glyphs about the top of the text and drops them away from the start of the line, so
-    /// the two halves need different centers.
+    /// leans every run of text about its own top and drops it away from the run's start, so the
+    /// shear here turns about the block's top-left corner and <see cref="LeanRun"/> corrects each run
+    /// from there. Both act where glyphs have their true proportions, so a turned line is not
+    /// distorted by the <c>PlayRes</c> aspect.
     /// </remarks>
-    private static void ApplyTransform(SKCanvas canvas, EventLayout layout, float anchorX, float anchorY, float blockX, float blockY, float layoutScale)
+    /// <returns>The shear the event is drawn under, or <c>null</c> when runs need no correction.</returns>
+    private static EventLean? ApplyTransform(SKCanvas canvas, EventLayout layout, float anchorX, float anchorY, float blockX, float blockY, float layoutScale, float glyphScaleX)
     {
         bool rotated = Math.Abs(layout.Angle) > 0.001f || Math.Abs(layout.AngleX) > 0.001f || Math.Abs(layout.AngleY) > 0.001f;
         bool sheared = layout.ShearX != 0 || layout.ShearY != 0;
         if (!rotated && !sheared)
-            return;
+            return null;
 
+        EventLean? lean = null;
         SKMatrix matrix = SKMatrix.CreateIdentity();
 
         if (rotated)
         {
             float originX = layout.HasOrigin ? layout.OriginX : anchorX;
             float originY = layout.HasOrigin ? layout.OriginY : anchorY;
-            matrix = SKMatrix.Concat(SKMatrix.CreateTranslation(originX, originY), BuildRotation(layout, layoutScale));
+            matrix = SKMatrix.Concat(SKMatrix.CreateTranslation(originX, originY), InGlyphSpace(BuildRotation(layout, layoutScale), glyphScaleX));
             matrix = SKMatrix.Concat(matrix, SKMatrix.CreateTranslation(-originX, -originY));
         }
 
         if (sheared)
         {
-            SKMatrix shear = SKMatrix.CreateIdentity();
-            shear.SkewX = layout.ShearX;
-            shear.SkewY = layout.ShearY;
+            SKMatrix shear = Shear(layout.ShearX, layout.ShearY, glyphScaleX);
+            if (shear.TryInvert(out SKMatrix inverse))
+                lean = new EventLean(layout.ShearX, layout.ShearY, blockX, blockY, inverse);
 
             SKMatrix about = SKMatrix.Concat(SKMatrix.CreateTranslation(blockX, blockY), shear);
             about = SKMatrix.Concat(about, SKMatrix.CreateTranslation(-blockX, -blockY));
@@ -294,6 +331,53 @@ public sealed class AssSubtitleRenderer : IDisposable
         }
 
         canvas.Concat(in matrix);
+        return lean;
+    }
+
+    private static SKMatrix Shear(float shearX, float shearY, float glyphScaleX)
+    {
+        SKMatrix shear = SKMatrix.CreateIdentity();
+        shear.SkewX = shearX;
+        shear.SkewY = shearY;
+        return InGlyphSpace(shear, glyphScaleX);
+    }
+
+    /// <summary>
+    /// Turns the event's shear into the one libass gives a run: about the top of the run's own line
+    /// box and the start of its style run, offset <paramref name="offsetX"/>, <paramref name="offsetY"/>
+    /// from the block's corner, and taken before <c>\fscx</c> and <c>\fscy</c> stretch the glyphs.
+    /// </summary>
+    /// <returns>Whether a matrix was pushed that the caller has to restore.</returns>
+    private bool LeanRun(SKCanvas canvas, SpanStyle style, float offsetX, float offsetY)
+    {
+        bool stretched = style.ScaleX != style.ScaleY && style.ScaleX != 0 && style.ScaleY != 0;
+        if (eventLean is not { } lean || (!stretched && offsetX == 0 && offsetY == 0))
+            return false;
+
+        double aspect = stretched ? style.ScaleX / style.ScaleY : 1;
+        SKMatrix own = Shear((float)(lean.ShearX * aspect), (float)(lean.ShearY / aspect), cachedGlyphScaleX);
+
+        // The event's shear about the block's corner carries this onto origin + own * (p - origin).
+        float originX = lean.BlockX + offsetX;
+        float originY = lean.BlockY + offsetY;
+        SKMatrix matrix = SKMatrix.Concat(own, SKMatrix.CreateTranslation(-originX, -originY));
+        matrix = SKMatrix.Concat(SKMatrix.CreateTranslation(offsetX, offsetY), matrix);
+        matrix = SKMatrix.Concat(lean.Inverse, matrix);
+        matrix = SKMatrix.Concat(SKMatrix.CreateTranslation(lean.BlockX, lean.BlockY), matrix);
+
+        canvas.Save();
+        canvas.Concat(in matrix);
+        return true;
+    }
+
+    /// <summary>Applies <paramref name="transform"/> where glyphs have their true proportions.</summary>
+    private static SKMatrix InGlyphSpace(SKMatrix transform, float glyphScaleX)
+    {
+        if (glyphScaleX == 1f)
+            return transform;
+
+        SKMatrix widened = SKMatrix.Concat(transform, SKMatrix.CreateScale(1 / glyphScaleX, 1));
+        return SKMatrix.Concat(SKMatrix.CreateScale(glyphScaleX, 1), widened);
     }
 
     private static SKMatrix BuildRotation(EventLayout layout, float layoutScale)
@@ -512,6 +596,7 @@ public sealed class AssSubtitleRenderer : IDisposable
 
         float shadowX = (float)style.ShadowX * borderScale;
         float shadowY = (float)style.ShadowY * borderScale;
+        bool leaned = LeanRun(canvas, style, line.OffsetX, line.OffsetY);
         if ((shadowX != 0 || shadowY != 0) && TryPrepare(style.ShadowColour, opacity, colorScale, blur))
         {
             paint.Style = SKPaintStyle.Fill;
@@ -520,21 +605,32 @@ public sealed class AssSubtitleRenderer : IDisposable
                 paint);
         }
 
-        if (!TryPrepare(style.OutlineColour, opacity, colorScale, blur))
-            return;
+        if (TryPrepare(style.OutlineColour, opacity, colorScale, blur))
+        {
+            paint.Style = SKPaintStyle.Fill;
+            canvas.DrawRect(box, paint);
+        }
 
-        paint.Style = SKPaintStyle.Fill;
-        canvas.DrawRect(box, paint);
+        if (leaned)
+            canvas.Restore();
     }
 
     private void DrawLine(SKCanvas canvas, LayoutLine line, float blockX, float blockY, float borderScale, float layoutScale, float opacity, float colorScale, double elapsed, Pass pass)
     {
         float baseline = blockY + line.OffsetY + line.Ascent;
+        SpanStyle? previous = null;
+        float styleStart = 0;
 
         foreach (LayoutRun run in line.Runs)
         {
             SpanStyle style = run.Style;
             float x = blockX + line.OffsetX + run.OffsetX;
+
+            // libass starts the \fay drop afresh wherever the style changes along the line.
+            if (!ReferenceEquals(style, previous))
+                styleStart = run.OffsetX;
+            previous = style;
+
             float border = (float)((style.BorderX + style.BorderY) / 2) * borderScale;
             if (strokeStep > 0 && border > 0)
                 border = MathF.Max(strokeStep, MathF.Round(border / strokeStep) * strokeStep);
@@ -549,6 +645,7 @@ public sealed class AssSubtitleRenderer : IDisposable
             // a smear; without one there is nothing to hide behind and the fill is blurred too.
             SKMaskFilter? fillBlur = border > 0 && !box ? null : blur;
 
+            bool leaned = LeanRun(canvas, style, line.OffsetX + styleStart, line.OffsetY + line.Ascent - run.Ascent);
             switch (pass)
             {
                 case Pass.Shadow:
@@ -588,6 +685,9 @@ public sealed class AssSubtitleRenderer : IDisposable
                     DrawFill(canvas, run, x, baseline, opacity, colorScale, elapsed, fillBlur, fillBlur is null ? 0 : spread);
                     break;
             }
+
+            if (leaned)
+                canvas.Restore();
         }
     }
 
@@ -800,7 +900,7 @@ public sealed class AssSubtitleRenderer : IDisposable
                 return cached;
         }
 
-        EventLayout layout = engine.Layout(segmenter.Segment(document, info, dialogue, elapsed), info);
+        EventLayout layout = engine.Layout(segmenter.Segment(document, info, dialogue, elapsed), info, cachedGlyphScaleX);
         layout.AnimationSlot = AnimationSlot(layout, elapsed);
         if (cached is not null)
         {
@@ -876,4 +976,7 @@ public sealed class AssSubtitleRenderer : IDisposable
         Outline,
         Fill,
     }
+
+    /// <summary>The shear an event is drawn under, about its block's top-left corner, and that shear's inverse in glyph space.</summary>
+    private readonly record struct EventLean(float ShearX, float ShearY, float BlockX, float BlockY, SKMatrix Inverse);
 }

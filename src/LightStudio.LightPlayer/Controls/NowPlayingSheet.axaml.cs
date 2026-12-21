@@ -256,6 +256,7 @@ public partial class NowPlayingSheet : UserControl
             {
                 sheet.Abandon();
                 sheetPointerId = null;
+                ViewModel?.ReleaseUnusedContent();
             }
 
             return;
@@ -323,6 +324,13 @@ public partial class NowPlayingSheet : UserControl
         }
 
         sheet.SettleTo(target);
+
+        // Closing from where the card already rests changes no progress, so nothing else releases
+        // the content built when the press began.
+        if (!expanded)
+        {
+            ViewModel?.ReleaseUnusedContent();
+        }
     }
 
     // Places the card and cross-fades the compact mini player against the full page. Called for

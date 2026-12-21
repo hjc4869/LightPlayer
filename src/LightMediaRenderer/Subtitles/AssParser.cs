@@ -148,11 +148,22 @@ internal static class AssParser
             if (TryParseInt(value, out int layoutY) && layoutY > 0)
                 info.LayoutResY = layoutY;
         }
+        else if (key.Equals("LayoutResX", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryParseInt(value, out int layoutX) && layoutX > 0)
+                info.LayoutResX = layoutX;
+        }
         else if (key.Equals("ScaledBorderAndShadow", StringComparison.OrdinalIgnoreCase))
         {
             info.ScaledBorderAndShadow = value.StartsWith("y", StringComparison.OrdinalIgnoreCase) ||
                                          value.StartsWith("1", StringComparison.Ordinal) ||
                                          value.StartsWith("t", StringComparison.OrdinalIgnoreCase);
+        }
+        else if (key.Equals("Kerning", StringComparison.OrdinalIgnoreCase))
+        {
+            info.Kerning = value.StartsWith("y", StringComparison.OrdinalIgnoreCase) ||
+                           value.StartsWith("1", StringComparison.Ordinal) ||
+                           value.StartsWith("t", StringComparison.OrdinalIgnoreCase);
         }
         else if (key.Equals("Title", StringComparison.OrdinalIgnoreCase))
         {
@@ -307,7 +318,7 @@ internal static class AssParser
         => TryParseInt(value, out int number) && number != 0;
 
     private static double ParseDouble(string value, double fallback)
-        => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double result)
+        => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double result) && double.IsFinite(result)
             ? result
             : fallback;
 

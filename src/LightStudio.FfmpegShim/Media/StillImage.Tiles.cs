@@ -110,9 +110,9 @@ public static unsafe partial class StillImage
             AVCodecParameters* primary = (AVCodecParameters*)tiles[0].Parameters;
             ApplyTileGridOrientation(mosaic, metadata);
             ReadOrientation(metadata, primary, hasExif, exifRotation, exifMirror, out int rotation, out bool mirror);
-            AVPacketSideData* sideData = primary->coded_side_data != null && primary->nb_coded_side_data > 0
-                ? av_packet_side_data_get(primary->coded_side_data, primary->nb_coded_side_data, AVPacketSideDataType.AV_PKT_DATA_ICC_PROFILE)
-                : null;
+            AVPacketSideData* sideData = GetTileGridProfile(grid);
+            if (sideData == null && primary->coded_side_data != null && primary->nb_coded_side_data > 0)
+                sideData = av_packet_side_data_get(primary->coded_side_data, primary->nb_coded_side_data, AVPacketSideDataType.AV_PKT_DATA_ICC_PROFILE);
             byte[] profile = sideData != null && sideData->data != null && sideData->size is > 0 and <= 4 * 1024 * 1024
                 ? new ReadOnlySpan<byte>(sideData->data, (int)sideData->size).ToArray() : [];
             var result = new TileSource(tiles.ToArray(), grid->width, grid->height, rotation, mirror,

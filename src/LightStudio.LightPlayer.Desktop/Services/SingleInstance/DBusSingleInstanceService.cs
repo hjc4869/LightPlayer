@@ -43,6 +43,11 @@ internal sealed class DBusSingleInstanceService : IPathMethodHandler, ISingleIns
 
     private readonly string appId;
     private readonly string objectPath;
+    private readonly object gate = new();
+    private readonly List<IReadOnlyList<string>> pendingFileRequests = new();
+    private Action<IReadOnlyList<string>>? filesOpened;
+    private Action? activated;
+    private int pendingActivations;
     private DBusConnection? connection;
     private bool disposed;
 
@@ -52,9 +57,63 @@ internal sealed class DBusSingleInstanceService : IPathMethodHandler, ISingleIns
         this.objectPath = objectPath;
     }
 
-    public event Action<IReadOnlyList<string>>? FilesOpened;
+    public event Action<IReadOnlyList<string>>? FilesOpened
+    {
+        add
+        {
+            IReadOnlyList<string>[] pending;
+            lock (gate)
+            {
+                filesOpened += value;
+                pending = pendingFileRequests.ToArray();
+                pendingFileRequests.Clear();
+            }
 
-    public event Action? Activated;
+            if (value is not null)
+            {
+                foreach (var paths in pending)
+                {
+                    value(paths);
+                }
+            }
+        }
+        remove
+        {
+            lock (gate)
+            {
+                filesOpened -= value;
+            }
+        }
+    }
+
+    public event Action? Activated
+    {
+        add
+        {
+            int pending;
+            lock (gate)
+            {
+                activated += value;
+                pending = pendingActivations;
+                pendingActivations = 0;
+            }
+
+            if (value is not null)
+            {
+                for (var i = 0; i < pending; i++)
+                {
+                    value();
+                }
+            }
+        }
+        remove
+        {
+            lock (gate)
+            {
+                activated -= value;
+            }
+        }
+    }
 
     // ---- IPathMethodHandler --------------------------------------------
 
@@ -203,7 +262,7 @@ internal sealed class DBusSingleInstanceService : IPathMethodHandler, ISingleIns
             {
                 case "Activate":
                     ReplyEmpty(context);
-                    Activated?.Invoke();
+                    Dispatch([]);
                     return default;
 
                 case "Open":
@@ -238,15 +297,39 @@ internal sealed class DBusSingleInstanceService : IPathMethodHandler, ISingleIns
         }
 
         ReplyEmpty(context);
+        Dispatch(targets);
+    }
 
-        if (targets.Count > 0)
+    // Requests that arrive before the app subscribes are held and replayed on subscription.
+    private void Dispatch(IReadOnlyList<string> paths)
+    {
+        if (paths.Count > 0)
         {
-            FilesOpened?.Invoke(targets);
+            Action<IReadOnlyList<string>>? handler;
+            lock (gate)
+            {
+                handler = filesOpened;
+                if (handler is null)
+                {
+                    pendingFileRequests.Add(paths);
+                }
+            }
+
+            handler?.Invoke(paths);
+            return;
         }
-        else
+
+        Action? activationHandler;
+        lock (gate)
         {
-            Activated?.Invoke();
+            activationHandler = activated;
+            if (activationHandler is null)
+            {
+                pendingActivations++;
+            }
         }
+
+        activationHandler?.Invoke();
     }
 
     private static void ReplyEmpty(MethodContext context)
@@ -262,5 +345,12 @@ internal sealed class DBusSingleInstanceService : IPathMethodHandler, ISingleIns
         disposed = true;
         connection?.Dispose();
         connection = null;
+        lock (gate)
+        {
+            filesOpened = null;
+            activated = null;
+            pendingFileRequests.Clear();
+            pendingActivations = 0;
+        }
     }
 }

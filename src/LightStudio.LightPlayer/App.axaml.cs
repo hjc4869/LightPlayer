@@ -310,8 +310,20 @@ public partial class App : Application
 
     private void OnFileActivated(object? sender, ActivatedEventArgs e)
     {
+        // Clicking the Dock icon brings back a library window closed to the background; AppKit
+        // restores visible and minimized windows itself.
+        if (e.Kind == ActivationKind.Reopen)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!awaitingDesktopActivation && desktopLifetime?.MainWindow is { IsVisible: false })
+                    ActivateMainWindow();
+            });
+            return;
+        }
+
         // A lightplayer: URL only brings the application forward. Other non-file activation
-        // kinds (reopen, background, other protocols) are ignored.
+        // kinds (background, other protocols) are ignored.
         if (e is ProtocolActivatedEventArgs protocolActivated &&
             string.Equals(protocolActivated.Uri.Scheme, FileActivation.WakeScheme, StringComparison.OrdinalIgnoreCase))
         {
@@ -386,9 +398,19 @@ public partial class App : Application
         }
         else if (remaining.Count > 0)
         {
-            bootstrapper?.OpenActivationTargets(remaining);
+            // During first-run setup there is no shell yet; the one built when setup completes opens them.
+            if (shellReady)
+                bootstrapper?.OpenActivationTargets(remaining);
+            else
+                startupActivationTargets = [.. startupActivationTargets, .. remaining];
             ActivateMainWindow();
         }
+    }
+
+    private void OnAboutMenuClick(object? sender, EventArgs e)
+    {
+        if (desktopLifetime?.MainWindow?.DataContext is ViewModels.MainWindowViewModel { Shell: { } shell })
+            shell.AboutCommand.Execute(null);
     }
 
     private void OnActivatedFromSecondary()

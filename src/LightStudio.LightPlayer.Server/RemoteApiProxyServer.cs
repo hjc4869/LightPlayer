@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Threading;
@@ -28,6 +29,7 @@ internal sealed class RemoteApiProxyServer : IDisposable
     private const int MaximumWhitelistedTargets = 64;
 
     private static readonly TimeSpan ForwardTargetProbeTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan UpstreamConnectTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan ForwardTargetWhitelistLifetime = TimeSpan.FromMinutes(5);
 
     /// <summary>How long a relayed closing handshake may wait for the other end to answer it.</summary>
@@ -43,6 +45,13 @@ internal sealed class RemoteApiProxyServer : IDisposable
         "Trailer",
         "Transfer-Encoding",
         "Upgrade",
+    };
+
+    /// <summary>Cookies belong to the relay's own site, so none pass between it and a target.</summary>
+    private static readonly HashSet<string> CookieHeaders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Cookie",
+        "Set-Cookie",
     };
 
     private readonly string? staticFilesPath;
@@ -67,12 +76,39 @@ internal sealed class RemoteApiProxyServer : IDisposable
         {
             AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
+            ConnectTimeout = UpstreamConnectTimeout,
+            ConnectCallback = ConnectUpstreamAsync,
             PooledConnectionIdleTimeout = TimeSpan.FromSeconds(10),
             UseCookies = false,
         })
         {
             Timeout = Timeout.InfiniteTimeSpan,
         };
+    }
+
+    /// <summary>
+    /// Opens a target connection with TCP keep-alive, so a target that goes away mid-request, such as
+    /// a host that sleeps, fails the relay instead of holding its slot for good.
+    /// </summary>
+    private static async ValueTask<Stream> ConnectUpstreamAsync(
+        SocketsHttpConnectionContext context,
+        CancellationToken cancellationToken)
+    {
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try
+        {
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 30);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 10);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 3);
+            await socket.ConnectAsync(context.DnsEndPoint, cancellationToken).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     public void Start()
@@ -237,6 +273,14 @@ internal sealed class RemoteApiProxyServer : IDisposable
         long requestId,
         CancellationToken cancellationToken)
     {
+        if (!IsSameOriginOrNonBrowser(context.Request))
+        {
+            throw new ProxyRequestException(
+                HttpStatusCode.Forbidden,
+                "origin_not_allowed",
+                "This origin may not open a packet stream.");
+        }
+
         var targetOrigin = ParseTargetOrigin(
             context.Request.QueryString[RemoteStreamDefaults.ForwardTargetQuery]);
         await EnsureTargetWhitelistedAsync(targetOrigin, cancellationToken).ConfigureAwait(false);
@@ -255,7 +299,7 @@ internal sealed class RemoteApiProxyServer : IDisposable
         // still be reported as an ordinary HTTP failure.
         try
         {
-            await upstream.ConnectAsync(destination, cancellationToken).ConfigureAwait(false);
+            await upstream.ConnectAsync(destination, httpClient, cancellationToken).ConfigureAwait(false);
         }
         catch (WebSocketException exception)
         {
@@ -541,6 +585,28 @@ internal sealed class RemoteApiProxyServer : IDisposable
         "invalid_forward_target",
         "The forward target did not return a valid Light Media Center API v1 server response.");
 
+    /// <summary>
+    /// Browsers apply no CORS to a WebSocket handshake, so a page from another site could otherwise
+    /// relay sockets through this proxy to any server it reaches. The proxy's own page is identified
+    /// by the host it was requested from, directly or through a reverse proxy.
+    /// </summary>
+    private static bool IsSameOriginOrNonBrowser(HttpListenerRequest request)
+    {
+        var origin = request.Headers["Origin"];
+        if (string.IsNullOrEmpty(origin))
+        {
+            return true;
+        }
+
+        if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var parsed) || parsed.Scheme is not ("http" or "https"))
+        {
+            return false;
+        }
+
+        return string.Equals(parsed.Authority, request.UserHostName, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(parsed.Authority, request.Headers["X-Forwarded-Host"]?.Split(',')[0].Trim(), StringComparison.OrdinalIgnoreCase);
+    }
+
     private static Uri ParseTargetOrigin(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -574,6 +640,7 @@ internal sealed class RemoteApiProxyServer : IDisposable
         {
             if (name is null ||
                 HopByHopHeaders.Contains(name) ||
+                CookieHeaders.Contains(name) ||
                 nominated.Contains(name) ||
                 string.Equals(name, "Host", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(name, ForwardTargetHeader, StringComparison.OrdinalIgnoreCase))
@@ -600,6 +667,7 @@ internal sealed class RemoteApiProxyServer : IDisposable
         foreach (var header in source.Headers.Concat(source.Content.Headers))
         {
             if (HopByHopHeaders.Contains(header.Key) ||
+                CookieHeaders.Contains(header.Key) ||
                 nominated.Contains(header.Key) ||
                 string.Equals(header.Key, "Content-Length", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(header.Key, "Content-Type", StringComparison.OrdinalIgnoreCase))

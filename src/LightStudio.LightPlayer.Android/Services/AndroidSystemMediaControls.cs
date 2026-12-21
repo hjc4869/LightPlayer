@@ -23,6 +23,8 @@ namespace LightStudio.LightPlayer.Android.Services;
 internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDisposable
 {
     private const string ChannelId = "im.hjc.LightPlayer.playback";
+    private const int MaxArtworkDimension = 1024;
+    private const long ProgressDriftMs = 1000;
 
     /// <summary>Set to the live instance so <see cref="MediaPlaybackService"/> can route transport actions back.</summary>
     public static AndroidSystemMediaControls Instance { get; private set; }
@@ -52,6 +54,10 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
     private Bitmap artwork;
     private long positionMs;
     private long durationMs;
+    // The position last handed to the session, which the OS extrapolates from while playing.
+    private long publishedPositionMs;
+    private long publishedAtMs;
+    private bool publishedPlaying;
     private bool isPlaying;
     private bool hasItem;
     private bool serviceRunning;
@@ -175,6 +181,7 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
     public void SetPlaybackProgress(TimeSpan position, TimeSpan duration)
     {
         bool durationChanged;
+        bool drifted;
         lock (gate)
         {
             var pos = (long)Math.Max(0, position.TotalMilliseconds);
@@ -182,19 +189,24 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
             durationChanged = dur != durationMs;
             positionMs = pos;
             durationMs = dur;
+            var expected = publishedPositionMs + (publishedPlaying ? SystemClock.ElapsedRealtime() - publishedAtMs : 0);
+            drifted = Math.Abs(pos - expected) > ProgressDriftMs;
         }
 
         // The seek-bar length is carried by the session metadata, so it only needs a
-        // rebuild when the duration actually changes (a new track). The position is
-        // published on every tick through the (cheap) playback state, from which the OS
-        // interpolates using the reported speed. Neither path touches the foreground
-        // notification, which reads position/duration straight from the session.
+        // rebuild when the duration actually changes (a new track). The OS interpolates the
+        // position from the playback state at the reported speed, so the state is published
+        // again only when the position moves away from that (a seek). Neither path touches
+        // the foreground notification, which reads position/duration straight from the session.
         if (durationChanged)
         {
             UpdateMetadata();
         }
 
-        UpdatePlaybackState();
+        if (durationChanged || drifted)
+        {
+            UpdatePlaybackState();
+        }
     }
 
     // ---- Transport callbacks routed from the session / notification (any thread) ----
@@ -378,6 +390,9 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
             pos = positionMs;
             playing = isPlaying;
             item = hasItem;
+            publishedPositionMs = pos;
+            publishedAtMs = SystemClock.ElapsedRealtime();
+            publishedPlaying = playing && item;
         }
 
         const long actions = PlaybackState.ActionPlay
@@ -598,7 +613,31 @@ internal sealed class AndroidSystemMediaControls : ISystemMediaControls, IDispos
 
         try
         {
-            return BitmapFactory.DecodeByteArray(artworkContent, 0, artworkContent.Length);
+            // The session and notification scale artwork down anyway, so its longer edge is capped near that size.
+            var bounds = new BitmapFactory.Options { InJustDecodeBounds = true };
+            BitmapFactory.DecodeByteArray(artworkContent, 0, artworkContent.Length, bounds);
+            var longest = Math.Max(bounds.OutWidth, bounds.OutHeight);
+            var sampleSize = 1;
+            while (longest / (sampleSize * 2) >= MaxArtworkDimension)
+            {
+                sampleSize *= 2;
+            }
+
+            var bitmap = BitmapFactory.DecodeByteArray(
+                artworkContent, 0, artworkContent.Length, new BitmapFactory.Options { InSampleSize = sampleSize });
+            if (bitmap is null || Math.Max(bitmap.Width, bitmap.Height) <= MaxArtworkDimension)
+            {
+                return bitmap;
+            }
+
+            var scale = (double)MaxArtworkDimension / Math.Max(bitmap.Width, bitmap.Height);
+            var scaled = Bitmap.CreateScaledBitmap(
+                bitmap,
+                Math.Max(1, (int)Math.Round(bitmap.Width * scale)),
+                Math.Max(1, (int)Math.Round(bitmap.Height * scale)),
+                true);
+            bitmap.Recycle();
+            return scaled;
         }
         catch (Exception)
         {

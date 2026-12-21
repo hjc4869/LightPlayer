@@ -675,13 +675,20 @@ internal sealed class CoreAudioOutputDevice : IAudioOutputDevice
                 CoreAudioNative.AudioObjectGetPropertyData(
                     device, &bufferSizeAddress, 0, null, &bufferSize, &bufferFrames),
                 "read the output buffer frame size");
+            // Rate conversion pulls more client frames per slice than the device renders, and other
+            // apps can raise the shared device buffer size later.
+            var deviceRate = CoreAudioNative.TryGetFloat64(
+                device, CoreAudioNative.DeviceNominalSampleRate, CoreAudioNative.ScopeGlobal, out var rate) && rate > 0
+                ? rate
+                : Format.SampleRate;
+            var maxFrames = (uint)Math.Max(4096, Math.Ceiling(bufferFrames * Math.Max(1.0, Format.SampleRate / deviceRate)) + 128);
             CheckStatus(
                 CoreAudioNative.AudioUnitSetProperty(
                     openedUnit,
                     CoreAudioNative.AudioUnitProperty_MaximumFramesPerSlice,
                     CoreAudioNative.AudioUnitScope_Global,
                     0,
-                    &bufferFrames,
+                    &maxFrames,
                     sizeof(uint)),
                 "set the maximum render frame count");
 

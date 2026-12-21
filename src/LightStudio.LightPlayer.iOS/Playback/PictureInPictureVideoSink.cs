@@ -155,6 +155,8 @@ internal sealed unsafe class PictureInPictureVideoSink : IVideoSink
 
             try
             {
+                // This thread never ends, so the objects each frame autoreleases are drained per frame.
+                using var pool = new NSAutoreleasePool();
                 Show(frame);
             }
             catch (Exception exception)

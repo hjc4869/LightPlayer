@@ -139,6 +139,7 @@ public class MediaIndexer
         }
 
         var enumerationComplete = true;
+        var inaccessibleFolders = new List<string>();
         var walk = new FolderWalkSet(pathComparer);
         foreach (var root in folders)
         {
@@ -151,7 +152,8 @@ public class MediaIndexer
                 try
                 {
                     await budget.YieldAsync();
-                    if (!await walk.TryEnterAsync(current, parent, cancellationToken).ConfigureAwait(false))
+                    if (excluded.Any(path => current.IsSubPathOf(path)) ||
+                        !await walk.TryEnterAsync(current, parent, cancellationToken).ConfigureAwait(false))
                     {
                         continue;
                     }
@@ -166,11 +168,6 @@ public class MediaIndexer
                         .ConfigureAwait(false);
                     if (disc is not null)
                     {
-                        if (excluded.Any(path => current.IsSubPathOf(path)))
-                        {
-                            continue;
-                        }
-
                         if (discPlatform is null || !discPlatform.SupportsVideoDisc(disc.MediaKind))
                         {
                             continue;
@@ -239,7 +236,7 @@ public class MediaIndexer
                 }
                 catch (Exception ex) when (FileAccessErrors.IsAccessDenied(ex))
                 {
-                    enumerationComplete = false;
+                    inaccessibleFolders.Add(current);
                     AppLog.Warning("Library.Scan", $"Skipping inaccessible media folder {current}.", ex);
                 }
                 catch (Exception ex)
@@ -259,7 +256,8 @@ public class MediaIndexer
 
         if (enumerationComplete && removeMissingFiles && !cancellationToken.IsCancellationRequested)
         {
-            await RemoveDeletedAsync(known, knownImages, seen, exceptions, cancellationToken).ConfigureAwait(false);
+            await RemoveDeletedAsync(known, knownImages, seen, inaccessibleFolders, exceptions, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -325,12 +323,14 @@ public class MediaIndexer
                     MediaContainerFormats.DiscImage.Contains(Path.GetExtension(candidate.Path));
 
                 if (existing is not null &&
-                    existing.FileLastModifiedDate >= lastModified &&
-                    (!isDisc ||
-                        (existing.MediaKind != VideoMediaKind.File &&
+                    (!isDisc
+                        ? existing.FileLastModifiedDate == lastModified &&
+                            (candidate.FileSize <= 0 || existing.FileSize == candidate.FileSize)
+                        : existing.FileLastModifiedDate >= lastModified &&
+                            existing.MediaKind != VideoMediaKind.File &&
                             (candidate.MediaKind == VideoMediaKind.File ||
                                 existing.MediaKind == candidate.MediaKind) &&
-                            existing.FileSize == candidate.FileSize)))
+                            existing.FileSize == candidate.FileSize))
                 {
                     // Content is unchanged, but its library root or a sidecar may have changed since
                     // the last scan, or a sidecar's own stream table may have changed.
@@ -607,6 +607,7 @@ public class MediaIndexer
         IReadOnlyDictionary<string, DbVideoFile> known,
         IReadOnlyDictionary<string, DbImageFile> knownImages,
         ConcurrentDictionary<string, byte> seen,
+        IReadOnlyList<string> inaccessibleFolders,
         ConcurrentBag<Tuple<string, Exception>> exceptions,
         CancellationToken cancellationToken)
     {
@@ -619,7 +620,7 @@ public class MediaIndexer
             foreach (var file in deleted)
             {
                 await budget.YieldAsync();
-                if (seen.ContainsKey(file.Key)) continue;
+                if (seen.ContainsKey(file.Key) || inaccessibleFolders.Any(folder => file.Key.IsSubPathOf(folder))) continue;
                 batch.Add((file.Id, file.IsImage));
                 if (batch.Count == 30)
                     await FlushAsync().ConfigureAwait(false);

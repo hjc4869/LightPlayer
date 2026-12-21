@@ -1531,6 +1531,12 @@
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve">
     <value>字幕轨道</value>
   </data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve">
+    <value>正在加载字幕...</value>
+  </data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve">
+    <value>跳过</value>
+  </data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve">
     <value>字体大小</value>
   </data>
@@ -1798,6 +1804,7 @@
   <data name="RemoteLibraries_StatusIncompatible" xml:space="preserve"><value>服务器不兼容</value></data>
   <data name="RemoteLibraries_StatusDisabled" xml:space="preserve"><value>已禁用</value></data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve"><value>正在刷新</value></data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve"><value>正在保存</value></data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve"><value>移除远程媒体库</value></data>
   <data name="RemoteLibraries_RemoveMessageFormat" xml:space="preserve"><value>确定要移除“{0}”吗？播放列表和队列中的引用将保持不可用，缓存的数据会被删除。</value></data>
   <data name="RemoteLibraries_AddHeader" xml:space="preserve"><value>添加远程媒体库</value></data>
@@ -2252,4 +2259,19 @@
   <data name="BrowserLinkSettings_PairedEmpty" xml:space="preserve"><value>尚未配对任何浏览器。</value></data>
   <data name="BrowserLinkSettings_PairedOnFormat" xml:space="preserve"><value>配对于 {0}</value></data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve"><value>移除</value></data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve">
+    <value>在后台保持运行</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve">
+    <value>关闭窗口后音乐会继续播放，应用会保留在菜单栏中。</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve">
+    <value>关闭窗口后音乐会继续播放，应用会保留在系统托盘中。</value>
+  </data>
+  <data name="TrayIcon_Open" xml:space="preserve">
+    <value>打开 Light Media Center</value>
+  </data>
+  <data name="TrayIcon_Quit" xml:space="preserve">
+    <value>退出 Light Media Center</value>
+  </data>
 </root>

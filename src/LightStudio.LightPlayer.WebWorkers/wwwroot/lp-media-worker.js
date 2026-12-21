@@ -13,10 +13,14 @@ const viewerJobs = Math.min(2, Math.max(1, threadLimit - 3));
 const poolThreads = bulkJobs + viewerJobs + 1;
 const poolLimit = Math.max(poolThreads, threadLimit);
 const pumpBudgetMilliseconds = 8;
+// Chunks whose packets carry no timestamp are numbered down from here; their frames are timed on output.
+const untimedChunks = -(2 ** 52);
 const statusIntervalMilliseconds = 250;
 const webCodecs = new Map();
 const payloadMethods = new Set(["probeVideo", "albumCover", "image", "bitmapSubtitles", "bitmapSubtitlePackets", "photoExport", "photoThumbnail"]);
 const frameMethods = new Set(["photoOpen", "photoTiles", "photoAnimationRead"]);
+// Commands that can fail before opening their source, which is then closed here.
+const sourceMethods = new Set(["image", "photoThumbnail", "photoExport", "probeVideo"]);
 const updates = { allowances: new Map(), releases: [], positions: new Map(), speeds: new Map(), faults: [] };
 const pendingFrames = { frames: [], objects: [] };
 let runtime;
@@ -160,8 +164,7 @@ async function call(method, args) {
             break;
         }
     }
-    const source = method === "photoThumbnail" || method === "photoExport" || method === "probeVideo"
-        ? JSON.parse(args).source : null;
+    const source = sourceMethods.has(method) ? JSON.parse(args).source : null;
     let result;
     try {
         result = await worker.Call(method, args);
@@ -313,7 +316,7 @@ async function createVideoDecoder(request) {
     if (chosen) {
         const inBand = chosen.video.codec === "h264" && !chosen.config.description && chosen.video.extra.length ? chosen.video.extra : null;
         const record = { id: result.decoder, config: chosen.config, video: chosen.video, inBand, decoder: null, frames: [], frameBytes: 0,
-            submittedFrames: 0, decoderCapacity: 32, needsKey: true, serial: 0, minimumPts: 0, allowance: 0, sent: 0,
+            submittedFrames: 0, decoderCapacity: 32, needsKey: true, serial: 0, minimumPts: 0, untimed: 0, allowance: 0, sent: 0,
             flushedSerial: -1, endedSerial: -1, exporting: false, exportAgain: false, failed: false, hasOutput: false,
             copyBuffers: [], copyBufferLength: 0, copyBufferCapacity: Math.max(0, request.framePoolSize ?? 0),
             copyBufferByteCapacity: Math.max(0, request.framePoolByteCapacity ?? 0) };
@@ -389,14 +392,31 @@ function canDecode(record) {
         record.submittedFrames + record.frames.length < record.decoderCapacity;
 }
 
+// Like the FFmpeg decoders, keeps the frame still on screen at the seek target.
+function endsBeforeTarget(frame, target) {
+    const start = frame.timestamp / 1000000;
+    return frame.duration ? start + frame.duration / 1000000 <= target : start + 0.000001 < target;
+}
+
+// Like the FFmpeg decoders, times a frame whose packet carried no timestamp one frame after the previous frame.
+function retime(record, frame) {
+    try {
+        const step = frame.duration ?? 1000000 / (record.video.frameRate || 30);
+        return new VideoFrame(frame, { timestamp: Number.isFinite(record.lastTimestamp) ? Math.round(record.lastTimestamp + step) : 0 });
+    } finally { frame.close(); }
+}
+
 function openVideo(record) {
     record.submittedFrames = 0;
     record.decoderCapacity = 32;
+    record.lastTimestamp = NaN;
     const decoder = new VideoDecoder({
         output(frame) {
             if (record.decoder !== decoder) { frame.close(); return; }
             record.submittedFrames = Math.max(0, record.submittedFrames - 1);
-            if (frame.timestamp / 1000000 + 0.000001 < record.minimumPts) { frame.close(); requestPump(); return; }
+            if (frame.timestamp <= untimedChunks) frame = retime(record, frame);
+            record.lastTimestamp = frame.timestamp;
+            if (endsBeforeTarget(frame, record.minimumPts)) { frame.close(); requestPump(); return; }
             if (record.frames.length >= record.decoderCapacity) {
                 frame.close();
                 failVideo(record, new Error("WebCodecs produced more frames than admitted chunks."));
@@ -453,7 +473,7 @@ function decodeVideo(id, serial, data, length, pts, duration, key) {
         bytes = runtime.localHeapViewU8().slice(data, data + length);
     }
     record.decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta",
-        timestamp: Math.round(pts * 1000000),
+        timestamp: Number.isFinite(pts) ? Math.round(pts * 1000000) : untimedChunks - ++record.untimed,
         duration: duration > 0 ? Math.max(1, Math.round(duration * 1000000)) : undefined,
         data: bytes }));
 }
@@ -571,12 +591,15 @@ async function takeVideo(record, frame) {
         const height = frame.visibleRect?.height ?? frame.codedHeight;
         // Codes from 0x10000 name log encodings the bitstream's own color description cannot express.
         const logEncoded = record.video.transfer >= 0x10000;
-        const primaries = logEncoded ? record.video.primaries :
+        // Browsers describe BT.2020 constant-luminance frames with default colors, so the stream's own codes stand.
+        const constantLuminance = record.video.matrix === 10;
+        const primaries = logEncoded || constantLuminance ? record.video.primaries :
             ({ bt709: 1, bt470bg: 5, smpte170m: 6, bt2020: 9, smpte432: 12 })[frame.colorSpace.primaries] ?? record.video.primaries;
-        const transfer = logEncoded ? record.video.transfer :
+        const transfer = logEncoded || constantLuminance ? record.video.transfer :
             ({ bt709: 1, smpte170m: 6, linear: 8, "iec61966-2-1": 13, pq: 16, hlg: 18 })[frame.colorSpace.transfer] ?? record.video.transfer;
-        const matrix = ({ rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6, "bt2020-ncl": 9 })[frame.colorSpace.matrix] ?? record.video.matrix;
-        const range = frame.colorSpace.fullRange == null ? record.video.range : frame.colorSpace.fullRange ? 2 : 1;
+        const matrix = constantLuminance ? record.video.matrix :
+            ({ rgb: 0, bt709: 1, bt470bg: 5, smpte170m: 6, "bt2020-ncl": 9 })[frame.colorSpace.matrix] ?? record.video.matrix;
+        const range = constantLuminance || frame.colorSpace.fullRange == null ? record.video.range : frame.colorSpace.fullRange ? 2 : 1;
         const planar = frame.format?.startsWith("I4") || frame.format === "NV12";
         const frameBits = Number(/P(10|12|16)$/.exec(frame.format || "")?.[1] || (frame.format ? 8 : 0));
         const requiredBits = Math.max(record.video.bits, frameBits);

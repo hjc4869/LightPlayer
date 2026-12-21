@@ -4,9 +4,8 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using LightStudio.LightPlayer.Models;
-using LightStudio.MediaLibraryCore.Tools;
 
-namespace LightStudio.LocalServices;
+namespace LightStudio.LightPlayer.Services;
 
 /// <summary>
 /// Reads and writes the extended M3U playlist format (<c>.m3u</c> / <c>.m3u8</c>).
@@ -47,7 +46,7 @@ public static class M3uPlaylistFormat
 
             var mediaItem = MediaReferenceUri.TryParse(line, out var parsed)
                 ? parsed
-                : new MediaItemKey(MediaReference.Local(PathUtils.ResolveRelativeTo(baseDirectory, line)), null);
+                : new MediaItemKey(MediaReference.Local(PlaylistEntryPath.ResolveRelativeTo(baseDirectory, line)), null);
             var resolvedPath = mediaItem.Media.Path;
             var title = string.IsNullOrWhiteSpace(pendingTitle)
                 ? Path.GetFileNameWithoutExtension(resolvedPath)
@@ -118,7 +117,8 @@ public static class M3uPlaylistFormat
             durationText = durationText[..attributesIndex];
         }
 
-        if (double.TryParse(durationText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) && seconds > 0)
+        if (double.TryParse(durationText, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) &&
+            seconds > 0 && seconds < TimeSpan.MaxValue.TotalSeconds)
         {
             duration = TimeSpan.FromSeconds(seconds);
         }

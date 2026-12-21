@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using System.Threading;
@@ -13,6 +14,12 @@ namespace LightStudio.RemoteApi;
 internal static class RemoteApiJson
 {
     private const int MaximumRequestBodyBytes = 2 * 1024 * 1024;
+
+    /// <summary>
+    /// How long a request body may take to arrive. The listener's request stream ignores
+    /// cancellation, so a client that stops sending is cut off instead of holding its request slot.
+    /// </summary>
+    private static readonly TimeSpan RequestBodyTimeout = TimeSpan.FromSeconds(30);
 
     public static async Task<T> ReadJsonAsync<T>(HttpListenerContext context, CancellationToken cancellationToken)
     {
@@ -28,12 +35,40 @@ internal static class RemoteApiJson
         }
 
         EnsureRequestBodySize(context.Request);
+        using var bodyTimeout = new CancellationTokenSource(RequestBodyTimeout);
+        using var abortStalled = bodyTimeout.Token.Register(static state => AbortStalled((HttpListenerResponse)state!), context.Response);
         using var input = new LimitedReadStream(context.Request.InputStream, MaximumRequestBodyBytes);
-        var value = await JsonSerializer.DeserializeAsync(
-            input,
-            JsonTypeInfo<T>(),
-            cancellationToken).ConfigureAwait(false);
+        T? value;
+        try
+        {
+            value = await JsonSerializer.DeserializeAsync(
+                input,
+                JsonTypeInfo<T>(),
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (bodyTimeout.IsCancellationRequested && exception is not RemoteApiException)
+        {
+            throw new HttpListenerException((int)SocketError.TimedOut, "The request body did not arrive in time.");
+        }
+
         return value ?? throw new RemoteApiException(HttpStatusCode.BadRequest, "empty_body", "A JSON request body is required.");
+    }
+
+    /// <summary>The managed listener sends the response head when aborting, so it is made a timeout first.</summary>
+    private static void AbortStalled(HttpListenerResponse response)
+    {
+        try
+        {
+            response.StatusCode = (int)HttpStatusCode.RequestTimeout;
+            response.KeepAlive = false;
+            response.ContentLength64 = 0;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        response.Abort();
     }
 
     private static void EnsureRequestBodySize(HttpListenerRequest request)

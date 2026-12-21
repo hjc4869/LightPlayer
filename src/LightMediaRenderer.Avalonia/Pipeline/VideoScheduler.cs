@@ -54,6 +54,12 @@ public sealed record VideoSyncOptions
     /// presented without waiting.
     /// </summary>
     public double MaximumDrawWaitSeconds { get; init; } = 0.05;
+
+    /// <summary>
+    /// Frames handed ahead of their time to a sink implementing <see cref="IVideoFrameQueue"/>. Each one keeps a
+    /// decoder surface, which the decoder's surface reserve accounts for.
+    /// </summary>
+    public int MaximumQueuedFrames { get; init; } = 2;
 }
 
 /// <summary>
@@ -74,6 +80,7 @@ public sealed class VideoScheduler
     private readonly StatisticsCollector statistics;
     private readonly VideoSyncOptions options;
     private readonly Func<int> currentSerial;
+    private readonly VideoPresentationTimeline timeline;
     private readonly AsyncSignal wake = new();
     private readonly object frameSync = new();
 
@@ -108,6 +115,7 @@ public sealed class VideoScheduler
         this.statistics = statistics;
         this.currentSerial = currentSerial;
         this.options = options ?? VideoSyncOptions.Default;
+        timeline = new VideoPresentationTimeline(clock, currentSerial, statistics);
     }
 
     /// <summary>Destination for frames that are due. May be swapped while playing.</summary>
@@ -320,6 +328,15 @@ public sealed class VideoScheduler
             bufferBypassed = false;
             if (frame.IsEndOfStream)
             {
+                // Frames already queued still have to reach the screen before playback counts as ended.
+                if (!stepping && Sink is IVideoFrameQueue { IsQueueEnabled: true, QueuedFrameCount: > 0 } draining)
+                {
+                    frame.Release();
+                    await WaitAsync(frameVersion, wakeVersion, options.MaximumSleepSeconds, token,
+                        draining.WaitForSpaceAsync(1, CancellationToken.None));
+                    continue;
+                }
+
                 frames.DropHead(frame);
 
                 // No picture will ever arrive for a step that is still waiting; release it so a
@@ -374,7 +391,9 @@ public sealed class VideoScheduler
                 continue;
             }
 
-            double delay = GetPresentationDelay(lead, options);
+            // A queueing sink picks the refresh each frame shows on itself, so frames go to it ahead of time.
+            IVideoFrameQueue? queue = Sink is IVideoFrameQueue { IsQueueEnabled: true } enabled ? enabled : null;
+            double delay = queue is null ? GetPresentationDelay(lead, options) : 0;
             if (delay > 0)
             {
                 frame.Release();
@@ -390,6 +409,23 @@ public sealed class VideoScheduler
             {
                 statistics.CountDroppedVideoFrame();
                 frames.DropHead(frame);
+                continue;
+            }
+
+            if (queue is not null)
+            {
+                if (queue.QueuedFrameCount >= options.MaximumQueuedFrames)
+                {
+                    frame.Release();
+                    await WaitAsync(frameVersion, wakeVersion, options.MaximumSleepSeconds, token,
+                        queue.WaitForSpaceAsync(options.MaximumQueuedFrames, CancellationToken.None));
+                    continue;
+                }
+
+                if (lead < -options.LateThresholdSeconds)
+                    statistics.CountLateVideoFrame();
+
+                PresentAndDrop(frame, lead, queue);
                 continue;
             }
 
@@ -476,10 +512,15 @@ public sealed class VideoScheduler
     /// tolerance early, and anchoring the clock at the moment of handover would credit the timeline
     /// with that lead, shortening every frame interval by it once video is the master clock.
     /// </param>
-    private void PresentAndDrop(VideoFrame frame, double lead = 0)
+    /// <param name="queue">
+    /// The sink to queue the frame on instead of presenting it; the queue counts the frame and its A/V offset once it
+    /// is shown.
+    /// </param>
+    private void PresentAndDrop(VideoFrame frame, double lead = 0, IVideoFrameQueue? queue = null)
     {
         clock.Video.SetAt(frame.Pts, frame.Serial, MediaTime.Now + Math.Max(0, lead));
-        statistics.AudioVideoDrift = frame.Pts - clock.Get();
+        if (queue is null)
+            statistics.AudioVideoDrift = frame.Pts - clock.Get();
 
         VideoFrame? previous;
         lock (frameSync)
@@ -492,7 +533,10 @@ public sealed class VideoScheduler
 
         try
         {
-            Sink?.Present(frame);
+            if (queue is not null)
+                queue.Enqueue(frame, timeline);
+            else
+                Sink?.Present(frame);
             Volatile.Write(ref sinkFailureReported, 0);
         }
         catch (Exception exception)
@@ -502,7 +546,8 @@ public sealed class VideoScheduler
                 AppLog.Error("Video.Rendering", "The video sink failed to present a frame.", exception);
         }
 
-        statistics.CountPresentedVideoFrame();
+        if (queue is null)
+            statistics.CountPresentedVideoFrame();
         frames.DropHead(frame);
         CompleteStep();
     }
@@ -591,21 +636,23 @@ public sealed class VideoScheduler
     /// canceled once another wait wins. <see cref="StopAsync"/> pulses <see cref="wake"/> after
     /// canceling, which ends a wait without a delay.
     /// </remarks>
-    private async Task WaitAsync(int frameVersion, int wakeVersion, double? delay, CancellationToken token)
+    private async Task WaitAsync(int frameVersion, int wakeVersion, double? delay, CancellationToken token,
+        Task? other = null)
     {
         Task available = frames.WaitForChangeAsync(frameVersion, CancellationToken.None);
         Task control = wake.WaitAsync(wakeVersion, CancellationToken.None);
+        other ??= control;
         Task completed;
         if (delay is { } seconds)
         {
             using var wait = CancellationTokenSource.CreateLinkedTokenSource(token);
-            completed = await Task.WhenAny(available, control, Task.Delay(
+            completed = await Task.WhenAny(available, control, other, Task.Delay(
                 TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(seconds * 1000))), wait.Token));
             wait.Cancel();
         }
         else
         {
-            completed = await Task.WhenAny(available, control);
+            completed = await Task.WhenAny(available, control, other);
         }
         token.ThrowIfCancellationRequested();
         if (!completed.IsCanceled)

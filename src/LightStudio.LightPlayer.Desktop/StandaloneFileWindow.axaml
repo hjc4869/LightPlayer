@@ -2,6 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:strings="using:LightStudio.LightPlayer.Strings"
         xmlns:pages="using:LightStudio.LightPlayer.ViewModels.Pages"
+        xmlns:lmr="using:LightMediaRenderer.Avalonia.Controls"
         x:Class="LightStudio.LightPlayer.Desktop.StandaloneFileWindow"
         x:ClassModifier="internal"
         x:DataType="pages:PageViewModelBase"
@@ -9,6 +10,7 @@
         Width="1000" Height="700" MinWidth="320" MinHeight="240">
     <Border x:Name="ClientWindowFrame" ClipToBounds="True" Background="Black">
         <Panel>
+            <lmr:VideoSurfaceProbe x:Name="SurfaceProbe" />
             <ContentControl x:Name="MediaHost"
                             HorizontalContentAlignment="Stretch"
                             VerticalContentAlignment="Stretch" />

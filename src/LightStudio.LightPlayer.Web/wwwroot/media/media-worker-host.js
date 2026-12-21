@@ -3,8 +3,8 @@
 // to the renderer's textures from there, so pixels never pass through the page runtime's managed memory.
 import { PageSources } from "./worker/source-bridge.js";
 import { resolveMediaFile } from "../file-system-access.js";
-import { retainFrame, releaseFrame, uploadPlane, releaseTexture, currentContext, diagnostics } from "./gpu-planes.js";
-export { releaseFrame, uploadPlane, releaseTexture, currentContext };
+import { retainFrame, releaseFrame, uploadPlane, releaseTexture, currentContext, enterContext, restoreContext, diagnostics } from "./gpu-planes.js";
+export { releaseFrame, uploadPlane, releaseTexture, currentContext, enterContext, restoreContext };
 
 const workerUrl = new URL("./worker/lp-media-worker.js", import.meta.url);
 const workers = new Map();

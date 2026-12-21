@@ -29,22 +29,24 @@ using VideoPlaybackRequest = LightStudio.LightPlayer.Models.VideoPlaybackRequest
 namespace LightStudio.LightPlayer.ViewModels.Pages;
 
 /// <summary>One entry of the playback page's own video list (never the music queue).</summary>
-public sealed class VideoListItemViewModel(DbVideoFile video, IRelayCommand<DbVideoFile> playCommand, bool isCurrent)
+public sealed class VideoListItemViewModel(SourcedVideo item, IRelayCommand<VideoListItemViewModel> playCommand, bool isCurrent)
 {
-    public DbVideoFile Video { get; } = video;
+    public SourcedVideo Item { get; } = item;
+
+    public DbVideoFile Video => Item.Value;
 
     /// <summary>Whether this is the entry on screen; the list is rebuilt whenever that changes.</summary>
     public bool IsCurrent { get; } = isCurrent;
 
-    public string Title { get; } = video.DisplayName ?? string.Empty;
+    public string Title { get; } = item.Value.DisplayName ?? string.Empty;
 
-    public string Duration { get; } = video.Duration > TimeSpan.Zero
-        ? video.Duration.TotalHours >= 1
-            ? video.Duration.ToString(@"h\:mm\:ss")
-            : video.Duration.ToString(@"m\:ss")
+    public string Duration { get; } = item.Value.Duration > TimeSpan.Zero
+        ? item.Value.Duration.TotalHours >= 1
+            ? item.Value.Duration.ToString(@"h\:mm\:ss")
+            : item.Value.Duration.ToString(@"m\:ss")
         : string.Empty;
 
-    public IRelayCommand<DbVideoFile> PlayCommand { get; } = playCommand;
+    public IRelayCommand<VideoListItemViewModel> PlayCommand { get; } = playCommand;
 }
 
 /// <summary>One entry of the subtitle picker; the entry with no track turns subtitles off.</summary>
@@ -390,6 +392,8 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             () => CanUsePictureInPicture);
         ToggleSubtitlesCommand = new RelayCommand(ToggleSubtitles);
         CycleSubtitleTrackCommand = new RelayCommand(CycleSubtitleTrack, () => SubtitleTracks.Count > 0);
+        CancelSubtitleLoadCommand = new RelayCommand(CancelSubtitleLoad);
+        SkipSubtitleWaitCommand = new RelayCommand(() => subtitleWait?.TrySetResult(true));
         CycleAudioTrackCommand = new RelayCommand(CycleAudioTrack, () => AudioTracks.Count > 1);
         ToggleMuteCommand = new RelayCommand(ToggleMute);
         GoToLocationCommand = new RelayCommand(() => GoToLocation?.Invoke(new(currentSourceId, currentVideo!)),
@@ -406,13 +410,13 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             IsPlaylistOpen = !IsPlaylistOpen;
         });
         ToggleShortcutsCommand = new RelayCommand(() => AreShortcutsVisible = !AreShortcutsVisible);
-        PlayVideoCommand = new RelayCommand<DbVideoFile>(video =>
+        PlayVideoCommand = new RelayCommand<VideoListItemViewModel>(entry =>
         {
-            if (video is not null)
+            if (entry is not null)
             {
                 _ = OpenAsync(
-                    new SourcedVideo(currentSourceId, video),
-                    Playlist.Select(entry => new SourcedVideo(currentSourceId, entry.Video)).ToList(),
+                    entry.Item,
+                    Playlist.Select(sibling => sibling.Item).ToList(),
                     resume: false,
                     persistPlaybackState: persistPlaybackState);
             }
@@ -508,6 +512,12 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     /// <summary>Steps to the next subtitle track, counting "off" as one of them.</summary>
     public IRelayCommand CycleSubtitleTrackCommand { get; }
 
+    /// <summary>Stops reading the selected subtitle and goes back to the one shown before.</summary>
+    public IRelayCommand CancelSubtitleLoadCommand { get; }
+
+    /// <summary>Starts playback without waiting for the subtitle, which goes on loading behind it.</summary>
+    public IRelayCommand SkipSubtitleWaitCommand { get; }
+
     public IRelayCommand CycleAudioTrackCommand { get; }
 
     public IRelayCommand ToggleMuteCommand { get; }
@@ -565,7 +575,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     public IRelayCommand ToggleShortcutsCommand { get; }
 
-    public IRelayCommand<DbVideoFile> PlayVideoCommand { get; }
+    public IRelayCommand<VideoListItemViewModel> PlayVideoCommand { get; }
 
     public IRelayCommand DismissErrorCommand { get; }
 
@@ -607,7 +617,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
     public bool IsMuted => Volume <= 0.0001d;
 
-    public bool IsPlaybackBusy => IsBuffering || IsStreamLoading;
+    public bool IsPlaybackBusy => IsBuffering || IsStreamLoading || IsWaitingForSubtitles;
 
     public string PlayPauseIconKey => IsPlaying ? "IconPause" : "IconPlay";
 
@@ -633,6 +643,8 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
     {
         stoppedByUser = false;
         ReleaseBrowserSession();
+        // A video still waiting for its subtitles gives way instead of holding this one back.
+        subtitleWait?.TrySetResult(false);
         await openSync.WaitAsync().ConfigureAwait(true);
         try
         {
@@ -643,6 +655,26 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             openSync.Release();
         }
     }
+
+    /// <summary>Replaces the list around the open video without reopening or interrupting it.</summary>
+    public void ReplaceSiblings(IReadOnlyList<SourcedVideo> siblings)
+    {
+        if (currentVideo is null || NavigationParameter is not VideoPlaybackRequest request)
+        {
+            return;
+        }
+
+        Playlist = BuildPlaylist(siblings, currentVideo);
+        NavigationParameter = request with { Siblings = siblings };
+    }
+
+    private List<VideoListItemViewModel> BuildPlaylist(IReadOnlyList<SourcedVideo> siblings, DbVideoFile current) =>
+        siblings
+            .Select(item => new VideoListItemViewModel(
+                item,
+                PlayVideoCommand,
+                item.SourceId == currentSourceId && string.Equals(item.Value.Path, current.Path, StringComparison.Ordinal)))
+            .ToList();
 
     private async Task OpenCoreAsync(
         SourcedVideo sourcedVideo,
@@ -675,15 +707,11 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
         SubtitleStyle.ApplySubtitleBrightness(saved);
         ShaderPackages.ApplyShaderPackageOverride(video, saved?.ShaderPackageOverride);
         externalTracks.ClearSubtitleSourceKinds();
+        DropSubtitleLoad();
         SubtitleBrowser.IsSubtitleBrowserOpen = false;
         Transcode.ResetTranscodeMenu(saved?.TranscodeOverride);
         MediaTitle = video.DisplayName ?? string.Empty;
-        Playlist = siblings
-            .Select(item => new VideoListItemViewModel(
-                item.Value,
-                PlayVideoCommand,
-                string.Equals(item.Value.Path, video.Path, StringComparison.Ordinal)))
-            .ToList();
+        Playlist = BuildPlaylist(siblings, video);
         NavigationParameter = new VideoPlaybackRequest(sourcedVideo, siblings);
 
         try
@@ -731,6 +759,10 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
         ApplySavedTracks(saved);
         ApplyDefaultSubtitle(saved);
+        if (!await WaitForSubtitlesAsync().ConfigureAwait(true) || disposed || !ReferenceEquals(currentVideo, video))
+        {
+            return;
+        }
 
         var resumeTo = resume && VideoPlaybackProgressPolicy.ShouldOfferResume(saved, DurationSeconds)
             ? saved!.PositionSeconds
@@ -1035,6 +1067,7 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
 
         double position = Player.Position.TotalSeconds;
         bool wasPlaying = IsPlaying;
+        DropSubtitleLoad();
 
         try
         {
@@ -1084,7 +1117,8 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             Seek(position);
         }
 
-        if (wasPlaying)
+        if (wasPlaying && await WaitForSubtitlesAsync().ConfigureAwait(true) && !disposed &&
+            ReferenceEquals(currentVideo, video))
         {
             Player.Play();
         }
@@ -1350,14 +1384,20 @@ public sealed partial class VideoPlayerPageViewModel : PageViewModelBase, INavig
             return;
         }
 
-        var index = Playlist
-            .Select((entry, position) => (entry, position))
-            .FirstOrDefault(pair => string.Equals(pair.entry.Video.Path, currentVideo.Path, StringComparison.Ordinal))
-            .position;
-        var next = index + delta;
-        if (next >= 0 && next < Playlist.Count)
+        var index = -1;
+        for (var i = 0; i < Playlist.Count; i++)
         {
-            PlayVideoCommand.Execute(Playlist[next].Video);
+            if (Playlist[i].IsCurrent)
+            {
+                index = i;
+                break;
+            }
+        }
+
+        var next = index + delta;
+        if (index >= 0 && next >= 0 && next < Playlist.Count)
+        {
+            PlayVideoCommand.Execute(Playlist[next]);
         }
     }
 

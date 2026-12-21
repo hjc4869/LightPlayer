@@ -28,6 +28,7 @@ public sealed class AppDelegate : AvaloniaAppDelegate<App>
     private RemoteLibraryManager? remoteLibraries;
     private IosStorage? storage;
     private IosMediaLibraryProvider? nativeLibrary;
+    private JsonAppSettingsStore? deviceSettings;
 
     protected override AppBuilder CustomizeAppBuilder(AppBuilder builder)
     {
@@ -49,7 +50,7 @@ public sealed class AppDelegate : AvaloniaAppDelegate<App>
         if (OperatingSystem.IsIOSVersionAtLeast(16))
             VideoToolboxVideoScaler.Register();
 
-        var deviceSettings = new JsonAppSettingsStore();
+        var deviceSettings = this.deviceSettings = new JsonAppSettingsStore();
         deviceSettings.InitializeNativeLibrary();
         LocalizedStrings.ApplyLanguage(deviceSettings.InterfaceLanguage);
         var multimediaPlatform = new SystemLibraryPlatformIO(new DesktopMultimediaPlatformIO(), new IosMediaLibraryReader());
@@ -123,12 +124,12 @@ public sealed class AppDelegate : AvaloniaAppDelegate<App>
 
     private async void OnActivated(object? sender, ActivatedEventArgs args)
     {
-        if (args is not FileActivatedEventArgs activation || storage is null) return;
+        if (args is not FileActivatedEventArgs activation || storage is null || deviceSettings is null) return;
         try
         {
             var paths = await storage.ImportMediaAsync(activation.Files.OfType<IStorageFile>().ToArray());
             if (paths.Count == 0 || Avalonia.Application.Current is not App app) return;
-            new JsonAppSettingsStore().InitialSetupCompleted = true;
+            deviceSettings.InitialSetupCompleted = true;
             app.CompletePairingLaunch();
             app.OpenFiles(paths);
         }

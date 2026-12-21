@@ -835,6 +835,7 @@
   // ---- recording ----
 
   function recordAppend(b, data) {
+    if (b.mirror.broken && !b.journal) return;
     const bytes = copyOf(data);
     b.mirror.push(bytes, b.config);
     if (b.journal) b.journal.push({ bytes });
@@ -1143,6 +1144,7 @@
         steps.push({ bytes: item.init.bytes });
         init = item.init;
       }
+      if (!views.length) return;
       if (!sameConfig(item.config, config)) {
         steps.push({ config: item.config });
         config = item.config;
@@ -1150,7 +1152,9 @@
       steps.push({ views });
     };
     for (const unit of replay.units) add(unit, unit.bytes);
-    if (replay.tail.init && replay.tail.bytes.length) add(replay.tail, replay.tail.bytes);
+    // The current initialization segment goes out even when no media follows it yet.
+    const tail = replay.tail;
+    if (tail.init && (tail.bytes.length || tail.init.type === tail.type)) add(tail, tail.bytes);
     return { steps, first, type, config };
   }
 

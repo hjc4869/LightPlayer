@@ -27,6 +27,11 @@ public interface IMediaDecodeSession : IAsyncDisposable
     double BufferedSeconds { get; }
     StreamingTimeline Timeline { get; }
     bool VideoBufferBlockedByAudio { get; }
+    /// <summary>
+    /// True once, in the current run, no sound was decoded or queued while the full video queues kept
+    /// the source from reading on to it, as in a long video-only intro.
+    /// </summary>
+    bool AudioBlockedByVideo { get; }
     IMediaFrameSource<VideoFrame> VideoFrames { get; }
     IMediaFrameSource<AudioFrame> AudioFrames { get; }
     IReadOnlyList<AudioTrack> AudioTracks { get; }
@@ -58,7 +63,7 @@ public interface IMediaDecodeSession : IAsyncDisposable
     Task<IReadOnlyList<AudioTrack>> AddExternalAudioAsync(string path);
     Task<IReadOnlyList<SubtitleTrack>> AddExternalSubtitleAsync(string path);
     Task<IReadOnlyList<SubtitleTrack>> AddSubtitleFileAsync(string path, byte[] content);
-    void SelectSubtitleTrack(SubtitleTrack? track);
+    Task<bool> SelectSubtitleTrackAsync(SubtitleTrack? track, CancellationToken cancellationToken = default);
     void UpdatePlaybackPosition(double position);
     void SetSpeed(double speed);
     void RequestVideoOutput(VideoOutputRequest? request);

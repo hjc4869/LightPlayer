@@ -292,9 +292,10 @@
                     </StackPanel>
                 </Border>
 
-                <!-- Stream loading / buffering indicator -->
-                <Border IsVisible="{Binding IsPlaybackBusy}"
-                        IsHitTestVisible="False"
+                <!-- Loading / buffering indicator; only the subtitle wait takes clicks, for its Skip link. -->
+                <Border x:Name="BusyPanel"
+                        IsVisible="{Binding IsPlaybackBusy}"
+                        IsHitTestVisible="{Binding IsWaitingForSubtitles}"
                         HorizontalAlignment="Center"
                         VerticalAlignment="Center"
                         Padding="18,14"
@@ -309,6 +310,18 @@
                                    TextAlignment="Center"
                                    TextWrapping="Wrap"
                                    Foreground="White" />
+                        <TextBlock IsVisible="{Binding IsWaitingForSubtitles}"
+                                   MaxWidth="280"
+                                   HorizontalAlignment="Center"
+                                   Text="{Binding VideoPlayer_SubtitleLoading, Source={x:Static strings:LocalizedStrings.Instance}}"
+                                   TextAlignment="Center"
+                                   TextWrapping="Wrap"
+                                   Foreground="White" />
+                        <Button Classes="link"
+                                IsVisible="{Binding IsWaitingForSubtitles}"
+                                HorizontalAlignment="Center"
+                                Command="{Binding SkipSubtitleWaitCommand}"
+                                Content="{Binding VideoPlayer_SkipSubtitleWait, Source={x:Static strings:LocalizedStrings.Instance}}" />
                     </StackPanel>
                 </Border>
 
@@ -543,6 +556,20 @@
                                                         </DataTemplate>
                                                     </ComboBox.ItemTemplate>
                                                 </ComboBox>
+                                                <Grid ColumnDefinitions="Auto,*,Auto"
+                                                      ColumnSpacing="8"
+                                                      IsVisible="{Binding IsSubtitleLoading}">
+                                                    <controls:LoadingSpinner Grid.Column="0" />
+                                                    <TextBlock Grid.Column="1"
+                                                               VerticalAlignment="Center"
+                                                               TextWrapping="Wrap"
+                                                               Text="{Binding VideoPlayer_SubtitleLoading, Source={x:Static strings:LocalizedStrings.Instance}}" />
+                                                    <Button Grid.Column="2"
+                                                            Classes="link"
+                                                            VerticalAlignment="Center"
+                                                            Command="{Binding CancelSubtitleLoadCommand}"
+                                                            Content="{Binding Common_Cancel, Source={x:Static strings:LocalizedStrings.Instance}}" />
+                                                </Grid>
 
                                                 <Grid ColumnDefinitions="Auto,*"
                                                       RowDefinitions="Auto,Auto"
@@ -989,7 +1016,7 @@
                                                     CornerRadius="0"
                                                     Padding="14,8"
                                                     Command="{Binding PlayCommand}"
-                                                    CommandParameter="{Binding Video}">
+                                                    CommandParameter="{Binding}">
                                                 <StackPanel Spacing="1">
                                                     <TextBlock Classes="playlistTitle"
                                                                Text="{Binding Title}"

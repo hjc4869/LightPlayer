@@ -1,7 +1,13 @@
 let sentinel = null;
+let pending = null;
 let wanted = false;
 
 async function acquire() {
+    // One request at a time, so overlapping calls cannot each take a lock that nothing releases.
+    while (pending) {
+        await pending;
+    }
+
     if (!wanted || sentinel) {
         return;
     }
@@ -11,13 +17,38 @@ async function acquire() {
         return;
     }
 
+    pending = request(wakeLock).finally(() => { pending = null; });
+    await pending;
+}
+
+async function request(wakeLock) {
+    let lock;
     try {
-        sentinel = await wakeLock.request('screen');
-        sentinel.addEventListener('release', () => { sentinel = null; });
+        lock = await wakeLock.request('screen');
     } catch {
         // Insecure context, a policy that forbids it, or a browser without the API: the display
         // keeps its own idle behavior.
-        sentinel = null;
+        return;
+    }
+
+    if (!wanted) {
+        await release(lock);
+        return;
+    }
+
+    sentinel = lock;
+    lock.addEventListener('release', () => {
+        if (sentinel === lock) {
+            sentinel = null;
+        }
+    });
+}
+
+async function release(lock) {
+    try {
+        await lock.release();
+    } catch {
+        // Already gone.
     }
 }
 
@@ -34,10 +65,6 @@ export async function setKeepScreenOn(value) {
     const held = sentinel;
     sentinel = null;
     if (held) {
-        try {
-            await held.release();
-        } catch {
-            // Already gone.
-        }
+        await release(held);
     }
 }

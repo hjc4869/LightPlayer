@@ -108,10 +108,6 @@ internal sealed partial class LibraryScanStatusViewModel : ObservableObject
             var result = await Task.Run(libraryScanService.ScanAsync);
             CompleteLocalScan(result.IndexedCount, result.Warnings.Count, failed: false);
             ApplyScanResult(result);
-            if (result.HasChanges)
-            {
-                reloadLibraryPages();
-            }
         }
         catch (Exception ex)
         {

@@ -326,7 +326,14 @@ internal sealed class MusicLibraryActions
                     reference.ArtistName,
                     reference.AlbumName,
                     albumGroupingKey: reference.AlbumGroupingKey);
-                if (!string.IsNullOrWhiteSpace(album.Value.Artist))
+                var tracks = string.IsNullOrWhiteSpace(album.Value.ArtistForQuery)
+                    ? await unifiedLibraryQueryService.GetAlbumTracksAsync(
+                        reference.SourceId,
+                        album.Value.Title,
+                        album.Value.ArtistForQuery,
+                        albumGroupingKey: album.Value.AlbumGroupingKey)
+                    : [];
+                if (LibraryItemReference.HasArtistPage(album.Value, tracks.Select(track => track.Value)))
                 {
                     var artistName = album.Value.Artist;
                     var artist = new UnifiedArtistReference(
@@ -764,13 +771,8 @@ internal sealed class MusicLibraryActions
         }
     }
 
-    public void PlayPlaylistItemsNext(IReadOnlyList<PlaylistItemModel> items)
-    {
-        for (var index = items.Count - 1; index >= 0; index--)
-        {
-            playbackController.InsertNext(items[index].ToPlaybackItem());
-        }
-    }
+    public void PlayPlaylistItemsNext(IReadOnlyList<PlaylistItemModel> items) =>
+        playbackController.InsertNextRange(items.Select(item => item.ToPlaybackItem()).ToList());
 
     public async Task SaveQueueAsPlaylistAsync(string name)
     {

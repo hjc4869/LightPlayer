@@ -12,6 +12,7 @@ using LightStudio.Logging;
 using LightStudio.MediaLibraryCore.IO;
 using LightStudio.MediaLibraryCore.Lyrics;
 using LightStudio.MediaLibraryCore.Lyrics.RuntimeApi;
+using LightStudio.MediaLibraryCore.Tools;
 
 namespace LightStudio.LightPlayer.Services;
 
@@ -58,8 +59,9 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
                 await using var stream = await sidecar.Value.Platform
                     .OpenMediaFileAsync(sidecar.Value.Path)
                     .ConfigureAwait(false);
-                using var reader = new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
-                var content = await reader.ReadToEndAsync().ConfigureAwait(false);
+                using var bytes = new MemoryStream();
+                await stream.CopyToAsync(bytes).ConfigureAwait(false);
+                var content = TextFileDecoding.Decode(bytes.GetBuffer().AsSpan(0, (int)bytes.Length));
                 if (!string.IsNullOrWhiteSpace(content))
                 {
                     var parsed = LrcParser.Parse(content);
@@ -162,7 +164,22 @@ public sealed class LyricsService : ILyricsService, IStorageCache, IMediaResolve
             return new LyricsSearchResult(null, candidates);
         }
 
-        var downloaded = await DownloadCoreAsync(candidates[0], title, artist, media, cancellationToken);
+        ParsedLrc? downloaded;
+        try
+        {
+            downloaded = await DownloadCoreAsync(candidates[0], title, artist, media, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            // Not cached as a miss, so the download is tried again next time.
+            AppLog.Warning("Lyrics", "Automatic lyric download failed.", exception);
+            return new LyricsSearchResult(null, candidates);
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
         if (downloaded is null)
         {

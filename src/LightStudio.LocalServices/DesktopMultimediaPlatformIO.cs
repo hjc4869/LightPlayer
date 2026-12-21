@@ -117,9 +117,30 @@ public sealed class DesktopMultimediaPlatformIO : IMultiMediaPlatformIO, IVideoD
         return Task.Run(() => ListAccessibleEntries<IFile>(path, Directory.EnumerateFiles, file =>
         {
             var info = new FileInfo(file);
-            var entry = new FileSystemFile(info);
-            return (info.Attributes & FileAttributes.Hidden) != 0 ? null : entry;
+            return (info.Attributes & FileAttributes.Hidden) != 0 || IsBrokenLink(info) ? null : new FileSystemFile(info);
         }, cancellationToken), cancellationToken);
+    }
+
+    /// <summary>Whether a link's target is missing or loops; a target that denies access is not broken.</summary>
+    private static bool IsBrokenLink(FileInfo file)
+    {
+        if ((file.Attributes & FileAttributes.ReparsePoint) == 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (file.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+            {
+                File.GetAttributes(target.FullName);
+            }
+            return false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return !FileAccessErrors.IsAccessDenied(exception);
+        }
     }
 
     public Task<string[]> ListFoldersFullNameInPathAsync(string path) =>
@@ -128,19 +149,15 @@ public sealed class DesktopMultimediaPlatformIO : IMultiMediaPlatformIO, IVideoD
     public Task<string[]> ListFoldersFullNameInPathAsync(string path, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.Run(() => ListAccessibleEntries(path, Directory.EnumerateDirectories, folder =>
-        {
-            if ((File.GetAttributes(folder) & FileAttributes.Hidden) != 0)
-            {
-                return null;
-            }
-            using var entries = Directory.EnumerateFileSystemEntries(folder).GetEnumerator();
-            entries.MoveNext();
-            return folder;
-        }, cancellationToken), cancellationToken);
+        return Task.Run(() => ListAccessibleEntries(path, Directory.EnumerateDirectories,
+            folder => (File.GetAttributes(folder) & FileAttributes.Hidden) != 0 ? null : folder,
+            cancellationToken), cancellationToken);
     }
 
-    /// <summary>Lists the visible entries <paramref name="read"/> accepts; it returns null for a hidden entry.</summary>
+    /// <summary>
+    /// Lists the visible entries <paramref name="read"/> accepts; it returns null for a hidden entry. Access errors
+    /// propagate, so scans can tell a folder they could not read from an empty one.
+    /// </summary>
     private static T[] ListAccessibleEntries<T>(
         string path,
         Func<string, IEnumerable<string>> enumerate,
@@ -149,27 +166,20 @@ public sealed class DesktopMultimediaPlatformIO : IMultiMediaPlatformIO, IVideoD
         where T : class
     {
         var result = new List<T>();
-        try
+        foreach (var entry in enumerate(path))
         {
-            foreach (var entry in enumerate(path))
+            cancellationToken.ThrowIfCancellationRequested();
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
+                if (!Path.GetFileName(entry).StartsWith('.') && read(entry) is { } value)
                 {
-                    if (!Path.GetFileName(entry).StartsWith('.') && read(entry) is { } value)
-                    {
-                        result.Add(value);
-                    }
-                }
-                catch (Exception exception) when (FileAccessErrors.IsAccessDenied(exception))
-                {
-                    AppLog.Warning("Library.FileAccess", $"Skipping inaccessible item {entry}.", exception);
+                    result.Add(value);
                 }
             }
-        }
-        catch (Exception exception) when (FileAccessErrors.IsAccessDenied(exception))
-        {
-            AppLog.Warning("Library.FileAccess", $"Could not enumerate inaccessible folder {path}.", exception);
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+            {
+                // The entry was removed after the folder was listed.
+            }
         }
         return result.ToArray();
     }
@@ -502,7 +512,7 @@ public static class FfmpegMediaInfoMapper
             TotalDiscs = mediaInfo.TotalDiscs,
             TotalTracks = mediaInfo.TotalTracks,
             TrackNumber = mediaInfo.TrackNumber,
-            AllProperties = mediaInfo.AllProperties.ToDictionary(),
+            AllProperties = new Dictionary<string, string>(mediaInfo.AllProperties, StringComparer.OrdinalIgnoreCase),
         };
     }
 

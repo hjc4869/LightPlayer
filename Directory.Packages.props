@@ -4,9 +4,9 @@
 
     <Flatpak Condition="'$(Flatpak)' == ''">false</Flatpak>
     <LightStudioFfmpegVersion Condition="'$(LightStudioFfmpegVersion)' == ''">9.1.0.1</LightStudioFfmpegVersion>
-    <AvaloniaVersion>12.2.1</AvaloniaVersion>
-    <AvaloniaForkVersion>12.2.2-custom.40</AvaloniaForkVersion>
-    <AvaloniaForkSha256>834f94409ecaf8db78069b6180e7e9ed0c5cf90a19c07d2959960d556d053f76</AvaloniaForkSha256>
+    <AvaloniaVersion>12.2.2</AvaloniaVersion>
+    <AvaloniaForkVersion>12.2.3-custom.44</AvaloniaForkVersion>
+    <AvaloniaForkSha256>9073f2c70cffe935be32d8c1f278d2f5ca402ea3fa766063e4b4e8c2486f983e</AvaloniaForkSha256>
     <AvaloniaPlatformVersion Condition="'$(UseAvaloniaFork)' == 'true'">$(AvaloniaForkVersion)</AvaloniaPlatformVersion>
     <AvaloniaPlatformVersion Condition="'$(UseAvaloniaFork)' != 'true'">$(AvaloniaVersion)</AvaloniaPlatformVersion>
   </PropertyGroup>

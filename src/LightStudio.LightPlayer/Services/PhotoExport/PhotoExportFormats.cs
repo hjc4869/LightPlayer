@@ -202,6 +202,9 @@ internal static class PhotoExportFormats
             _ => Enum.GetValues<PhotoExportPixelFormat>().Where(candidate => IsYuvOrGray(candidate) &&
                 (hdr != PhotoExportHdrEncoding.Pq || BitDepth(candidate) >= 10)),
         };
+        // A gain map is measured against the color SDR rendition, which a grayscale base does not hold.
+        if (hdr == PhotoExportHdrEncoding.GainMap)
+            candidates = candidates.Where(candidate => !IsGray(candidate));
         return encoder is null ? candidates.ToArray()
             : candidates.Where(candidate => EncoderFormat(candidate, encoder) is not null).ToArray();
     }

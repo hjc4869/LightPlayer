@@ -253,6 +253,9 @@ internal sealed class VideoFrameImageCache : IVideoFrameImageCache
         platformContext = graphics?.Context;
     }
 
+    /// <summary>Binds textures to a context for a cache released before its render pass ends.</summary>
+    public void SetTextureContext(GRContext? context) => EnsureTextureContext(context);
+
     public bool HasFullPlaneTextures(GRContext? context) =>
         ReferenceEquals(textureContext, context) && texturePlanes.Length > 0 && texturePlanes[0] is not null;
 

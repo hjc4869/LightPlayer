@@ -320,6 +320,18 @@ public sealed class KeyValueAppSettingsStore(IKeyValueStore store) : IAppSetting
         set { }
     }
 
+    public bool KeepRunningInBackground
+    {
+        get => false;
+        set { }
+    }
+
+    public event EventHandler? KeepRunningInBackgroundChanged
+    {
+        add { }
+        remove { }
+    }
+
     public string InterfaceLanguage
     {
         get => store.Get("settings.interfaceLanguage") ?? string.Empty;

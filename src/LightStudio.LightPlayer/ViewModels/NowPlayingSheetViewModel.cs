@@ -166,6 +166,15 @@ public sealed partial class NowPlayingSheetViewModel : ObservableObject, IDispos
         }
     }
 
+    /// <summary>Drops content built for an opening drag that never moved the closed sheet.</summary>
+    public void ReleaseUnusedContent()
+    {
+        if (Progress <= 0d && !IsExpanded)
+        {
+            ReleaseContent();
+        }
+    }
+
     private void ReleaseContent()
     {
         var released = Content;

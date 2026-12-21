@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices.JavaScript;
 using System.Runtime.Versioning;
 using LightStudio.Logging;
@@ -9,18 +10,51 @@ namespace LightStudio.LightPlayer.Web;
 [SupportedOSPlatform("browser")]
 internal sealed class BrowserJsDownloadSource : IJsDownloadSource
 {
+    // Scripts run in workers the page cannot wait for, so source information is read ahead, by script content.
+    private static readonly ConcurrentDictionary<string, string?> sourceInfo = new(StringComparer.Ordinal);
+
+    private readonly string content;
     private readonly int sourceId;
 
     public BrowserJsDownloadSource(string content, string name)
     {
+        this.content = content;
         sourceId = Invoke(() => BrowserLyricInterop.Create(content));
         Name = name;
     }
 
     public string Name { get; set; }
 
+    /// <summary>Reads the information of the bundled scripts, which is all <see cref="GetSourceInfo"/> can answer.</summary>
+    public static async Task LoadBundledSourceInfoAsync(IEnumerable<string> names)
+    {
+        foreach (var name in names)
+        {
+            using var stream = typeof(App).Assembly.GetManifestResourceStream($"LightStudio.LightPlayer.Resource.{name}.js");
+            if (stream is null)
+            {
+                continue;
+            }
+
+            using var reader = new StreamReader(stream);
+            var content = await reader.ReadToEndAsync().ConfigureAwait(false);
+            try
+            {
+                sourceInfo[content] = await BrowserMainThread.InvokeAsync(
+                    () => BrowserLyricInterop.ReadSourceInfoAsync(content)).ConfigureAwait(false);
+            }
+            catch (Exception exception)
+            {
+                sourceInfo[content] = null;
+                AppLog.Warning("Lyrics.Browser", $"Could not read the information of lyric source '{name}'.", exception);
+            }
+        }
+    }
+
     public IReadOnlyList<LyricSourceInfoItem> GetSourceInfo() =>
-        JsDownloadSourceJson.DeserializeSourceInfo(Invoke(() => BrowserLyricInterop.GetSourceInfo(sourceId)));
+        sourceInfo.TryGetValue(content, out var json)
+            ? JsDownloadSourceJson.DeserializeSourceInfo(json)
+            : throw new InvalidOperationException($"The information of lyric source '{Name}' has not been read.");
 
     public async Task<ExternalLrcInfo[]> LookupLrcAsync(
         string title,
@@ -97,8 +131,9 @@ internal static partial class BrowserLyricInterop
     [JSImport("create", "LyricSources")]
     internal static partial int Create(string content);
 
-    [JSImport("getSourceInfo", "LyricSources")]
-    internal static partial string GetSourceInfo(int sourceId);
+    [JSImport("readSourceInfo", "LyricSources")]
+    [return: JSMarshalAs<JSType.Promise<JSType.String>>]
+    internal static partial Task<string?> ReadSourceInfoAsync(string content);
 
     [JSImport("beginRequest", "LyricSources")]
     internal static partial int BeginRequest(int sourceId);

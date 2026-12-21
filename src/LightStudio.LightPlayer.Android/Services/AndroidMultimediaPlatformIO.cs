@@ -900,16 +900,25 @@ internal sealed class AndroidMultimediaPlatformIO : IMultiMediaPlatformIO
             return;
         }
 
-        var loaded = JsonSerializer.Deserialize(File.ReadAllText(ConfigPath), ConfigurationJsonContext.Default.DictionaryStringJsonElement);
-        configuration = loaded is null
-            ? new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase)
-            : new Dictionary<string, JsonElement>(loaded, StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var loaded = JsonSerializer.Deserialize(File.ReadAllText(ConfigPath), ConfigurationJsonContext.Default.DictionaryStringJsonElement);
+            configuration = loaded is null
+                ? new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, JsonElement>(loaded, StringComparer.OrdinalIgnoreCase);
+        }
+        catch (JsonException exception)
+        {
+            var backupPath = $"{ConfigPath}.corrupt-{Guid.NewGuid():N}";
+            File.Move(ConfigPath, backupPath);
+            AppLog.Warning("Library.Configuration", $"Invalid configuration at {ConfigPath}; preserved at {backupPath}. Using defaults.", exception);
+        }
     }
 
     private void SaveConfiguration()
     {
         Directory.CreateDirectory(LocalDataPath);
-        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(configuration, ConfigurationJsonContext.Default.DictionaryStringJsonElement));
+        AtomicFile.WriteAllText(ConfigPath, JsonSerializer.Serialize(configuration, ConfigurationJsonContext.Default.DictionaryStringJsonElement));
     }
 
     private sealed class MediaFile(string name, string path, DateTime lastModifiedUtc, long sizeInBytes) : IFile

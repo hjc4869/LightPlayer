@@ -68,9 +68,7 @@ internal static class MprisProtocol
             <arg name="Position" type="x"/>
           </signal>
           <property name="PlaybackStatus" type="s" access="read"/>
-          <property name="LoopStatus" type="s" access="read"/>
           <property name="Rate" type="d" access="read"/>
-          <property name="Shuffle" type="b" access="read"/>
           <property name="Metadata" type="a{sv}" access="read"/>
           <property name="Volume" type="d" access="read"/>
           <property name="Position" type="x" access="read"/>

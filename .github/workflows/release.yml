@@ -319,8 +319,28 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      # The signing certificate lives in repository secrets so every release keeps
+      # the same code-signing identity; macOS asks users to grant privacy
+      # permissions again when the signature changes. See docs/release-signing.md.
+      - name: Restore macOS signing certificate from secrets
+        env:
+          MACOS_SIGNING_CERTIFICATE_BASE64: ${{ secrets.MACOS_SIGNING_CERTIFICATE_BASE64 }}
+          MACOS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$MACOS_SIGNING_CERTIFICATE_BASE64" ] || [ -z "$MACOS_SIGNING_CERTIFICATE_PASSWORD" ]; then
+            echo 'The MACOS_SIGNING_CERTIFICATE_BASE64 and MACOS_SIGNING_CERTIFICATE_PASSWORD secrets are not configured. See docs/release-signing.md.' >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/macos-signing"
+          printf '%s' "$MACOS_SIGNING_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/macos-signing/macos-signing.p12"
+          printf '%s' "$MACOS_SIGNING_CERTIFICATE_PASSWORD" > "$RUNNER_TEMP/macos-signing/macos-signing.password"
+
       - name: Build macOS ARM64 ZIP
-        run: make osxapp
+        run: make osxapp MACOS_SIGNING_DIR="$RUNNER_TEMP/macos-signing"
+
+      - name: Remove macOS signing certificate from the runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/macos-signing"
 
       - name: Upload macOS ARM64 release asset
         uses: actions/upload-artifact@v4

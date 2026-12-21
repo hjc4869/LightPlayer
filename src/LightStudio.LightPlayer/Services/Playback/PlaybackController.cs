@@ -61,6 +61,7 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
 
     // Playback-loop state.
     private Task? loopTask;
+    private Task coreCommands = Task.CompletedTask;
     private Task videoOutputReleased = Task.CompletedTask;
 
     public Task MusicOutputReleased { get; private set; } = Task.CompletedTask;
@@ -377,13 +378,13 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
         }
 
         var coreMode = ToCoreMode(targetMode);
-        // The upcoming Clear() emits a transient empty queue snapshot before the
-        // new tracks are added; suppress it so the playback bar (bound to HasItem)
-        // stays visible across the switch instead of flickering hidden.
-        suppressEmptyDuringReplace = true;
         PostCoreAsync(async () =>
         {
             await StopLoopAsync();
+            // Clear() emits a transient empty queue snapshot before the new tracks are
+            // added; suppress it so the playback bar (bound to HasItem) stays visible
+            // across the switch instead of flickering hidden.
+            suppressEmptyDuringReplace = true;
             core!.Clear();
             // Setting Random before AddRange makes the core shuffle the new
             // items (keeping the sequential order as the un-shuffle backup).
@@ -421,12 +422,12 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
 
         var coreMode = ToCoreMode(Mode);
         var coreStart = Math.Min(start, pathArray.Length - 1);
-        // See PlayAll: hide the transient empty snapshot from Clear() so the
-        // playback bar doesn't flicker while replacing the queue.
-        suppressEmptyDuringReplace = true;
         PostCoreAsync(async () =>
         {
             await StopLoopAsync();
+            // See PlayAll: hide the transient empty snapshot from Clear() so the
+            // playback bar doesn't flicker while replacing the queue.
+            suppressEmptyDuringReplace = true;
             core!.Clear();
             core.Mode = coreMode;
             core.AddRange(pathArray);
@@ -768,10 +769,10 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
         // The list arrives pre-shuffled, so keep the current mode (don't flip the
         // shuffle toggle) and just replace the queue. Suppress the transient empty
         // snapshot from Clear() so the playback bar doesn't flicker during the swap.
-        suppressEmptyDuringReplace = true;
         PostCoreAsync(async () =>
         {
             await StopLoopAsync();
+            suppressEmptyDuringReplace = true;
             core!.Clear();
             core.Mode = coreMode;
             core.AddRange(pathArray);
@@ -1048,12 +1049,21 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
 
         if (!QueueItemsEqual(lastQueueItems, items))
         {
+            // Rows still queued keep their models, so the playing track stays the same CurrentItem
+            // across enqueues, removals and reorders.
+            var models = new Dictionary<PlaybackQueueItem, MusicPlaybackItemModel>(QueueItems.Count);
+            for (var i = 0; i < QueueItems.Count && i < lastQueueItems.Count; i++)
+            {
+                models[lastQueueItems[i]] = QueueItems[i];
+            }
+
             // Replace wholesale with a single reset notification: a per-item add
             // storm froze the UI when the queue held thousands of tracks (restore,
             // reshuffle).
-            QueueItems.ReplaceAll(items.Select(BuildModel));
-            lastQueueItems = items;
+            QueueItems.ReplaceAll(items.Select(item => models.TryGetValue(item, out var model) ? model : BuildModel(item)));
         }
+
+        lastQueueItems = items;
 
         var item = currentIndex >= 0 && currentIndex < QueueItems.Count ? QueueItems[currentIndex] : null;
         SetCurrentHighlight(item, currentIndex);
@@ -1394,9 +1404,34 @@ public sealed partial class PlaybackController : ObservableObject, IDisposable
             ? $"{sourceId.Value}\0{path}\0{startTimeMs.Value}"
             : $"{sourceId.Value}\0{path}";
 
-    private static void PostCore(Action action) => PostToUi(action);
+    // Commands run on the UI thread in the order they were issued: one posted while an earlier
+    // command awaits the loop's shutdown waits for it, so neither undoes the other's queue.
+    private void PostCore(Action action) => PostToUi(() =>
+    {
+        if (coreCommands.IsCompleted)
+        {
+            action();
+        }
+        else
+        {
+            coreCommands = RunAfterAsync(coreCommands, () =>
+            {
+                action();
+                return Task.CompletedTask;
+            });
+        }
+    });
 
-    private void PostCoreAsync(Func<Task> work) => PostToUi(() => _ = RunGuardedAsync(work));
+    private void PostCoreAsync(Func<Task> work) => PostToUi(() => coreCommands = RunAfterAsync(coreCommands, work));
+
+    private async Task RunAfterAsync(Task previous, Func<Task> work)
+    {
+        await previous;
+        if (!disposed)
+        {
+            await RunGuardedAsync(work);
+        }
+    }
 
     private async Task RunGuardedAsync(Func<Task> work)
     {

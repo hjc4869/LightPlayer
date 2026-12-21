@@ -977,6 +977,7 @@ public static unsafe partial class StillImage
                 return false;
 
             ApplyTileGridOrientation(mosaic, canvas);
+            ApplyTileGridProfile(mosaic, canvas);
             return true;
         }
         finally
@@ -1068,6 +1069,7 @@ public static unsafe partial class StillImage
             if (!TryCropCanvas(canvas, grid))
                 return false;
             ApplyTileGridOrientation(mosaic, canvas);
+            ApplyTileGridProfile(mosaic, canvas);
             return true;
         }
         finally
@@ -1082,6 +1084,28 @@ public static unsafe partial class StillImage
                     av_packet_free(&retained);
             }
         }
+    }
+
+    /// <summary>The grid item's ICC profile, which libavformat keeps on the grid instead of its tiles.</summary>
+    private static AVPacketSideData* GetTileGridProfile(AVStreamGroupTileGrid* grid)
+    {
+        AVPacketSideData* sideData = grid->coded_side_data != null && grid->nb_coded_side_data > 0
+            ? av_packet_side_data_get(grid->coded_side_data, grid->nb_coded_side_data, AVPacketSideDataType.AV_PKT_DATA_ICC_PROFILE)
+            : null;
+        return sideData != null && sideData->data != null && sideData->size > 0 ? sideData : null;
+    }
+
+    /// <summary>Replaces the profile the assembled picture took from its first tile with the grid item's own.</summary>
+    private static void ApplyTileGridProfile(AVStreamGroup* mosaic, AVFrame* canvas)
+    {
+        AVPacketSideData* sideData = GetTileGridProfile(mosaic->@params.tile_grid);
+        if (sideData == null)
+            return;
+
+        av_frame_remove_side_data(canvas, AVFrameSideDataType.AV_FRAME_DATA_ICC_PROFILE);
+        AVFrameSideData* target = av_frame_new_side_data(canvas, AVFrameSideDataType.AV_FRAME_DATA_ICC_PROFILE, sideData->size);
+        if (target != null)
+            Buffer.MemoryCopy(sideData->data, target->data, (long)sideData->size, (long)sideData->size);
     }
 
     /// <summary>Applies the grid item's display matrix to the assembled picture.</summary>
@@ -1643,6 +1667,7 @@ public static unsafe partial class StillImage
         }
 
         target.ColorSpace = VideoFrameMetadata.MapColorSpace(colorSpace, input->height);
+        target.ConstantLuminance = colorSpace == AVColorSpace.AVCOL_SPC_BT2020_CL;
         target.ColorRange = range == AVColorRange.AVCOL_RANGE_JPEG ||
                             VideoFrameMetadata.IsFullRangeFormat(pixelFormat)
             ? VideoColorRange.Full

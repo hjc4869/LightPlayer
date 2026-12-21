@@ -1,6 +1,9 @@
+using System;
 using System.Threading;
 using System.Threading.Tasks;
+using LightMediaRenderer.Avalonia.Diagnostics;
 using LightMediaRenderer.Contracts;
+using LightStudio.FfmpegShim.Core;
 using LightStudio.FfmpegShim.Media;
 
 namespace LightMediaRenderer.Avalonia.Rendering;
@@ -22,6 +25,41 @@ public interface IVideoSink
 
     /// <summary>Drops any retained frame, e.g. when playback stops.</summary>
     void ClearVideo();
+}
+
+/// <summary>
+/// A sink that takes frames ahead of their presentation time and picks, on the thread that draws, the one due for
+/// each display refresh. <see cref="IVideoSink.Present"/> still shows a frame at once and discards the queue.
+/// </summary>
+public interface IVideoFrameQueue : IVideoSink
+{
+    /// <summary>Whether frames should be queued now; when false the scheduler presents them at their time.</summary>
+    bool IsQueueEnabled { get; }
+
+    /// <summary>Frames queued and not yet shown.</summary>
+    int QueuedFrameCount { get; }
+
+    /// <summary>
+    /// Queues <paramref name="frame"/> to be shown once <paramref name="timeline"/> reaches it. Frames arrive in
+    /// presentation order. The sink must <see cref="VideoFrame.AddRef"/> what it keeps, as with
+    /// <see cref="IVideoSink.Present"/>.
+    /// </summary>
+    void Enqueue(VideoFrame frame, VideoPresentationTimeline timeline);
+
+    /// <summary>Completes once fewer than <paramref name="capacity"/> frames are queued.</summary>
+    Task WaitForSpaceAsync(int capacity, CancellationToken cancellationToken);
+}
+
+/// <summary>What a frame queue needs to time the frames handed to it.</summary>
+public sealed class VideoPresentationTimeline(MasterClock clock, Func<int> currentSerial, StatisticsCollector statistics)
+{
+    public MasterClock Clock { get; } = clock;
+
+    /// <summary>Serial of the current packet run; queued frames of another serial are discarded.</summary>
+    public Func<int> CurrentSerial { get; } = currentSerial;
+
+    /// <summary>Receives the frames the queue shows or skips, and the A/V offset at display.</summary>
+    public StatisticsCollector Statistics { get; } = statistics;
 }
 
 /// <summary>A sink that tells when it has taken the frame presented to it last for drawing.</summary>

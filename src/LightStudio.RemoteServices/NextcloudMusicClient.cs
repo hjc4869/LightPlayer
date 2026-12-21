@@ -506,7 +506,8 @@ internal sealed class NextcloudMusicClient : IDisposable, IRemoteMediaRangeClien
 
     private void RaiseUnauthorized(HttpStatusCode statusCode)
     {
-        if (statusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        // A 403 refuses one resource, not the API key, so it must not sign the source out.
+        if (statusCode == HttpStatusCode.Unauthorized)
         {
             Unauthorized?.Invoke(this, EventArgs.Empty);
         }

@@ -96,6 +96,9 @@ public partial class VideoPlayerPageView : UserControl
             RoutingStrategies.Tunnel, handledEventsToo: true);
         AddHandler(ContextRequestedEvent, OnContextRequested, RoutingStrategies.Tunnel);
         Stage.ContextFlyout!.Closed += (_, _) => ShowControls();
+        VolumeButton.Flyout!.Closed += (_, _) => ShowControls();
+        SubtitleMenuButton.Flyout!.Closed += (_, _) => ShowControls();
+        SettingsMenuButton.Flyout!.Closed += (_, _) => ShowControls();
 
         deckInitialized = true;
         LayoutUpdated += (_, _) => UpdateDeckNavigation();
@@ -162,6 +165,9 @@ public partial class VideoPlayerPageView : UserControl
         DetachedFromVisualTree += (_, _) =>
         {
             Stage.ContextFlyout?.Hide();
+            VolumeButton.Flyout?.Hide();
+            SubtitleMenuButton.Flyout?.Hide();
+            SettingsMenuButton.Flyout?.Hide();
             uiTimer.Stop();
             hideControlsTimer.Stop();
             tapHideTimer.Stop();
@@ -762,6 +768,7 @@ public partial class VideoPlayerPageView : UserControl
                 ReferenceEquals(current, ShortcutsPanel) ||
                 ReferenceEquals(current, StatisticsPanel) ||
                 ReferenceEquals(current, PictureInPicturePanel) ||
+                ReferenceEquals(current, BusyPanel) ||
                 ReferenceEquals(current, ErrorPanel))
             {
                 return false;
@@ -982,7 +989,7 @@ public partial class VideoPlayerPageView : UserControl
         hideControlsTimer.Stop();
 
         // Keep the deck up while paused: there is nothing to watch behind it.
-        if (ViewModel is { IsPlaying: true } model && !model.IsPlaylistOpen && Stage.ContextFlyout?.IsOpen != true)
+        if (ViewModel is { IsPlaying: true } model && !model.IsPlaylistOpen && !HasOpenFlyout)
         {
             model.AreControlsVisible = false;
         }
@@ -994,11 +1001,18 @@ public partial class VideoPlayerPageView : UserControl
         tapHideTimer.Stop();
         hideControlsTimer.Stop();
 
-        if (ViewModel is { } model && Stage.ContextFlyout?.IsOpen != true)
+        if (ViewModel is { } model && !HasOpenFlyout)
         {
             model.AreControlsVisible = false;
         }
     }
+
+    // A flyout is a popup outside the stage, so the pointer leaving the stage for it is still using the deck.
+    private bool HasOpenFlyout =>
+        Stage.ContextFlyout?.IsOpen == true ||
+        VolumeButton.Flyout?.IsOpen == true ||
+        SubtitleMenuButton.Flyout?.IsOpen == true ||
+        SettingsMenuButton.Flyout?.IsOpen == true;
 
     /// <summary>
     /// Flashes a word over the picture. Volume, mute, speed and the tracks are all worked by keys

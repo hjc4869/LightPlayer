@@ -53,10 +53,10 @@
   </screenshots>
 
   <releases>
-    <release version="2.2.1" date="2026-12-07">
-      <url type="details">https://github.com/hjc4869/LightPlayer/releases/tag/v2.2.1</url>
+    <release version="2.2.4" date="2026-12-20">
+      <url type="details">https://github.com/hjc4869/LightPlayer/releases/tag/v2.2.4</url>
       <description>
-        <p>Light Media Center 2.2.1 improves stability and reliability, with many fixes for playback, HDR, subtitles, and libraries.</p>
+        <p>Light Media Center 2.2.4 can keep playing music in the background with a tray icon, and brings smoother video on Windows and many fixes for playback, subtitles, and libraries.</p>
       </description>
     </release>
   </releases>

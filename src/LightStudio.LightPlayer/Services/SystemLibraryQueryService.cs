@@ -109,14 +109,14 @@ public sealed class SystemLibraryQueryService : ILibraryQueryService, IVideoLibr
     }
 
     public async Task<MediaLibraryArtist> GetArtistByNameAsync(string? name) =>
-        (await GetArtistsAsync().ConfigureAwait(false)).FirstOrDefault(artist => TextComparer.Equals(artist.Name, name ?? string.Empty))
+        (await GetArtistsAsync().ConfigureAwait(false)).FirstOrDefault(artist => TextComparer.Equals(artist.Name ?? string.Empty, name ?? string.Empty))
         ?? throw new FileNotFoundException("The artist is no longer in the system library.");
 
     public async Task<MediaLibraryArtist> GetArtistByTrackPathAsync(string path) =>
         await GetArtistByNameAsync((await FindTrackAsync(path).ConfigureAwait(false)).Artist).ConfigureAwait(false);
 
     public async Task<bool> ArtistExistsAsync(string? name) =>
-        (await GetArtistsAsync().ConfigureAwait(false)).Any(artist => TextComparer.Equals(artist.Name, name ?? string.Empty));
+        (await GetArtistsAsync().ConfigureAwait(false)).Any(artist => TextComparer.Equals(artist.Name ?? string.Empty, name ?? string.Empty));
 
     public Task<IReadOnlyList<DbMediaFile>> GetMediaFilesByAlbumAsync(string? albumName, string? artistName) =>
         GetMediaFilesByAlbumAsync(albumName, artistName, null);

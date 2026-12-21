@@ -1,6 +1,7 @@
 using System;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.VisualTree;
 using LightStudio.LightPlayer.ViewModels.Pages;
 
 namespace LightStudio.LightPlayer.Behaviors;
@@ -38,6 +39,12 @@ internal sealed class BrowseScrollMemory
         {
             scrollViewer.ScrollChanged += OnScrollChanged;
         }
+
+        // Tracking that starts while the view is being shown for the first time still restores.
+        if (view.IsAttachedToVisualTree() && !view.IsLoaded)
+        {
+            BeginRestore();
+        }
     }
 
     /// <summary>
@@ -67,7 +74,9 @@ internal sealed class BrowseScrollMemory
         }
     }
 
-    private void OnAttached(object? sender, VisualTreeAttachmentEventArgs e)
+    private void OnAttached(object? sender, VisualTreeAttachmentEventArgs e) => BeginRestore();
+
+    private void BeginRestore()
     {
         readOnly = view.GetValue(IsReadOnlyProperty);
         // Watch the layout passes that follow attachment and apply the saved offset once the grid

@@ -57,6 +57,12 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
     // The playback buffer the server settled on, which is what this stream may hand it at a time.
     private long streamBufferBytes;
 
+    // The part of a block the buffer had no room for yet, copied out of the source's storage.
+    private byte[] pendingPcm = [];
+    private int pendingOffset;
+    private int pendingLength;
+    private bool pendingEndsSource;
+
     // Last read index seen in a timing snapshot, and when it was seen, so it can be carried forward.
     private long lastReadIndex;
     private long lastReadIndexAt;
@@ -252,7 +258,9 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
             {
                 pullAudio = pullAudioCallback;
                 Volatile.Write(ref sourceExhausted, 0);
-                Interlocked.Exchange(ref trackStartByte, Interlocked.Read(ref writtenBytes));
+                // A tail of the previous source still waiting for room plays before this one.
+                pendingEndsSource = false;
+                Interlocked.Exchange(ref trackStartByte, Interlocked.Read(ref writtenBytes) + pendingLength - pendingOffset);
                 Interlocked.Exchange(ref sourceEndByte, long.MaxValue);
                 Interlocked.Exchange(ref underflowSignals, 0);
                 lastReadIndexAt = Stopwatch.GetTimestamp();
@@ -431,6 +439,7 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
         catch (Exception ex)
         {
             pullAudio = null;
+            DropPendingCore();
             Volatile.Write(ref sourceExhausted, 1);
             Interlocked.Exchange(ref sourceEndByte, Interlocked.Read(ref playedBytes));
             SetState(AudioOutputState.Stopped);
@@ -464,6 +473,16 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
 
             writable = Math.Min(writable, (nuint)room);
 
+            if (pendingOffset < pendingLength)
+            {
+                if (!WritePendingCore(writable))
+                {
+                    break;
+                }
+
+                continue;
+            }
+
             AudioOutputReadResult result;
             try
             {
@@ -483,21 +502,18 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
 
             if (!result.Buffer.IsEmpty)
             {
-                WriteBlockCore(result);
+                WriteBlockCore(result, writable);
             }
 
             if (result.EndOfStream)
             {
-                pullAudio = null;
-                Interlocked.Exchange(ref sourceEndByte, Interlocked.Read(ref writtenBytes));
-                Volatile.Write(ref sourceExhausted, 1);
-
-                // A track that ends inside the prebuffer would otherwise wait for audio that is
-                // never coming.
-                var trigger = PulseNative.pa_stream_trigger(stream, IntPtr.Zero, IntPtr.Zero);
-                if (trigger != IntPtr.Zero)
+                if (pendingOffset < pendingLength)
                 {
-                    PulseNative.pa_operation_unref(trigger);
+                    pendingEndsSource = true;
+                }
+                else
+                {
+                    EndSourceCore();
                 }
 
                 break;
@@ -510,7 +526,23 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
         }
     }
 
-    private unsafe void WriteBlockCore(in AudioOutputReadResult result)
+    private void EndSourceCore()
+    {
+        pullAudio = null;
+        Interlocked.Exchange(ref sourceEndByte, Interlocked.Read(ref writtenBytes));
+        Volatile.Write(ref sourceExhausted, 1);
+
+        // A track that ends inside the prebuffer would otherwise wait for audio that is
+        // never coming.
+        var trigger = PulseNative.pa_stream_trigger(stream, IntPtr.Zero, IntPtr.Zero);
+        if (trigger != IntPtr.Zero)
+        {
+            PulseNative.pa_operation_unref(trigger);
+        }
+    }
+
+    /// <summary>Writes what fits of the block and keeps the rest for when the buffer has room.</summary>
+    private void WriteBlockCore(in AudioOutputReadResult result, nuint limit)
     {
         var buffer = result.Buffer;
         var length = Format.AlignByteCount(buffer.Length);
@@ -519,27 +551,98 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
             return;
         }
 
+        var start = Interlocked.Read(ref writtenBytes);
+        var now = Format.AlignByteCount((int)Math.Min((nuint)length, limit));
+        if (now > 0 && !WriteCore(buffer.Span[..now]))
+        {
+            return;
+        }
+
+        timeline.Append(start, length, result);
+        if (now < length)
+        {
+            var rest = length - now;
+            if (pendingPcm.Length < rest)
+            {
+                pendingPcm = new byte[rest];
+            }
+
+            buffer.Span[now..length].CopyTo(pendingPcm);
+            pendingOffset = 0;
+            pendingLength = rest;
+        }
+    }
+
+    /// <summary>Writes what fits of the held-back audio; false when nothing more can be written now.</summary>
+    private bool WritePendingCore(nuint limit)
+    {
+        var length = Format.AlignByteCount((int)Math.Min((nuint)(pendingLength - pendingOffset), limit));
+        if (length <= 0)
+        {
+            return false;
+        }
+
+        if (!WriteCore(pendingPcm.AsSpan(pendingOffset, length)))
+        {
+            var endsSource = pendingEndsSource;
+            DropPendingCore();
+            if (endsSource)
+            {
+                EndSourceCore();
+            }
+
+            return false;
+        }
+
+        pendingOffset += length;
+        if (pendingOffset < pendingLength)
+        {
+            return true;
+        }
+
+        var ended = pendingEndsSource;
+        DropPendingCore();
+        if (ended)
+        {
+            EndSourceCore();
+        }
+
+        return true;
+    }
+
+    private void DropPendingCore()
+    {
+        pendingOffset = 0;
+        pendingLength = 0;
+        pendingEndsSource = false;
+    }
+
+    private unsafe bool WriteCore(ReadOnlySpan<byte> pcm)
+    {
         // Volume is applied server-side by pa_context_set_sink_input_volume, so the decoded PCM is
         // handed to PulseAudio unmodified.
-        using var handle = buffer.Pin();
-        var writeResult = PulseNative.pa_stream_write(
-            stream,
-            (IntPtr)handle.Pointer,
-            (nuint)length,
-            IntPtr.Zero,
-            0,
-            PulseNative.PA_SEEK_RELATIVE);
+        int writeResult;
+        fixed (byte* data = pcm)
+        {
+            writeResult = PulseNative.pa_stream_write(
+                stream,
+                (IntPtr)data,
+                (nuint)pcm.Length,
+                IntPtr.Zero,
+                0,
+                PulseNative.PA_SEEK_RELATIVE);
+        }
 
         if (writeResult < 0)
         {
             BackendError?.Invoke(
                 this,
                 new AudioOutputError("PulseAudio failed to write audio to the playback stream."));
-            return;
+            return false;
         }
 
-        timeline.Append(Interlocked.Read(ref writtenBytes), length, result);
-        Interlocked.Add(ref writtenBytes, length);
+        Interlocked.Add(ref writtenBytes, pcm.Length);
+        return true;
     }
 
     /// <summary>How much of what was written the server still holds and has not played, in bytes.</summary>
@@ -871,6 +974,7 @@ internal sealed class PulseAudioOutputDevice : IAudioOutputDevice
         }
 
         pullAudio = null;
+        DropPendingCore();
         Volatile.Write(ref sourceExhausted, 1);
         timeline.Reset();
         Interlocked.Exchange(ref writtenBytes, 0);

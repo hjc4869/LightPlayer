@@ -61,6 +61,7 @@ internal static class BrowserMediaFrames
             9 or 10 => VideoColorSpace.Bt2020, 1 => VideoColorSpace.Bt709,
             5 or 6 or 7 => VideoColorSpace.Bt601, _ => info.Height >= 720 ? VideoColorSpace.Bt709 : VideoColorSpace.Bt601,
         };
+        frame.ConstantLuminance = info.Matrix == 10;
         frame.HdrPeakLuminance = info.Peak;
         frame.HdrMasteringLuminance = info.MaximumLuminance > 0 ? new VideoLuminance(info.MinimumLuminance, info.MaximumLuminance) : null;
         frame.ColorRange = format == VideoPixelFormat.Bgra32 || info.Range == 2 ? VideoColorRange.Full : VideoColorRange.Limited;

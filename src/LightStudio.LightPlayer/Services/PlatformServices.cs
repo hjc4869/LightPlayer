@@ -171,6 +171,12 @@ public static class PlatformServices
     /// </summary>
     public static bool SupportsWaylandSettings { get; set; }
 
+    /// <summary>
+    /// Whether the main window can close to a tray icon while the app keeps running. Set by the
+    /// desktop head for its library window.
+    /// </summary>
+    public static bool SupportsKeepRunningInBackground { get; set; }
+
     public static Action<Avalonia.Controls.Window>? ConfigureWindowChrome { get; set; }
 
     public static bool SupportsClientSideWindowControls { get; set; }

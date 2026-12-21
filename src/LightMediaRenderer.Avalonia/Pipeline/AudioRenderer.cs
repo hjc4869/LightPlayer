@@ -192,6 +192,9 @@ public sealed class AudioRenderer
     private AudioOutputReadResult PullAudio(TimeSpan requestedDuration)
     {
         ReleaseInFlight();
+        // A device swapped in after the end was read has to learn of it too.
+        if (sourceComplete)
+            return AudioOutputReadResult.Complete;
 
         for (int discarded = 0; discarded < 64; discarded++)
         {

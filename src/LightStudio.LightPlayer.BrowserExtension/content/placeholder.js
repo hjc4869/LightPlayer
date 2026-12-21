@@ -202,6 +202,7 @@
         const action = document.createElement('button');
         action.type = 'button';
         css(action, buttonStyle);
+        const actionMark = icon(18);
         const secondary = document.createElement('button');
         secondary.type = 'button';
         css(secondary, { ...buttonStyle, background: 'transparent', 'text-decoration': 'underline' });
@@ -457,8 +458,14 @@
                 css(fill, { width: `${Math.round(Math.min(Math.max(progress, 0), 1) * 100)}%` });
             }
             onAction = options.onAction ?? null;
-            action.textContent = options.actionLabel ?? '';
-            css(action, { display: options.actionLabel ? 'inline-block' : 'none' });
+            // An icon action is the icon alone, with its label as the tooltip.
+            if (options.actionIcon) {
+                action.replaceChildren(actionMark);
+            } else {
+                action.textContent = options.actionLabel ?? '';
+            }
+            action.title = options.actionIcon ? options.actionLabel : '';
+            css(action, { display: options.actionLabel ? 'inline-block' : 'none', padding: options.actionIcon ? '5px' : '5px 14px' });
             onSecondary = options.onSecondary ?? null;
             secondary.textContent = options.secondaryLabel ?? '';
             css(secondary, { display: options.secondaryLabel ? 'inline-block' : 'none' });

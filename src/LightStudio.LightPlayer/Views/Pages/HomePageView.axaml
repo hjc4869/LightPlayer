@@ -290,7 +290,8 @@
                         </StackPanel>
                     </Border>
                     <Panel x:Name="SpotlightViewport" Background="Transparent" ClipToBounds="True"
-                           controls:ShellChrome.OwnsSidewaysDrag="True">
+                           controls:ShellChrome.OwnsSidewaysDrag="True"
+                           services:ContextMenuHold.ConsumesRelease="True">
                         <ContentControl x:Name="SpotlightPreviousCard"
                                         HorizontalContentAlignment="Stretch"
                                         VerticalContentAlignment="Stretch"

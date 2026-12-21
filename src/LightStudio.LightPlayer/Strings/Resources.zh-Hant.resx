@@ -518,6 +518,8 @@
   <data name="VideoPlayer_StretchFill" xml:space="preserve"><value>填滿</value></data>
   <data name="VideoPlayer_Subtitles" xml:space="preserve"><value>字幕開關</value></data>
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve"><value>字幕軌道</value></data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve"><value>正在載入字幕...</value></data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve"><value>略過</value></data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve"><value>字型大小</value></data>
   <data name="VideoPlayer_SubtitleFont" xml:space="preserve"><value>字型</value></data>
   <data name="VideoPlayer_SubtitleFontDefault" xml:space="preserve"><value>預設</value></data>
@@ -661,6 +663,7 @@
   <data name="RemoteLibraries_StatusIncompatible" xml:space="preserve"><value>伺服器不相容</value></data>
   <data name="RemoteLibraries_StatusDisabled" xml:space="preserve"><value>已停用</value></data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve"><value>正在重新整理</value></data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve"><value>正在儲存</value></data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve"><value>移除遠端媒體庫</value></data>
   <data name="RemoteLibraries_RemoveMessageFormat" xml:space="preserve"><value>確定要移除「{0}」嗎？播放清單與佇列中的參照將維持無法使用，快取的資料會被刪除。</value></data>
   <data name="RemoteLibraries_AddHeader" xml:space="preserve"><value>新增遠端媒體庫</value></data>
@@ -1079,4 +1082,9 @@
   <data name="BrowserLinkSettings_PairedEmpty" xml:space="preserve"><value>尚未配對任何瀏覽器。</value></data>
   <data name="BrowserLinkSettings_PairedOnFormat" xml:space="preserve"><value>配對於 {0}</value></data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve"><value>移除</value></data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve"><value>在背景繼續執行</value></data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve"><value>關閉視窗後音樂會繼續播放，應用程式會保留在選單列中。</value></data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve"><value>關閉視窗後音樂會繼續播放，應用程式會保留在通知區域中。</value></data>
+  <data name="TrayIcon_Open" xml:space="preserve"><value>開啟 Light Media Center</value></data>
+  <data name="TrayIcon_Quit" xml:space="preserve"><value>結束 Light Media Center</value></data>
 </root>

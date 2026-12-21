@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -77,16 +78,9 @@ public sealed class LibraryBrowseIndexCache<T>(
         LibraryBrowseIndexRequest request, CancellationToken cancellationToken = default)
     {
         var items = await load(request, cancellationToken).ConfigureAwait(false);
-        var entries = await Task.Run(() =>
-        {
-            var result = new LibraryBrowseIndexEntry[items.Length];
-            for (var index = 0; index < items.Length; index++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                result[index] = describe(items[index]);
-            }
-            return result;
-        }, cancellationToken).ConfigureAwait(false);
+        var entries = OperatingSystem.IsBrowser()
+            ? await DescribeAsync(items, cancellationToken).ConfigureAwait(false)
+            : await Task.Run(() => DescribeAsync(items, cancellationToken), cancellationToken).ConfigureAwait(false);
         var id = Guid.NewGuid().ToString("N");
         lock (gate)
         {
@@ -98,6 +92,24 @@ public sealed class LibraryBrowseIndexCache<T>(
             snapshotOrder.Enqueue(id);
         }
         return new LibraryBrowseIndex(id, entries);
+    }
+
+    private async Task<LibraryBrowseIndexEntry[]> DescribeAsync(T[] items, CancellationToken cancellationToken)
+    {
+        var result = new LibraryBrowseIndexEntry[items.Length];
+        var turnStarted = Stopwatch.GetTimestamp();
+        for (var index = 0; index < items.Length; index++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            result[index] = describe(items[index]);
+            // The browser page has a single thread, so long indexes give its event loop turns.
+            if (OperatingSystem.IsBrowser() && Stopwatch.GetElapsedTime(turnStarted).TotalMilliseconds >= 8)
+            {
+                await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+                turnStarted = Stopwatch.GetTimestamp();
+            }
+        }
+        return result;
     }
 
     public Task<T[]> GetBrowseItemsAsync(

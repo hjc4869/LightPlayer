@@ -45,6 +45,8 @@ finish-args:
   - --talk-name=com.canonical.AppMenu.Registrar
   # Holding off the screensaver while video plays.
   - --talk-name=org.freedesktop.ScreenSaver
+  # Tray icon while the app keeps running in the background.
+  - --talk-name=org.kde.StatusNotifierWatcher
   # Read-only access to the user's media. Files opened from elsewhere are granted
   # per-file through the document portal, so no broader filesystem access is needed.
   - --filesystem=xdg-music:ro

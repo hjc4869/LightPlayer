@@ -18,9 +18,26 @@ self.addEventListener('activate', event => {
         await Promise.all(names
             .filter(name => name.startsWith('lightplayer-') && name !== RuntimeCache)
             .map(name => caches.delete(name)));
+        await pruneOtherVersions().catch(error => console.warn('Could not remove assets of other versions.', error));
         await self.clients.claim();
     })());
 });
+
+// Every version shares the runtime cache, so the one taking over drops what earlier versions cached.
+async function pruneOtherVersions() {
+    if (AssetPrefix === '/') {
+        return;
+    }
+
+    const cache = await caches.open(RuntimeCache);
+    const requests = await cache.keys();
+    await Promise.all(requests
+        .filter(request => {
+            const path = new URL(request.url).pathname;
+            return path.indexOf('/', 1) > 0 && !path.startsWith(AssetPrefix);
+        })
+        .map(request => cache.delete(request)));
+}
 
 self.addEventListener('fetch', event => {
     const request = event.request;

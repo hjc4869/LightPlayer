@@ -18,6 +18,7 @@ internal static class QuickTimeLogTransfer
 {
     private const long MaximumHeaderBoxSize = 1024 * 1024;
     private const int MaximumIdentifierLength = 256;
+    private const int MaximumTrackBoxDepth = 8;
 
     // A visual sample entry's fields after the 8-byte box header, before its child boxes.
     private const int VisualSampleEntryFieldsSize = 78;
@@ -94,7 +95,7 @@ internal static class QuickTimeLogTransfer
             {
                 int? id = null;
                 string identifier = null;
-                ReadTrack(stream, trackEnd, ref id, ref identifier);
+                ReadTrack(stream, trackEnd, 0, ref id, ref identifier);
                 if (id is { } track && identifier is not null)
                     tracks[track] = identifier;
             }
@@ -103,14 +104,15 @@ internal static class QuickTimeLogTransfer
         }
     }
 
-    private static void ReadTrack(Stream stream, long end, ref int? id, ref string identifier)
+    private static void ReadTrack(Stream stream, long end, int depth, ref int? id, ref string identifier)
     {
         while (ExifBlock.TryReadBoxHeader(stream, end, out uint type, out long start, out long boxEnd))
         {
             if (type == Code("tkhd"u8))
                 id = ReadTrackId(ReadPayload(stream, start, boxEnd));
-            else if (type == Code("mdia"u8) || type == Code("minf"u8) || type == Code("stbl"u8))
-                ReadTrack(stream, boxEnd, ref id, ref identifier);
+            else if (depth < MaximumTrackBoxDepth &&
+                (type == Code("mdia"u8) || type == Code("minf"u8) || type == Code("stbl"u8)))
+                ReadTrack(stream, boxEnd, depth + 1, ref id, ref identifier);
             else if (type == Code("stsd"u8))
                 identifier = ReadIdentifier(ReadPayload(stream, start, boxEnd));
 

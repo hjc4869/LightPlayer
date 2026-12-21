@@ -42,6 +42,8 @@
 #   IOS_CODESIGN_KEY     Apple signing identity for device builds (iosapp is unsigned when
 #                        unset; ios-deploy defaults to Apple Development)
 #   IOS_CODESIGN_PROVISION optional provisioning profile for device builds
+#   MACOS_SIGNING_DIR    folder holding the macOS signing certificate and its password;
+#                        osxapp creates them when missing (default: ~/.lightplayer-signing)
 
 APP_ID                          := im.hjc.LightPlayer
 AVALONIA_PROJECT                := src/LightStudio.LightPlayer.Desktop/LightStudio.LightPlayer.Desktop.csproj
@@ -91,7 +93,7 @@ DOCKERFILE       := packaging/docker/Dockerfile
 INCLUDE_WEB      ?= false
 
 # macOS build layout (Apple Silicon, matching the GitHub Actions release job).
-# The .app bundle assembly, Info.plist versioning, ad-hoc signing and ZIP
+# The .app bundle assembly, Info.plist versioning, code signing and ZIP
 # packaging are handled by the osxapp target below without a separate
 # packaging script.
 MACOS_DIR         := artifacts/macos
@@ -101,6 +103,14 @@ MACOS_ZIP         := artifacts/release/LightPlayer-osx-arm64.zip
 MACOS_EXECUTABLE  := lmc
 MACOS_ICON        := packaging/macos/AppIcon.icns
 MACOS_INFO_PLIST  := packaging/macos/Info.plist
+
+# The bundle is signed with a self-signed certificate kept outside the build
+# tree, so every build carries the same code-signing identity and macOS keeps
+# the privacy permissions granted to an earlier build.
+MACOS_SIGNING_DIR      ?= $(HOME)/.lightplayer-signing
+MACOS_SIGNING_P12      := $(MACOS_SIGNING_DIR)/macos-signing.p12
+MACOS_SIGNING_PASSWORD := $(MACOS_SIGNING_DIR)/macos-signing.password
+MACOS_SIGNING_NAME     := Light Player Self-Signed
 
 # Bundle version from Directory.Build.props. macOS caps CFBundleShortVersionString
 # at three integers, so derive it from the first three components of the four-part
@@ -138,7 +148,7 @@ FLATPAK_GENERATOR     := packaging/flatpak/nuget-sources.py
 CSPROJ_FILES          := $(shell find src tools/LightStudio.LightPlayer.Generators -name '*.csproj')
 NUGET_INPUTS          := $(CSPROJ_FILES) Directory.Build.props Directory.Build.targets Directory.Packages.props build/GitHubNuGet.targets build/NativeBindings.Configuration.targets nuget.config
 
-.PHONY: all build run videodemo osxapp macos-publish web web-cf web-run browser-build browser-run browser-media docker docker-run flatpak flatpak-deps flatpak-nuget-sources flatpak-install clean
+.PHONY: all build run videodemo osxapp macos-publish macos-signing-cert web web-cf web-run browser-build browser-run browser-media docker docker-run flatpak flatpak-deps flatpak-nuget-sources flatpak-install clean
 .PHONY: iosapp ios-deploy ios-sim ios-sim-deploy src browser-extension
 
 all: build
@@ -171,12 +181,39 @@ macos-publish:
 		--self-contained true \
 		-o "$(MACOS_PUBLISH)"
 
+# Create the self-signed code-signing certificate and its random password when
+# MACOS_SIGNING_DIR does not hold them. The PKCS#12 file is written last, so an
+# interrupted run starts over.
+macos-signing-cert:
+	@test "$$(uname -s)" = "Darwin" || { echo "error: 'make osxapp' requires macOS." >&2; exit 1; }
+	@if [ ! -f "$(MACOS_SIGNING_P12)" ]; then \
+		set -e; umask 077; \
+		mkdir -p "$(MACOS_SIGNING_DIR)"; \
+		work="$$(mktemp -d)"; trap 'rm -rf "$$work"' EXIT; \
+		printf '%s\n' '[req]' 'distinguished_name = dn' 'x509_extensions = ext' 'prompt = no' \
+			'[dn]' 'CN = $(MACOS_SIGNING_NAME)' \
+			'[ext]' 'basicConstraints = critical,CA:FALSE' 'keyUsage = critical,digitalSignature' \
+			'extendedKeyUsage = critical,codeSigning' > "$$work/cert.cnf"; \
+		/usr/bin/openssl req -x509 -newkey rsa:4096 -nodes -sha256 -days 7300 -config "$$work/cert.cnf" \
+			-keyout "$$work/key.pem" -out "$$work/cert.pem" 2> "$$work/openssl.log" \
+			|| { cat "$$work/openssl.log" >&2; exit 1; }; \
+		printf '%s' "$$(/usr/bin/openssl rand -hex 24)" > "$$work/password"; \
+		/usr/bin/openssl pkcs12 -export -inkey "$$work/key.pem" -in "$$work/cert.pem" \
+			-name "$(MACOS_SIGNING_NAME)" -passout "file:$$work/password" -out "$$work/signing.p12"; \
+		mv "$$work/password" "$(MACOS_SIGNING_PASSWORD)"; \
+		mv "$$work/signing.p12" "$(MACOS_SIGNING_P12)"; \
+		echo "==> Created signing certificate $(MACOS_SIGNING_P12)"; \
+	fi
+
 # Assemble the macOS .app bundle from the self-contained publish: copy the
 # payload, trim runtime-unneeded files (debug symbols, satellite assemblies),
-# inject the version into Info.plist, copy AppIcon.icns, then ad-hoc code sign
-# (required for arm64 to launch; --deep re-signs the bundled native dylibs the
-# file moves above invalidated). macOS only: needs codesign/PlistBuddy/ditto.
-osxapp: macos-publish
+# inject the version into Info.plist, copy AppIcon.icns, then code sign with the
+# certificate from MACOS_SIGNING_DIR through a temporary keychain (a signature
+# is required for arm64 to launch; --deep re-signs the bundled native dylibs the
+# file moves above invalidated). codesign only signs with identities on the
+# user's keychain search list, so the keychain joins that list until it is
+# deleted. macOS only: needs codesign/PlistBuddy/ditto.
+osxapp: macos-signing-cert macos-publish
 	@test "$$(uname -s)" = "Darwin" || { echo "error: 'make osxapp' requires macOS." >&2; exit 1; }
 	rm -rf "$(MACOS_APP)"
 	mkdir -p "$(MACOS_APP)/Contents/MacOS" "$(MACOS_APP)/Contents/Resources"
@@ -190,7 +227,19 @@ osxapp: macos-publish
 	/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(MACOS_SHORT_VERSION)" "$(MACOS_APP)/Contents/Info.plist"
 	/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(MACOS_VERSION)" "$(MACOS_APP)/Contents/Info.plist"
 	cp "$(MACOS_ICON)" "$(MACOS_APP)/Contents/Resources/AppIcon.icns"
-	codesign --force --deep --sign - --timestamp=none "$(MACOS_APP)"
+	@test -f "$(MACOS_SIGNING_PASSWORD)" || { echo "error: $(MACOS_SIGNING_PASSWORD) is missing." >&2; exit 1; }
+	set -e; work="$$(mktemp -d)"; keychain="$$work/signing.keychain-db"; keychain_password="$$(uuidgen)"; \
+	trap 'security delete-keychain "$$keychain"; rm -rf "$$work"' EXIT; \
+	security create-keychain -p "$$keychain_password" "$$keychain"; \
+	security set-keychain-settings "$$keychain"; \
+	security unlock-keychain -p "$$keychain_password" "$$keychain"; \
+	security import "$(MACOS_SIGNING_P12)" -f pkcs12 -k "$$keychain" \
+		-P "$$(cat "$(MACOS_SIGNING_PASSWORD)")" -T /usr/bin/codesign > /dev/null; \
+	security set-key-partition-list -S apple-tool:,apple: -s -k "$$keychain_password" "$$keychain" > /dev/null; \
+	security list-keychains -d user > "$$work/keychains"; \
+	{ printf '"%s"\n' "$$keychain"; cat "$$work/keychains"; } | sed -e 's/^[[:space:]]*"//' -e 's/"$$//' \
+		| tr '\n' '\0' | xargs -0 security list-keychains -d user -s; \
+	codesign --force --deep --keychain "$$keychain" --sign "$(MACOS_SIGNING_NAME)" --timestamp=none "$(MACOS_APP)"
 	codesign --verify --deep --strict "$(MACOS_APP)"
 	@echo "==> Wrote $(MACOS_APP)"
 	mkdir -p "$(dir $(MACOS_ZIP))"

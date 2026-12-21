@@ -249,6 +249,8 @@ public sealed class BrowserLinkController : IBrowserLinkController, IDisposable
 
     private async Task<string?> ConfirmAndStoreAsync(BrowserLinkPairingRequest request, CancellationToken cancellationToken)
     {
+        // The confirmation is owned by the main window, which may be closed to the background.
+        BringToFront();
         if (Presenter is not { } presenter ||
             !await presenter.ConfirmPairingAsync(request, cancellationToken).ConfigureAwait(true))
             return null;

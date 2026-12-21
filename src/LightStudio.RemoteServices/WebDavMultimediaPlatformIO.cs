@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -131,7 +132,8 @@ internal sealed class WebDavMultimediaPlatformIO : IMultiMediaPlatformIO, IMedia
             var entry = await client.GetEntryAsync(candidate.AbsoluteUri, cancellationToken).ConfigureAwait(false);
             return entry is { IsCollection: false } ? entry.Path : null;
         }
-        catch (Exception exception) when (exception is ArgumentException or UriFormatException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is ArgumentException or UriFormatException or UnauthorizedAccessException
+            or HttpRequestException { StatusCode: HttpStatusCode.NotFound })
         {
             return null;
         }
@@ -214,6 +216,7 @@ internal sealed class WebDavMultimediaPlatformIO : IMultiMediaPlatformIO, IMedia
             var entries = await client.ListAsync(parent, token).ConfigureAwait(false);
             var files = entries
                 .Where(entry => !entry.IsCollection)
+                .DistinctBy(entry => entry.Name, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(entry => entry.Name, StringComparer.OrdinalIgnoreCase);
             foreach (var name in FolderArtworkNames)
             {

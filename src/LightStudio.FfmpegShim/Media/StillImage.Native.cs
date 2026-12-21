@@ -222,6 +222,7 @@ public static unsafe partial class StillImage
             if (frame is null)
                 return null;
             frame.ColorSpace = source.ColorSpace;
+            frame.ConstantLuminance = source.ConstantLuminance;
             frame.ColorRange = source.ColorRange;
             frame.ColorPrimaries = source.ColorPrimaries;
             frame.ColorTransfer = source.ColorTransfer;

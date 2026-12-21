@@ -17,6 +17,7 @@ internal sealed class VideoCpuColorPipeline
     private readonly float[] doviLinear = [];
     private readonly float[] luma;
     private readonly bool dovi;
+    private readonly bool constantLuminance;
     private readonly bool hdr;
     private readonly bool sceneLight;
     private readonly bool managed;
@@ -88,6 +89,15 @@ internal sealed class VideoCpuColorPipeline
             float cGain = full ? 1 : maximum / (224 * codeScale);
             float yOffset = full ? 0 : 16 * codeScale / maximum;
             float cOffset = 128 * codeScale / maximum;
+            constantLuminance = frame.ConstantLuminance && frame.ColorSpace == VideoColorSpace.Bt2020;
+            if (constantLuminance)
+            {
+                // The rows only normalize Y', Cb and Cr; FromConstantLuminance forms the RGB signal.
+                SetRow(0, yGain, 0, 0, yOffset, cOffset);
+                SetRow(1, 0, cGain, 0, yOffset, cOffset);
+                SetRow(2, 0, 0, cGain, yOffset, cOffset);
+                return;
+            }
             SetRow(0, yGain, 0, 2 * (1 - kr) * cGain, yOffset, cOffset);
             SetRow(1, yGain, -2 * kb * (1 - kb) / kg * cGain,
                 -2 * kr * (1 - kr) / kg * cGain, yOffset, cOffset);
@@ -179,6 +189,14 @@ internal sealed class VideoCpuColorPipeline
                 r[x] = matrix[0] * y + matrix[1] * cb + matrix[2] * cr + matrix[3];
                 g[x] = matrix[4] * y + matrix[5] * cb + matrix[6] * cr + matrix[7];
                 b[x] = matrix[8] * y + matrix[9] * cb + matrix[10] * cr + matrix[11];
+                if (constantLuminance)
+                {
+                    ScalarColor red = r[x], green = g[x], blue = b[x];
+                    FromConstantLuminance(ref red, ref green, ref blue);
+                    r[x] = red.Value;
+                    g[x] = green.Value;
+                    b[x] = blue.Value;
+                }
             }
             r[x] = Math.Clamp(r[x], 0, 1);
             g[x] = Math.Clamp(g[x], 0, 1);
@@ -222,6 +240,8 @@ internal sealed class VideoCpuColorPipeline
                 r = Dot(matrix, 0, x, y, z) + (T)matrix[3];
                 g = Dot(matrix, 4, x, y, z) + (T)matrix[7];
                 b = Dot(matrix, 8, x, y, z) + (T)matrix[11];
+                if (constantLuminance)
+                    FromConstantLuminance(ref r, ref g, ref b);
             }
             // Packed photo samples keep the out-of-range values their profile decodes.
             if (planar || frame.PhotoColor is null)
@@ -454,6 +474,25 @@ internal sealed class VideoCpuColorPipeline
             T.Pow(T.Max((T)c[1] * magnitude + (T)c[2], 0), c[0]) + (T)c[5]);
         return T.SelectGreater(0, signal, (T)0 - linear, linear) * (T)profile.LinearScale;
     }
+
+    /// <summary>
+    /// Turns BT.2020 constant-luminance Y', Cb and Cr into the R'G'B' signal: red and blue from their
+    /// sign-dependent scales, green from the luminance left once they are taken out in linear light.
+    /// </summary>
+    private static void FromConstantLuminance<T>(ref T r, ref T g, ref T b) where T : struct, IColorMath<T>
+    {
+        T luma = Clamp(r, 0, 1), cb = g, cr = b;
+        T blue = Clamp(luma + cb * T.SelectGreater(cb, 0, 1.5816f, 1.9404f), 0, 1);
+        T red = Clamp(luma + cr * T.SelectGreater(cr, 0, 0.9936f, 1.7184f), 0, 1);
+        T green = T.Max((Bt2020ToLinear(luma) - (T)0.2627f * Bt2020ToLinear(red) -
+            (T)0.0593f * Bt2020ToLinear(blue)) / (T)0.6780f, 0);
+        r = red;
+        g = Clamp(T.SelectGreater(0.018f, green, (T)4.5f * green, (T)1.099f * T.Pow(green, 0.45f) - (T)0.099f), 0, 1);
+        b = blue;
+    }
+
+    private static T Bt2020ToLinear<T>(T signal) where T : struct, IColorMath<T> =>
+        T.SelectGreater(0.081f, signal, signal / (T)4.5f, T.Pow((signal + (T)0.099f) / (T)1.099f, 1 / 0.45f));
 
     private static T SrgbToLinear<T>(T signal) where T : struct, IColorMath<T> =>
         T.SelectGreater(signal, 0.04045f, T.Pow((signal + (T)0.055f) / (T)1.055f, 2.4f), signal / (T)12.92f);

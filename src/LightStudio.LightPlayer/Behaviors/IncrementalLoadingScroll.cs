@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using Avalonia.Controls;
+using Avalonia.VisualTree;
 using LightStudio.LightPlayer.ViewModels.Pages;
 
 namespace LightStudio.LightPlayer.Behaviors;
@@ -38,6 +39,12 @@ internal sealed class IncrementalLoadingScroll
                 AttachViewModel();
             }
         };
+
+        if (view.IsAttachedToVisualTree())
+        {
+            isAttached = true;
+            AttachViewModel();
+        }
     }
 
     public static void Track(Control view, ScrollViewer scrollViewer) =>

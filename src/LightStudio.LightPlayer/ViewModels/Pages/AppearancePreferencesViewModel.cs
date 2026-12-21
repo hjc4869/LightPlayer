@@ -31,10 +31,12 @@ public sealed class AppearancePreferencesViewModel : ViewModelBase, IDisposable
         new(BackdropStyle.Off, nameof(Strings.Resources.ThemeColor_BackdropOff)),
     ];
 
+    private readonly IAppSettingsStore settingsStore;
     private readonly IThemeService themeService;
 
     public AppearancePreferencesViewModel(IAppSettingsStore settingsStore, IThemeService themeService)
     {
+        this.settingsStore = settingsStore;
         this.themeService = themeService;
         DefaultPage = new DefaultPagePreferenceViewModel(settingsStore);
         Language = new LanguagePreferenceViewModel(settingsStore);
@@ -47,6 +49,23 @@ public sealed class AppearancePreferencesViewModel : ViewModelBase, IDisposable
     public LanguagePreferenceViewModel Language { get; }
 
     public WaylandPreferenceViewModel Wayland { get; }
+
+    public bool KeepRunningInBackground
+    {
+        get => settingsStore.KeepRunningInBackground;
+        set
+        {
+            if (settingsStore.KeepRunningInBackground == value)
+                return;
+
+            settingsStore.KeepRunningInBackground = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public string KeepRunningInBackgroundDescription => Localized(OperatingSystem.IsMacOS()
+        ? nameof(Strings.Resources.BackgroundSettings_KeepRunningMenuBarDescription)
+        : nameof(Strings.Resources.BackgroundSettings_KeepRunningTrayDescription));
 
     public IReadOnlyList<BackdropStyleOption> BackdropStyleOptions => backdropStyles;
 

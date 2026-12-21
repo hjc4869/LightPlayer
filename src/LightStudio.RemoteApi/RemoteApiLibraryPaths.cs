@@ -17,6 +17,8 @@ namespace LightStudio.RemoteApi;
 /// </summary>
 internal sealed class RemoteApiLibraryPaths : IDisposable
 {
+    private const int MaxLinkHops = 40;
+
     private readonly ILocalServices services;
     private readonly bool requiresAuthentication;
     private readonly IndexedPathCache<DbMediaFile> indexedTracks;
@@ -54,12 +56,14 @@ internal sealed class RemoteApiLibraryPaths : IDisposable
     /// </remarks>
     public async Task<StreamablePath> RequireStreamablePathAsync(string requestedPath)
     {
-        if (await indexedTracks.FindAsync(requestedPath).ConfigureAwait(false) is { } track)
+        if (await indexedTracks.FindAsync(requestedPath).ConfigureAwait(false) is { } track &&
+            LinkKeepsExtension(track.Path))
         {
             return new StreamablePath(track.Path, track.Id, track.FileLastModifiedDate);
         }
 
-        if (await indexedVideos.FindAsync(requestedPath).ConfigureAwait(false) is { } video)
+        if (await indexedVideos.FindAsync(requestedPath).ConfigureAwait(false) is { } video &&
+            LinkKeepsExtension(requestedPath))
         {
             return new StreamablePath(requestedPath, video.Id, video.FileLastModifiedDate);
         }
@@ -96,7 +100,32 @@ internal sealed class RemoteApiLibraryPaths : IDisposable
         }
 
         var info = new FileInfo(resolved.Path);
-        return info.Exists ? new StreamablePath(resolved.Path, 0, info.LastWriteTimeUtc) : null;
+        return info.Exists && LinkKeepsExtension(resolved.Path)
+            ? new StreamablePath(resolved.Path, 0, info.LastWriteTimeUtc)
+            : null;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="path"/> is not a symbolic link, or links to a file with the same
+    /// extension. Linked media belongs to the library, but a link named like media must not pass
+    /// off some other file on the server as media.
+    /// </summary>
+    public static bool LinkKeepsExtension(string path)
+    {
+        try
+        {
+            return File.ResolveLinkTarget(path, returnFinalTarget: true) is not { } target ||
+                string.Equals(Path.GetExtension(target.FullName), Path.GetExtension(path), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // Nothing is there to be passed off; opening it fails as for any missing file.
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return false;
+        }
     }
 
     public bool RemotePhotoSearchAvailable => requiresAuthentication &&
@@ -161,9 +190,11 @@ internal sealed class RemoteApiLibraryPaths : IDisposable
 
         foreach (var configured in services.LibraryLocation.GetVideoFolderPaths())
         {
-            var root = Path.GetFullPath(configured).TrimEnd(Path.DirectorySeparatorChar);
-            if (PathsEqual(full, root) ||
-                full.StartsWith(root + Path.DirectorySeparatorChar, PathComparison()))
+            var rootPath = Path.GetFullPath(configured);
+            var root = rootPath.TrimEnd(Path.DirectorySeparatorChar);
+            if ((PathsEqual(full, root) ||
+                    full.StartsWith(root + Path.DirectorySeparatorChar, PathComparison())) &&
+                FollowsScannedLinks(rootPath, full.Length > root.Length ? full[(root.Length + 1)..] : string.Empty))
             {
                 resolved = (full, root);
                 return true;
@@ -172,6 +203,71 @@ internal sealed class RemoteApiLibraryPaths : IDisposable
 
         resolved = default;
         return false;
+    }
+
+    /// <summary>
+    /// Whether every folder link on <paramref name="relativePath"/> below <paramref name="rootPath"/> is
+    /// one a library scan follows. Scans skip a link to the folder holding it or to one of its ancestors,
+    /// which would otherwise open up the rest of the server's file system.
+    /// </summary>
+    private static bool FollowsScannedLinks(string rootPath, string relativePath)
+    {
+        try
+        {
+            var hops = 0;
+            var resolved = ResolveLinks(rootPath, ref hops);
+            var current = rootPath;
+            foreach (var name in relativePath.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Join(current, name);
+                if (new DirectoryInfo(current).LinkTarget is not { } target)
+                {
+                    resolved = Path.Join(resolved, name);
+                    continue;
+                }
+
+                var linked = ResolveLinks(Path.Combine(resolved, target), ref hops);
+                if (PathsEqual(linked, resolved) || resolved.StartsWith(
+                    Path.EndsInDirectorySeparator(linked) ? linked : linked + Path.DirectorySeparatorChar,
+                    PathComparison()))
+                {
+                    return false;
+                }
+
+                resolved = linked;
+            }
+
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Warning("RemoteApi.Paths", "Could not resolve the folder links of a video library path.", exception);
+            return false;
+        }
+    }
+
+    private static string ResolveLinks(string path, ref int hops)
+    {
+        var full = Path.GetFullPath(path);
+        var resolved = Path.GetPathRoot(full) ?? string.Empty;
+        foreach (var name in full[resolved.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var next = Path.Join(resolved, name);
+            if (new DirectoryInfo(next).LinkTarget is not { } target)
+            {
+                resolved = next;
+                continue;
+            }
+
+            if (++hops > MaxLinkHops)
+            {
+                throw new IOException($"Too many levels of links in {path}.");
+            }
+
+            resolved = ResolveLinks(Path.Combine(resolved, target), ref hops);
+        }
+
+        return Path.TrimEndingDirectorySeparator(resolved);
     }
 
     public static bool PathsEqual(string left, string right) =>

@@ -222,7 +222,13 @@ The Apple Silicon release target publishes a self-contained NativeAOT app and pa
 make osxapp     # build artifacts/macos/Light\ Player.app and artifacts/release/LightPlayer-osx-arm64.zip
 ```
 
-The `.app` is ad-hoc signed and not notarized. The ZIP archive preserves the app bundle's metadata.
+The `.app` is signed with a self-signed certificate and is not notarized. The first `make osxapp` creates the certificate and a random password for it in `~/.lightplayer-signing` (`macos-signing.p12` and `macos-signing.password`), and later builds reuse them. macOS ties granted privacy permissions, such as access to Music and Photos, to the signing certificate, so keep that folder: a build signed with the same certificate keeps those permissions when it replaces an installed one. Set `MACOS_SIGNING_DIR` to keep the files in another folder:
+
+```sh
+make osxapp MACOS_SIGNING_DIR=/path/to/signing
+```
+
+The ZIP archive preserves the app bundle's metadata.
 
 ## Flatpak
 

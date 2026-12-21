@@ -248,6 +248,7 @@ sealed class Program
             }
 
             App.SingleInstance = singleInstance;
+            PlatformServices.SupportsKeepRunningInBackground = true;
 #if MACOS
             deviceSettings.InitializeNativeLibrary();
             var files = PlatformServices.MultimediaPlatformIOFactory?.Invoke() ?? new DesktopMultimediaPlatformIO();

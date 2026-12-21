@@ -8,7 +8,10 @@ let statePromise;
 const writeChains = new Map();
 
 function openDatabase() {
-    databasePromise ??= new Promise((resolve, reject) => {
+    if (databasePromise) return databasePromise;
+    // A closed or failed connection is forgotten so the next write opens a new one; the browser may
+    // drop the connection on its own, such as after the tab was suspended in the background.
+    const opening = new Promise((resolve, reject) => {
         const request = globalThis.indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
         request.onupgradeneeded = () => {
             const database = request.result;
@@ -18,14 +21,22 @@ function openDatabase() {
         };
         request.onsuccess = () => {
             const database = request.result;
-            database.onversionchange = () => database.close();
+            database.onversionchange = () => {
+                database.close();
+                forget();
+            };
+            database.onclose = forget;
             resolve(database);
         };
         request.onerror = () => reject(request.error ?? new Error('Could not open browser storage.'));
         request.onblocked = () => reject(new Error('Browser storage upgrade was blocked.'));
     });
-
-    return databasePromise;
+    const forget = () => {
+        if (databasePromise === opening) databasePromise = undefined;
+    };
+    opening.catch(forget);
+    databasePromise = opening;
+    return opening;
 }
 
 function transactionCompleted(transaction) {

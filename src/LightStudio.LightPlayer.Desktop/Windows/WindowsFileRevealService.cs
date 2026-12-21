@@ -31,12 +31,6 @@ internal sealed class WindowsFileRevealService : IFileRevealService
             throw new FileRevealException(Strings.Resources.Shell_OpenFolderUnknownLocation);
         }
 
-        if (!Directory.Exists(folderPath))
-        {
-            throw new FileRevealException(
-                string.Format(Strings.Resources.Shell_OpenFolderMissingFormat, folderPath));
-        }
-
         bool launched;
         try
         {
@@ -45,12 +39,18 @@ internal sealed class WindowsFileRevealService : IFileRevealService
 
             // Selecting the track is best effort: a file that has since been moved or deleted still
             // gets its folder opened.
-            if (File.Exists(filePath))
+            var fileName = Path.GetFileName(filePath);
+            if (fileName.Length > 0 && await folder.TryGetItemAsync(fileName) is { } item)
             {
-                options.ItemsToSelect.Add(await StorageFile.GetFileFromPathAsync(filePath));
+                options.ItemsToSelect.Add(item);
             }
 
             launched = await Launcher.LaunchFolderAsync(folder, options);
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            throw new FileRevealException(
+                string.Format(Strings.Resources.Shell_OpenFolderMissingFormat, folderPath), ex);
         }
         catch (Exception ex)
         {

@@ -78,6 +78,27 @@ public static class HttpMediaStream
             Uri resolved = response.RequestMessage?.RequestUri ?? source;
             EnsureHttp(resolved);
 
+            if (!empty && response.StatusCode == HttpStatusCode.PartialContent &&
+                response.Content.Headers.ContentRange is { Length: null, From: 0, To: >= 0 } unknown &&
+                string.Equals(unknown.Unit, "bytes", StringComparison.OrdinalIgnoreCase))
+            {
+                // Ranges cannot be planned without the total size, so the whole body is read in order.
+                response.Dispose();
+                response = null!;
+                using (HttpRequestMessage request = CreateRequest(source, null))
+                {
+                    response = await WithNetworkTimeoutAsync(
+                        token => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token),
+                        cancellationToken).ConfigureAwait(false);
+                }
+
+                validateResponse?.Invoke(response);
+                response.EnsureSuccessStatusCode();
+                if (response.StatusCode == HttpStatusCode.PartialContent)
+                    throw new InvalidDataException("The HTTP server returned a partial response to a whole-file request.");
+                EnsureHttp(response.RequestMessage?.RequestUri ?? source);
+            }
+
             if (response.StatusCode == HttpStatusCode.PartialContent || empty)
             {
                 ContentRangeHeaderValue? range = response.Content.Headers.ContentRange;

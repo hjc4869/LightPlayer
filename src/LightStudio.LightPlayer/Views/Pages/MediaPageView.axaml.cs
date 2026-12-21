@@ -33,7 +33,8 @@ public partial class MediaPageView : UserControl
 
     private void UpdateWideGridFit(double width)
     {
-        if (width > 0 && DataContext is MediaPageViewModel page)
+        // A preview copy (the photo viewer's page behind it) shares the page model but not the page's width.
+        if (width > 0 && DataContext is MediaPageViewModel page && !GetValue(BrowseScrollMemory.IsReadOnlyProperty))
         {
             // Layout rounding snaps the insets to device pixels, so they can take part of a DIP from the grid.
             var inset = LayoutHelper.RoundLayoutValue(WideInset, LayoutHelper.GetLayoutScale(this));

@@ -56,7 +56,7 @@ public static class DesktopVideoBootstrap
 #if WINDOWS
         if (OperatingSystem.IsWindows())
         {
-            var options = new Win32PlatformOptions();
+            var options = new Win32PlatformOptions { UseCompositionSwapChain = true };
             EnableWindowsExtendedLinear(options);
             app.With(options);
         }

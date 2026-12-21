@@ -65,7 +65,7 @@ internal sealed class EventSegmenter
 
                 case OverrideTokenKind.LineBreak:
                     if (state.DrawingScale < 1)
-                        result.Spans.Add(SubtitleSpan.LineBreak(token.IsHardBreak));
+                        result.Spans.Add(SubtitleSpan.LineBreak(token.IsHardBreak, state.Freeze()));
                     break;
 
                 case OverrideTokenKind.Tag:
@@ -381,6 +381,10 @@ internal sealed class EventSegmenter
                 break;
         }
 
+        // As in libass, an end of zero runs the transition to the end of the event.
+        if (end == 0)
+            end = context.Duration;
+
         SegmentedEvent result = context.Result;
         result.AnimationStart = Math.Min(result.AnimationStart, Math.Min(start, end));
         result.AnimationEnd = Math.Max(result.AnimationEnd, Math.Max(start, end));
@@ -541,7 +545,7 @@ internal sealed class EventSegmenter
         => (byte)Math.Clamp(Math.Round(Mix((double)from, to, weight)), 0, 255);
 
     private static bool TryNumber(string value, out double result)
-        => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result);
+        => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out result) && double.IsFinite(result);
 
     /// <summary>Strips the parentheses a bracketed tag argument arrives wrapped in.</summary>
     private static ReadOnlySpan<char> Unwrap(string value)
@@ -562,7 +566,8 @@ internal sealed class EventSegmenter
         {
             int comma = span.IndexOf(',');
             ReadOnlySpan<char> field = comma < 0 ? span : span[..comma];
-            if (!double.TryParse(field.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double number))
+            if (!double.TryParse(field.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double number) ||
+                !double.IsFinite(number))
                 break;
 
             destination[count++] = number;

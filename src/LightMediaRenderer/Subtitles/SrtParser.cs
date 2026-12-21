@@ -120,7 +120,8 @@ internal static class SrtParser
 
     /// <summary>
     /// Recognizes <c>00:00:20,000 --&gt; 00:00:24,400</c>, with or without SubRip's trailing
-    /// <c>X1:... Y1:...</c> display coordinates.
+    /// <c>X1:... Y1:...</c> display coordinates. The start time has to open the line and both times
+    /// need a colon, so cue text such as <c>from 1 --&gt; 2</c> stays text.
     /// </summary>
     internal static bool TryParseTiming(ReadOnlySpan<char> line, out TimeSpan start, out TimeSpan end)
     {
@@ -131,8 +132,11 @@ internal static class SrtParser
         if (arrow < 0)
             return false;
 
-        return AssParser.TryParseTime(LastToken(line[..arrow]), out start) &&
-               AssParser.TryParseTime(FirstToken(line[(arrow + 3)..]), out end);
+        ReadOnlySpan<char> first = line[..arrow].Trim();
+        ReadOnlySpan<char> second = FirstToken(line[(arrow + 3)..]);
+        return first.IndexOfAny(' ', '\t') < 0 && first.Contains(':') && second.Contains(':') &&
+               AssParser.TryParseTime(first, out start) &&
+               AssParser.TryParseTime(second, out end);
     }
 
     private static ReadOnlySpan<char> FirstToken(ReadOnlySpan<char> span)
@@ -140,13 +144,6 @@ internal static class SrtParser
         span = span.TrimStart();
         int space = span.IndexOfAny(' ', '\t');
         return space < 0 ? span : span[..space];
-    }
-
-    private static ReadOnlySpan<char> LastToken(ReadOnlySpan<char> span)
-    {
-        span = span.TrimEnd();
-        int space = span.LastIndexOfAny(' ', '\t');
-        return space < 0 ? span : span[(space + 1)..];
     }
 
     /// <summary>Attributes a <c>&lt;font&gt;</c> element set, so closing it can restore the enclosing ones.</summary>

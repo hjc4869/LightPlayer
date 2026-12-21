@@ -1629,6 +1629,12 @@
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve">
     <value>Piste de sous-titres</value>
   </data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve">
+    <value>Chargement des sous-titres...</value>
+  </data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve">
+    <value>Passer</value>
+  </data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve">
     <value>Taille de police</value>
   </data>
@@ -2053,6 +2059,9 @@
   </data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve">
     <value>Actualisation</value>
+  </data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve">
+    <value>Enregistrement</value>
   </data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve">
     <value>Retirer la bibliothèque distante</value>
@@ -2604,4 +2613,19 @@
   <data name="BrowserLinkSettings_PairedEmpty" xml:space="preserve"><value>Aucun navigateur n'est encore associé.</value></data>
   <data name="BrowserLinkSettings_PairedOnFormat" xml:space="preserve"><value>Associé le {0}</value></data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve"><value>Retirer</value></data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve">
+    <value>Continuer en arrière-plan</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve">
+    <value>La musique continue après la fermeture de la fenêtre et l'application reste dans la barre des menus.</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve">
+    <value>La musique continue après la fermeture de la fenêtre et l'application reste dans la zone de notification.</value>
+  </data>
+  <data name="TrayIcon_Open" xml:space="preserve">
+    <value>Ouvrir Light Media Center</value>
+  </data>
+  <data name="TrayIcon_Quit" xml:space="preserve">
+    <value>Quitter Light Media Center</value>
+  </data>
 </root>

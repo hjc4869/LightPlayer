@@ -32,13 +32,21 @@ public class ParsedLrc
         if (Sentences.Count == 0 || ms < Sentences[0].Time)
             return 0;
 
+        int position = Sentences.Count - 1;
         for (int i = 0; i < Sentences.Count; i++)
         {
             if (ms < Sentences[i].Time)
-                return i - 1;
+            {
+                position = i - 1;
+                break;
+            }
         }
 
-        return Sentences.Count - 1;
+        // Lines that share a time, such as a line and its translation, are current from the first.
+        while (position > 0 && Sentences[position - 1].Time == Sentences[position].Time)
+            position--;
+
+        return position;
     }
 
     public string SaveAsLrc()

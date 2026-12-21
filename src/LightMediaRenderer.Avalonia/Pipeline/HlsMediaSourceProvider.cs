@@ -601,10 +601,16 @@ internal sealed class HttpMediaResourceResolver : IMediaResourceResolver, IDispo
             if (IsDashUrlAttribute(element, attribute) &&
                 !attribute.Value.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
             {
-                attribute.Value = ManagedUrlPrefix + ResolveDashUrl(
+                Uri resolved = ResolveDashUrl(
                     effectiveBase,
                     attribute.Value,
-                    $"{element.Name.LocalName} {attribute.Name.LocalName}").AbsoluteUri;
+                    $"{element.Name.LocalName} {attribute.Name.LocalName}");
+
+                // A path-relative reference stays relative, so each Representation that inherits it
+                // resolves it against its own BaseURL.
+                attribute.Value = IsDashPathRelative(attribute)
+                    ? attribute.Value.Trim()
+                    : ManagedUrlPrefix + resolved.AbsoluteUri;
             }
         }
 
@@ -636,6 +642,17 @@ internal sealed class HttpMediaResourceResolver : IMediaResourceResolver, IDispo
         }
 
         return resolved;
+    }
+
+    private static bool IsDashPathRelative(XAttribute attribute)
+    {
+        string value = attribute.Value.Trim();
+        if (value.Length == 0 || value[0] is '/' or '\\' || attribute.Name.LocalName == "href")
+            return false;
+
+        int colon = value.IndexOf(':');
+        int delimiter = value.IndexOfAny(['/', '?', '#']);
+        return colon < 0 || delimiter >= 0 && delimiter < colon;
     }
 
     private static bool IsDashUrlAttribute(XElement element, XAttribute attribute)

@@ -24,7 +24,7 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
 {
     private readonly string filePath;
     private readonly QueuedFileWriter writer;
-    private readonly bool persistChanges = true;
+    private readonly bool persistChanges;
     private PersistedAppSettings settings;
 
     public JsonAppSettingsStore()
@@ -37,7 +37,7 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         this.filePath = filePath;
         writer = QueuedFileWriter.For(filePath, ownerOnly: true);
-        settings = Load(filePath);
+        settings = Load(filePath, out persistChanges);
     }
 
     private JsonAppSettingsStore(bool persistChanges) : this()
@@ -544,11 +544,14 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
         // even when overlapping updates reach the file out of order.
         var json = await Task.Run(() =>
         {
-            var stored = Load(filePath);
+            var stored = Load(filePath, out var canOverwrite);
             stored.ToneMapping = settings.ToneMapping;
-            return Serialize(stored);
+            return canOverwrite ? Serialize(stored) : null;
         }).ConfigureAwait(false);
-        await writer.WriteAsync(json).ConfigureAwait(false);
+        if (json is not null)
+        {
+            await writer.WriteAsync(json).ConfigureAwait(false);
+        }
     }
 
     public void SetHardwareDecoderConfiguration(string deviceType, HardwareDecoderConfiguration configuration)
@@ -635,6 +638,24 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
             Save();
         }
     }
+
+    public bool KeepRunningInBackground
+    {
+        get => settings.KeepRunningInBackground;
+        set
+        {
+            if (settings.KeepRunningInBackground == value)
+            {
+                return;
+            }
+
+            settings.KeepRunningInBackground = value;
+            Save();
+            KeepRunningInBackgroundChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    public event EventHandler? KeepRunningInBackgroundChanged;
 
     public bool EnableThirdPartyLyrics
     {
@@ -1042,8 +1063,13 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
         }
     }
 
-    private static PersistedAppSettings Load(string path)
+    /// <summary>
+    /// Reads the stored settings. <paramref name="canOverwrite"/> is false when the file could not be
+    /// read, or was not valid and could not be copied aside, so saving would lose what it holds.
+    /// </summary>
+    private static PersistedAppSettings Load(string path, out bool canOverwrite)
     {
+        canOverwrite = true;
         try
         {
             // A version still queued for writing is newer than the file.
@@ -1073,12 +1099,34 @@ public sealed class JsonAppSettingsStore : IAppSettingsStore
                 }
             }
         }
-        catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
+        catch (JsonException exception)
         {
-            AppLog.Warning("Settings", $"Could not load settings at {path}; using defaults.", exception);
+            canOverwrite = TryKeepInvalidFile(path);
+            AppLog.Warning("Settings", $"Settings at {path} are not valid; using defaults.", exception);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            canOverwrite = false;
+            AppLog.Warning("Settings", $"Could not read settings at {path}; using defaults without saving changes.", exception);
         }
 
         return new PersistedAppSettings();
+    }
+
+    private static bool TryKeepInvalidFile(string path)
+    {
+        var copy = path + ".invalid";
+        try
+        {
+            File.Copy(path, copy, overwrite: true);
+            AppLog.Warning("Settings", $"Kept the invalid settings file as {copy}.");
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            AppLog.Warning("Settings", $"Could not copy invalid settings to {copy}; changes are not saved.", exception);
+            return false;
+        }
     }
 
     private void Save()
@@ -1176,6 +1224,9 @@ public sealed class PersistedAppSettings
     public string InterfaceLanguage { get; set; } = string.Empty;
 
     public string WaylandMode { get; set; } = nameof(LightPlayer.Services.WaylandMode.Auto);
+
+    // macOS apps commonly outlive their last window; Windows and Linux apps quit with it.
+    public bool KeepRunningInBackground { get; set; } = OperatingSystem.IsMacOS();
 
     public bool EnableThirdPartyLyrics { get; set; }
 

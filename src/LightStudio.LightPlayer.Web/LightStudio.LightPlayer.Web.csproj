@@ -70,7 +70,6 @@
     <RemoveDir Directories="$(PublishDir)" />
   </Target>
   <Import Project="../../build/BrowserMediaWorker.targets" Condition="'$(MultiThreadApp)' != 'true'" />
-  <Import Project="../../build/WasmThreadIdentity.targets" Condition="'$(MultiThreadApp)' == 'true'" />
   <Import Project="../../build/WasmThreadStart.targets" Condition="'$(MultiThreadApp)' == 'true'" />
   <Import Project="../../build/BrowserSqliteWorker.targets" />
 </Project>

@@ -445,7 +445,8 @@ internal sealed class WebDavClient : IDisposable, IRemoteMediaRangeClient
             return;
         }
 
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        // A 403 refuses one resource, not the credentials, so it must not sign the source out.
+        if (response.StatusCode == HttpStatusCode.Unauthorized)
         {
             Unauthorized?.Invoke(this, EventArgs.Empty);
         }

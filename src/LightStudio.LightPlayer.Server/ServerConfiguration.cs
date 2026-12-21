@@ -287,7 +287,13 @@ public sealed class ServerConfiguration
         CachePath = Text("LIGHTPLAYER_CACHE_PATH") ?? CachePath;
         StaticFilesPath = Environment.GetEnvironmentVariable("LIGHTPLAYER_STATIC_PATH") ?? StaticFilesPath;
         Username = Text("LIGHTPLAYER_USERNAME") ?? Username;
-        Password = Text("LIGHTPLAYER_PASSWORD") ?? Password;
+        if (Text("LIGHTPLAYER_PASSWORD") is { } password)
+        {
+            // Overrides the hash a saved file may hold, which would otherwise take precedence.
+            Password = password;
+            PasswordHash = string.Empty;
+        }
+
         PasswordHash = Text("LIGHTPLAYER_PASSWORD_HASH") ?? PasswordHash;
         AllowedOrigins = List("LIGHTPLAYER_ALLOWED_ORIGINS", ',', ';', ' ') ?? AllowedOrigins;
         ScanOnStartup = Boolean("LIGHTPLAYER_SCAN_ON_STARTUP") ?? ScanOnStartup;

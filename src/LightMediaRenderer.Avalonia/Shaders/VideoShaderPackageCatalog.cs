@@ -189,7 +189,9 @@ public sealed class VideoShaderPackageCatalog : IDisposable
         if (string.Equals(packageOverride, DisabledOverride, StringComparison.Ordinal))
             return null;
         if (string.IsNullOrEmpty(packageOverride))
-            return Volatile.Read(ref published).Length == 0 ? null : automaticSelector;
+            return Array.Exists(Volatile.Read(ref published), static package => package.IsEnabled) ? automaticSelector : null;
+        if (!IsInstalled(packageOverride))
+            return null;
 
         return manualSelectors.GetOrAdd(
             packageOverride,
@@ -369,10 +371,14 @@ public sealed class VideoShaderPackageCatalog : IDisposable
         string target = Path.Combine(packagesDirectory, StorageName(manifest!.Id));
         string backup = $"{target}.old-{Guid.NewGuid():N}";
         bool hadTarget = Directory.Exists(target);
+        bool movedExisting = false;
         try
         {
             if (hadTarget)
+            {
                 Directory.Move(target, backup);
+                movedExisting = true;
+            }
             Directory.Move(staging, target);
 
             VideoShaderPackage installed = LoadPackage(
@@ -422,8 +428,9 @@ public sealed class VideoShaderPackageCatalog : IDisposable
         catch
         {
             unownedStage?.Dispose();
-            TryDeleteDirectory(target);
-            if (hadTarget && Directory.Exists(backup))
+            if (!hadTarget || movedExisting)
+                TryDeleteDirectory(target);
+            if (movedExisting)
                 Directory.Move(backup, target);
             throw;
         }
@@ -776,6 +783,16 @@ public sealed class VideoShaderPackageCatalog : IDisposable
             manualSelectors.Clear();
             Publish();
         }
+    }
+
+    private bool IsInstalled(string packageId)
+    {
+        foreach (VideoShaderPackage package in Volatile.Read(ref published))
+        {
+            if (package.Id == packageId)
+                return true;
+        }
+        return false;
     }
 
     private IVideoScaleStage? ResolvePackage(string? packageId, in VideoScaleStageContext context)

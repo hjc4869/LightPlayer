@@ -81,7 +81,7 @@ namespace LightStudio.MediaLibraryCore.CueIndex
         {
             if (lineDelims == null)
             {
-                lineDelims = new char[] { '\n' };
+                lineDelims = new char[] { '\r', '\n' };
             }
 
             cueLines = cueString.Split(lineDelims);

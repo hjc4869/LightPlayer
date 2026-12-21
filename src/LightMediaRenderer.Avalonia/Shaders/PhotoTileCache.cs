@@ -592,7 +592,7 @@ internal sealed class PhotoTileCache(VideoFrame frame, Action invalidate, Action
         var cache = new VideoFrameImageCache(pixels);
         try
         {
-            cache.SetRenderContext(lease);
+            cache.SetTextureContext(lease.GrContext);
             SKImage? packed = external is null && !VideoPlanarLayout.IsPlanar(pixels.Format) && !pixels.HasSurface
                 ? cache.GetPackedImage(VideoPackedFormatProbe.FrameImageInfo(pixels, lease.GrContext, SKAlphaType.Unpremul),
                     lease.GrContext) : null;

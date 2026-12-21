@@ -1629,6 +1629,12 @@
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve">
     <value>Faixa de legenda</value>
   </data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve">
+    <value>Carregando legendas...</value>
+  </data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve">
+    <value>Pular</value>
+  </data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve">
     <value>Tamanho da fonte</value>
   </data>
@@ -2053,6 +2059,9 @@
   </data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve">
     <value>Atualizando</value>
+  </data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve">
+    <value>Salvando</value>
   </data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve">
     <value>Remover biblioteca remota</value>
@@ -2560,4 +2569,19 @@
   <data name="BrowserLinkSettings_PairedEmpty" xml:space="preserve"><value>Nenhum navegador emparelhado ainda.</value></data>
   <data name="BrowserLinkSettings_PairedOnFormat" xml:space="preserve"><value>Emparelhado em {0}</value></data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve"><value>Remover</value></data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve">
+    <value>Continuar em segundo plano</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve">
+    <value>A música continua tocando após fechar a janela, e o aplicativo permanece na barra de menus.</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve">
+    <value>A música continua tocando após fechar a janela, e o aplicativo permanece na área de notificação.</value>
+  </data>
+  <data name="TrayIcon_Open" xml:space="preserve">
+    <value>Abrir o Light Media Center</value>
+  </data>
+  <data name="TrayIcon_Quit" xml:space="preserve">
+    <value>Sair do Light Media Center</value>
+  </data>
 </root>

@@ -136,7 +136,8 @@ internal static class PhotoBitmap
     /// The pixels arrive already upright as the file declares them, so the turn asked for here is
     /// only ever the one the user made while looking at it.
     /// </summary>
-    public static Bitmap Create(StillImageThumbnail thumbnail, int rotation = 0)
+    /// <param name="preserveAlpha">Keeps the straight alpha of a picture with transparent pixels instead of marking it opaque.</param>
+    public static Bitmap Create(StillImageThumbnail thumbnail, int rotation = 0, bool preserveAlpha = false)
     {
         int turn = ((rotation % 360) + 360) % 360;
         byte[] pixels = thumbnail.Pixels;
@@ -148,11 +149,13 @@ internal static class PhotoBitmap
             (pixels, width, height) = Rotate(pixels, width, height, turn);
         }
 
+        bool transparent = preserveAlpha &&
+            MemoryMarshal.Cast<byte, uint>(pixels.AsSpan()).IndexOfAnyExceptInRange(0xff000000u, uint.MaxValue) >= 0;
         var bitmap = new WriteableBitmap(
             new PixelSize(width, height),
             new Vector(96, 96),
             PixelFormat.Bgra8888,
-            AlphaFormat.Opaque);
+            transparent ? AlphaFormat.Unpremul : AlphaFormat.Opaque);
 
         using ILockedFramebuffer buffer = bitmap.Lock();
         int stride = width * BytesPerPixel;

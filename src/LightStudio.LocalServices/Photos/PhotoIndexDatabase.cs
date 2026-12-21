@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.MediaLibraryCore.Database;
+using LightStudio.MediaLibraryCore.Tools;
 
 namespace LightStudio.LocalServices.Photos;
 
@@ -133,21 +135,20 @@ internal sealed class PhotoIndexDatabase : IAsyncDisposable
         finally { sync.Release(); }
     }
 
-    internal async Task<bool> IsUnchangedAsync(string path, long size, DateTime modifiedUtc, string modelId, CancellationToken cancellationToken = default)
+    /// <summary>Loads the size and modification ticks of every photo indexed by the model, keyed by path.</summary>
+    internal async Task<Dictionary<string, (long Size, long ModifiedTicks)>> GetIndexedFileStatesAsync(string modelId, CancellationToken cancellationToken = default)
     {
         await sync.WaitAsync(cancellationToken).ConfigureAwait(false); try
         {
             EnsureModel(modelId);
             await using var command = connection.CreateCommand();
-            command.CommandText = """
-                SELECT count(*) FROM photos
-                WHERE path=$path AND size_bytes=$size AND modified_utc=$modified AND model_id=$model AND error IS NULL
-                """;
-            command.Parameters.AddWithValue("$path", path);
-            command.Parameters.AddWithValue("$size", size);
-            command.Parameters.AddWithValue("$modified", modifiedUtc.Ticks);
+            command.CommandText = "SELECT path, size_bytes, modified_utc FROM photos WHERE model_id=$model AND error IS NULL";
             command.Parameters.AddWithValue("$model", modelId);
-            return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken: cancellationToken)) != 0;
+            var states = new Dictionary<string, (long Size, long ModifiedTicks)>(StringComparer.Ordinal);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken: cancellationToken);
+            while (await reader.ReadAsync(cancellationToken: cancellationToken))
+                states[reader.GetString(0)] = (reader.GetInt64(1), reader.GetInt64(2));
+            return states;
         }
         finally { sync.Release(); }
     }
@@ -252,20 +253,47 @@ internal sealed class PhotoIndexDatabase : IAsyncDisposable
         finally { sync.Release(); }
     }
 
-    internal async Task RemoveMissingAsync(string root, string run, CancellationToken cancellationToken = default)
+    /// <summary>Removes the photos of a root that the run did not see, except those at or under <paramref name="retainedPaths"/>.</summary>
+    internal async Task RemoveMissingAsync(string root, string run, IReadOnlyList<string> retainedPaths,
+        CancellationToken cancellationToken = default)
     {
         await sync.WaitAsync(cancellationToken).ConfigureAwait(false); try
         {
             await using var transaction = await connection.BeginTransactionAsync(cancellationToken: cancellationToken);
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
-            command.CommandText = """
-                DELETE FROM photo_vectors WHERE rowid IN (SELECT id FROM photos WHERE root=$root AND last_seen<>$run);
-                DELETE FROM photos WHERE root=$root AND last_seen<>$run;
-                """;
             command.Parameters.AddWithValue("$root", root);
             command.Parameters.AddWithValue("$run", run);
-            await command.ExecuteNonQueryAsync(cancellationToken: cancellationToken);
+            if (retainedPaths.Count == 0)
+            {
+                command.CommandText = """
+                    DELETE FROM photo_vectors WHERE rowid IN (SELECT id FROM photos WHERE root=$root AND last_seen<>$run);
+                    DELETE FROM photos WHERE root=$root AND last_seen<>$run;
+                    """;
+                await command.ExecuteNonQueryAsync(cancellationToken: cancellationToken);
+            }
+            else
+            {
+                command.CommandText = "SELECT id, path FROM photos WHERE root=$root AND last_seen<>$run";
+                var missing = new List<long>();
+                await using (var reader = await command.ExecuteReaderAsync(cancellationToken: cancellationToken))
+                {
+                    while (await reader.ReadAsync(cancellationToken: cancellationToken))
+                    {
+                        var path = reader.GetString(1);
+                        if (!retainedPaths.Any(retained => path.IsSubPathOf(retained)))
+                            missing.Add(reader.GetInt64(0));
+                    }
+                }
+                command.Parameters.Clear();
+                command.CommandText = "DELETE FROM photo_vectors WHERE rowid=$id; DELETE FROM photos WHERE id=$id;";
+                foreach (var id in missing)
+                {
+                    command.Parameters.AddWithValue("$id", id);
+                    await command.ExecuteNonQueryAsync(cancellationToken: cancellationToken);
+                    command.Parameters.Clear();
+                }
+            }
             await transaction.CommitAsync(cancellationToken: cancellationToken);
         }
         finally { sync.Release(); }

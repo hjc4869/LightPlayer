@@ -8,12 +8,10 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Tasks;
-using System.Xml.Linq;
 using LightStudio.LightPlayer.Models;
 using LightStudio.LightPlayer.Services;
 using LightStudio.MediaLibraryCore;
 using LightStudio.MediaLibraryCore.Database;
-using LightStudio.MediaLibraryCore.Tools;
 using Microsoft.Extensions.DependencyInjection;
 
 using Strings = LightStudio.LightPlayer.Strings;
@@ -214,8 +212,8 @@ public sealed class KeyValuePlaylistService : IPlaylistService
         }
 
         var content = fileName.EndsWith(".wpl", StringComparison.OrdinalIgnoreCase)
-            ? WriteWpl(playlist)
-            : WriteM3u(playlist.Items);
+            ? WplPlaylistFormat.Write(playlist.Title, playlist.Items)
+            : M3uPlaylistFormat.Write(playlist.Items);
         return Task.FromResult<PlaylistFile?>(new PlaylistFile(fileName, content));
     }
 
@@ -276,61 +274,10 @@ public sealed class KeyValuePlaylistService : IPlaylistService
         item.StartTimeMs,
         LibrarySourceId.FromPersisted(item.SourceId));
 
-    private static List<PlaylistItemModel> Parse(PlaylistFile file)
-    {
-        var sources = file.Name.EndsWith(".wpl", StringComparison.OrdinalIgnoreCase)
-            ? XDocument.Parse(file.Content).Descendants("media")
-                .Select(element => element.Attribute("src")?.Value)
-            : file.Content.Split('\n')
-                .Select(value => value.Trim())
-                .Where(value => value.Length > 0 && !value.StartsWith('#'));
-        return sources.Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => ParseItem(value!, file.BaseDirectory))
-            .ToList();
-    }
-
-    private static PlaylistItemModel ParseItem(string value, string? baseDirectory)
-    {
-        var media = MediaReferenceUri.TryParse(value, out var parsed)
-            ? parsed
-            : new MediaItemKey(MediaReference.Local(PathUtils.ResolveRelativeTo(baseDirectory, value)), null);
-        return new PlaylistItemModel(
-            Path.GetFileNameWithoutExtension(media.Media.Path),
-            string.Empty,
-            string.Empty,
-            media.Media.Path,
-            TimeSpan.Zero,
-            media.StartTimeMs,
-            media.Media.SourceId);
-    }
-
-    private static string WriteM3u(IEnumerable<PlaylistItemModel> items)
-    {
-        var content = new StringBuilder("#EXTM3U\n");
-        foreach (var item in items)
-        {
-            content.Append("#EXTINF:")
-                .Append(item.Duration > TimeSpan.Zero ? (int)item.Duration.TotalSeconds : -1)
-                .Append(',').Append(item.Artist).Append(" - ").AppendLine(item.Title)
-                .AppendLine(item.SourceId == LibrarySourceId.Local
-                    ? item.FilePath
-                    : MediaReferenceUri.Format(item.Media, item.StartTimeMs));
-        }
-
-        return content.ToString();
-    }
-
-    private static string WriteWpl(PlaylistModel playlist) => new XDocument(
-        new XProcessingInstruction("wpl", "version=\"1.0\""),
-        new XElement("smil",
-            new XElement("head", new XElement("title", playlist.Title)),
-            new XElement("body", new XElement("seq", playlist.Items.Select(item =>
-                new XElement("media", new XAttribute(
-                    "src",
-                    item.SourceId == LibrarySourceId.Local
-                        ? item.FilePath
-                        : MediaReferenceUri.Format(item.Media, item.StartTimeMs))))))))
-        .ToString();
+    private static IReadOnlyList<PlaylistItemModel> Parse(PlaylistFile file) =>
+        file.Name.EndsWith(".wpl", StringComparison.OrdinalIgnoreCase)
+            ? WplPlaylistFormat.Parse(file.Content, file.BaseDirectory)
+            : M3uPlaylistFormat.Parse(file.Content, file.BaseDirectory);
 
     private static string NormalizeTitle(string? value) =>
         string.IsNullOrWhiteSpace(value) ? Strings.Resources.Playlists_UntitledPlaylist : value.Trim();

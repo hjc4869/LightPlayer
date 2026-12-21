@@ -1123,17 +1123,19 @@ public sealed class BackdropBorder : Decorator
 
             float scaleX = MathF.Sqrt(transform.ScaleX * transform.ScaleX + transform.SkewY * transform.SkewY);
             float scaleY = MathF.Sqrt(transform.ScaleY * transform.ScaleY + transform.SkewX * transform.SkewX);
-            using SKImageFilter baseBlur = SKImageFilter.CreateBlur(0.75f * scaleX, 0.75f * scaleY, SKShaderTileMode.Clamp);
-            filtered.Canvas.Clear(SKColors.Transparent);
-            using (var filterPaint = new SKPaint { ImageFilter = baseBlur })
-                filtered.Canvas.DrawImage(backdrop, 0, 0, SKSamplingOptions.Default, filterPaint);
-            using SKImage softened = filtered.Snapshot();
+            float frost = (float)glassFrost;
+            float bodySoftness = Math.Clamp((Math.Min(rectangle.Width, rectangle.Height) - 80) / 120, 0, 1);
+            float frostBlur = frost * (2 - frost);
+            // From blur level 1 up the shader reads only the softer backdrop, so the light blur is skipped.
+            using SKImage? softened = bodySoftness + (2 - bodySoftness) * frostBlur < 1
+                ? Blur(filtered, backdrop, 0.75f * scaleX, 0.75f * scaleY)
+                : null;
             using SKImageFilter reflectionBlur = SKImageFilter.CreateBlur(12 * scaleX, 12 * scaleY, SKShaderTileMode.Clamp);
             filtered.Canvas.Clear(SKColors.Transparent);
             using (var filterPaint = new SKPaint { ImageFilter = reflectionBlur })
                 filtered.Canvas.DrawImage(backdrop, 0, 0, SKSamplingOptions.Default, filterPaint);
             using SKImage reflection = filtered.Snapshot();
-            using SKShader input = softened.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp,
+            using SKShader input = (softened ?? blurred).ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp,
                 new SKSamplingOptions(SKFilterMode.Linear));
             using SKShader softInput = blurred.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp,
                 new SKSamplingOptions(SKFilterMode.Linear));
@@ -1143,7 +1145,6 @@ public sealed class BackdropBorder : Decorator
                 foregroundBackdrop = blurred.ToShader(SKShaderTileMode.Clamp, SKShaderTileMode.Clamp,
                     new SKSamplingOptions(SKFilterMode.Linear));
             bool lightAppearance = fallbackColor.R * 0.2126f + fallbackColor.G * 0.7152f + fallbackColor.B * 0.0722f > 127.5f;
-            float frost = (float)glassFrost;
             // Follows the macOS fill: white reaching half opacity, or dark gray from the midpoint on.
             float frostFill = lightAppearance
                 ? frost <= 0.5f ? frost * 0.4f : 0.2f + (frost - 0.5f) * 0.6f
@@ -1162,8 +1163,8 @@ public sealed class BackdropBorder : Decorator
                 ["tint"] = stackalloc float[] { tintColor.R / 255f, tintColor.G / 255f, tintColor.B / 255f, tintColor.A / 255f },
                 ["tintStrength"] = (float)glassTintStrength,
                 ["lightAppearance"] = lightAppearance ? 1f : 0f,
-                ["bodySoftness"] = Math.Clamp((Math.Min(rectangle.Width, rectangle.Height) - 80) / 120, 0, 1),
-                ["frostBlur"] = frost * (2 - frost),
+                ["bodySoftness"] = bodySoftness,
+                ["frostBlur"] = frostBlur,
                 ["frostFill"] = stackalloc float[] { frostLevel, frostLevel, frostLevel, frostFill },
                 ["linearWorkingSpace"] = backdrop.ColorSpace is { GammaIsLinear: true } ? 1f : 0f,
             };
@@ -1179,6 +1180,15 @@ public sealed class BackdropBorder : Decorator
 
             DrawMaterial(lease, rounded, paint, shader);
             return true;
+        }
+
+        private static SKImage Blur(SKSurface surface, SKImage source, float sigmaX, float sigmaY)
+        {
+            using SKImageFilter filter = SKImageFilter.CreateBlur(sigmaX, sigmaY, SKShaderTileMode.Clamp);
+            surface.Canvas.Clear(SKColors.Transparent);
+            using (var paint = new SKPaint { ImageFilter = filter })
+                surface.Canvas.DrawImage(source, 0, 0, SKSamplingOptions.Default, paint);
+            return surface.Snapshot();
         }
 
         // A lens shows the captured pixels through its face and gathers its surroundings along its edge.
@@ -1425,10 +1435,10 @@ public sealed class BackdropBorder : Decorator
                     float fillAmount = frostFill.a;
                     if (fillAmount > 0.0) {
                         float3 encoded = color.rgb / max(color.a, 0.0001);
-                        encoded = linearWorkingSpace > 0.5 ? encodeSrgb(encoded) : encoded;
+                        encoded = linearWorkingSpace > 0.5 ? encodeSrgb(toLinearSrgb(encoded)) : encoded;
                         float filledAlpha = color.a * (1.0 - fillAmount) + fillAmount;
                         encoded = (encoded * color.a * (1.0 - fillAmount) + frostFill.rgb * fillAmount) / filledAlpha;
-                        color.rgb = half3(linearWorkingSpace > 0.5 ? decodeSrgb(encoded) : encoded) * filledAlpha;
+                        color.rgb = half3(linearWorkingSpace > 0.5 ? fromLinearSrgb(decodeSrgb(encoded)) : encoded) * filledAlpha;
                         color.a = filledAlpha;
                     }
                     float lightFacing = dot(outward, normalize(float2(-0.2, -1.0)));

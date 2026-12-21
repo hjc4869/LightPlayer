@@ -1629,6 +1629,12 @@
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve">
     <value>Untertitelspur</value>
   </data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve">
+    <value>Untertitel werden geladen...</value>
+  </data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve">
+    <value>Überspringen</value>
+  </data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve">
     <value>Schriftgröße</value>
   </data>
@@ -2053,6 +2059,9 @@
   </data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve">
     <value>Wird aktualisiert</value>
+  </data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve">
+    <value>Wird gespeichert</value>
   </data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve">
     <value>Entfernte Bibliothek entfernen</value>
@@ -2604,4 +2613,19 @@
   <data name="BrowserLinkSettings_PairedEmpty" xml:space="preserve"><value>Noch keine Browser gekoppelt.</value></data>
   <data name="BrowserLinkSettings_PairedOnFormat" xml:space="preserve"><value>Gekoppelt am {0}</value></data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve"><value>Entfernen</value></data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve">
+    <value>Im Hintergrund weiter ausführen</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve">
+    <value>Musik läuft nach dem Schließen des Fensters weiter, und die App bleibt in der Menüleiste.</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve">
+    <value>Musik läuft nach dem Schließen des Fensters weiter, und die App bleibt im Infobereich.</value>
+  </data>
+  <data name="TrayIcon_Open" xml:space="preserve">
+    <value>Light Media Center öffnen</value>
+  </data>
+  <data name="TrayIcon_Quit" xml:space="preserve">
+    <value>Light Media Center beenden</value>
+  </data>
 </root>

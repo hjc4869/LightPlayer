@@ -412,7 +412,7 @@ public sealed partial class PhotoViewerPageViewModel : PageViewModelBase, INavig
         StillImageThumbnail? decoded = await ImageDecoding.DecodePhotoThumbnailAsync(
             new PhotoDecodeRequest(platform, current.Path) { RenderRaw = renderRaw }, longestEdge, token).ConfigureAwait(true);
 
-        return decoded is null ? null : PhotoBitmap.Create(decoded, turn);
+        return decoded is null ? null : PhotoBitmap.Create(decoded, turn, preserveAlpha: true);
     }
 
     internal MediaReference Current => photos[index];

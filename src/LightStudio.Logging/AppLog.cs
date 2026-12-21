@@ -303,21 +303,33 @@ public static class AppLog
         }
     }
 
+    /// <summary>
+    /// Renames the active file before shifting older files, so a blocked rename keeps every file; an interrupted
+    /// rotation resumes from the renamed file.
+    /// </summary>
     private static void RotateIfNeeded(string path)
     {
-        if (!File.Exists(path) || new FileInfo(path).Length < MaximumFileBytes)
+        string rotating = $"{path}.rotating";
+        if (!File.Exists(rotating))
         {
-            return;
+            if (!File.Exists(path) || new FileInfo(path).Length < MaximumFileBytes)
+            {
+                return;
+            }
+
+            File.Move(path, rotating);
         }
 
-        for (int index = RetainedFileCount; index >= 1; index--)
+        for (int index = RetainedFileCount; index >= 2; index--)
         {
-            string source = index == 1 ? path : $"{path}.{index - 1}";
+            string source = $"{path}.{index - 1}";
             if (File.Exists(source))
             {
                 File.Move(source, $"{path}.{index}", overwrite: true);
             }
         }
+
+        File.Move(rotating, $"{path}.1", overwrite: true);
     }
 
     private static void DisposeFileWriter(bool clearPath = true)

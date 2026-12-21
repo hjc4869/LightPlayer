@@ -886,11 +886,7 @@
                                         <DockPanel Classes="navContent"
                                                    VerticalAlignment="Center">
                                             <Panel Width="20" Height="20">
-                                                <Ellipse Classes="spinner"
-                                                         Classes.active="{Binding IsScanActive}"
-                                                         Classes.chromeVisible="{Binding ShowNavEntries}"
-                                                         StrokeDashArray="21,100"
-                                                         IsVisible="{Binding IsScanActive}" />
+                                                <controls:LoadingSpinner IsVisible="{Binding IsScanActive}" />
                                                 <Viewbox Classes="navGlyph"
                                                          IsVisible="{Binding !IsScanActive}">
                                                     <Path Data="{StaticResource IconCheck}"
@@ -915,11 +911,7 @@
                                         <DockPanel Classes="navContent"
                                                    VerticalAlignment="Center">
                                             <Panel Width="20" Height="20">
-                                                <Ellipse Classes="spinner"
-                                                         Classes.active="{Binding IsUpdateCheckActive}"
-                                                         Classes.chromeVisible="{Binding ShowNavEntries}"
-                                                         StrokeDashArray="21,100"
-                                                         IsVisible="{Binding IsUpdateCheckActive}" />
+                                                <controls:LoadingSpinner IsVisible="{Binding IsUpdateCheckActive}" />
                                                 <Viewbox Classes="navGlyph"
                                                          IsVisible="{Binding !IsUpdateCheckActive}">
                                                     <Path Data="{Binding UpdateIconKey, Converter={x:Static conv:IconKeyConverter.Instance}}"
@@ -1108,6 +1100,7 @@
                                     VerticalAlignment="Center">
                             <!-- Without the title, a go-up button offers its folder path menu on a long press. -->
                             <Button x:Name="NarrowGoUpButton"
+                                    services:ContextMenuHold.ConsumesRelease="True"
                                     Classes="icon"
                                     Command="{Binding AddressBar.Current.GoUpCommand}"
                                     IsEnabled="{Binding AddressBar.Current.CanGoUp, FallbackValue=False}"
@@ -1133,11 +1126,7 @@
                                     IsVisible="{Binding HasScanStatusText}"
                                     ToolTip.Tip="{Binding ScanStatusText}">
                                 <Panel Width="20" Height="20">
-                                    <Ellipse Classes="spinner"
-                                             Classes.active="{Binding IsScanActive}"
-                                             Classes.chromeVisible="{Binding IsNarrowChromeVisible}"
-                                             StrokeDashArray="21,100"
-                                             IsVisible="{Binding IsScanActive}" />
+                                    <controls:LoadingSpinner IsVisible="{Binding IsScanActive}" />
                                     <Viewbox Width="20" Height="20"
                                              IsVisible="{Binding !IsScanActive}">
                                         <Path Data="{StaticResource IconCheck}"
@@ -1159,11 +1148,7 @@
                                     IsVisible="{Binding ShowUpdateStatus}"
                                     ToolTip.Tip="{Binding UpdateStatusText}">
                                 <Panel Width="20" Height="20">
-                                    <Ellipse Classes="spinner"
-                                             Classes.active="{Binding IsUpdateCheckActive}"
-                                             Classes.chromeVisible="{Binding IsNarrowChromeVisible}"
-                                             StrokeDashArray="21,100"
-                                             IsVisible="{Binding IsUpdateCheckActive}" />
+                                    <controls:LoadingSpinner IsVisible="{Binding IsUpdateCheckActive}" />
                                     <Viewbox Width="20" Height="20"
                                              IsVisible="{Binding !IsUpdateCheckActive}">
                                         <Path Data="{Binding UpdateIconKey, Converter={x:Static conv:IconKeyConverter.Instance}}"
@@ -1355,6 +1340,7 @@
                                                 </MultiBinding>
                                             </lmr:BackdropBorder.IsVisible>
                                             <Button x:Name="ToolbarGoUpButton"
+                                                    services:ContextMenuHold.ConsumesRelease="True"
                                                     Classes="toolbarGlass"
                                                     Command="{Binding AddressBar.Current.GoUpCommand}"
                                                     IsEnabled="{Binding AddressBar.Current.CanGoUp, FallbackValue=False}"
@@ -1543,6 +1529,7 @@
                             </MultiBinding>
                         </lmr:BackdropBorder.IsVisible>
                         <Button x:Name="VerticalGoUpButton"
+                                services:ContextMenuHold.ConsumesRelease="True"
                                 Classes="toolbarGlass"
                                 Command="{Binding AddressBar.Current.GoUpCommand}"
                                 IsEnabled="{Binding AddressBar.Current.CanGoUp, FallbackValue=False}"

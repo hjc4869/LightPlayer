@@ -38,7 +38,7 @@ internal readonly struct ShapedGlyph
 /// Runs HarfBuzz over a piece of text and caches the result.
 /// </summary>
 /// <remarks>
-/// Shaping is done once per (face, string) pair and stored in em fractions, so the same cache entry
+/// Shaping is done once per (face, string, mode) and stored in em fractions, so the same cache entry
 /// serves every font size, every <c>\fscx</c> and every frame the text is on screen. Subtitles repeat
 /// the same words constantly, which makes this a very high hit-rate cache for a very small table.
 /// </remarks>
@@ -51,22 +51,26 @@ internal sealed class TextShaper : IDisposable
 
     private static readonly ShapedGlyph[] Empty = [];
 
-    /// <summary>The vertical forms and vertical kerning an <c>@</c> font is expected to provide.</summary>
-    private static readonly HarfBuzzSharp.Feature[] VerticalFeatures =
-    [
-        new(new HarfBuzzSharp.Tag('v', 'e', 'r', 't'), 1, 0, uint.MaxValue),
-        new(new HarfBuzzSharp.Tag('v', 'k', 'n', 'a'), 1, 0, uint.MaxValue),
-    ];
+    private static readonly HarfBuzzSharp.Feature Vert = new(new HarfBuzzSharp.Tag('v', 'e', 'r', 't'), 1, 0, uint.MaxValue);
+    private static readonly HarfBuzzSharp.Feature Vkna = new(new HarfBuzzSharp.Tag('v', 'k', 'n', 'a'), 1, 0, uint.MaxValue);
+    private static readonly HarfBuzzSharp.Feature NoKern = new(new HarfBuzzSharp.Tag('k', 'e', 'r', 'n'), 0, 0, uint.MaxValue);
 
-    private readonly Dictionary<(SubtitleFont Font, string Text, bool Vertical), ShapedGlyph[]> cache = [];
+    private static readonly HarfBuzzSharp.Feature[] KernedFeatures = [];
+    private static readonly HarfBuzzSharp.Feature[] UnkernedFeatures = [NoKern];
+
+    /// <summary>The vertical forms and vertical kana alternates an <c>@</c> font is expected to provide.</summary>
+    private static readonly HarfBuzzSharp.Feature[] KernedVerticalFeatures = [Vert, Vkna];
+    private static readonly HarfBuzzSharp.Feature[] UnkernedVerticalFeatures = [Vert, Vkna, NoKern];
+
+    private readonly Dictionary<(SubtitleFont Font, string Text, bool Vertical, bool Kerning), ShapedGlyph[]> cache = [];
     private readonly HbBuffer buffer = new();
 
-    public ShapedGlyph[] Shape(SubtitleFont font, string text, bool vertical = false)
+    public ShapedGlyph[] Shape(SubtitleFont font, string text, bool vertical, bool kerning)
     {
         if (string.IsNullOrEmpty(text))
             return Empty;
 
-        var key = (font, text, vertical);
+        var key = (font, text, vertical, kerning);
         if (cache.TryGetValue(key, out ShapedGlyph[]? cached))
             return cached;
 
@@ -75,10 +79,9 @@ internal sealed class TextShaper : IDisposable
         buffer.GuessSegmentProperties();
 
         // The line still runs left to right: an @ font turns the glyphs, not the layout.
-        if (vertical)
-            font.Shaper.Shape(buffer, VerticalFeatures);
-        else
-            font.Shaper.Shape(buffer);
+        font.Shaper.Shape(buffer, vertical
+            ? kerning ? KernedVerticalFeatures : UnkernedVerticalFeatures
+            : kerning ? KernedFeatures : UnkernedFeatures);
 
         ReadOnlySpan<HarfBuzzSharp.GlyphInfo> infos = buffer.GetGlyphInfoSpan();
         ReadOnlySpan<HarfBuzzSharp.GlyphPosition> positions = buffer.GetGlyphPositionSpan();

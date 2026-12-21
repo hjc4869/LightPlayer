@@ -345,10 +345,8 @@ public sealed class PhotoPreviewStrip : Canvas
 
     private void OnStripWheel(object? sender, PointerWheelEventArgs args)
     {
-#if LMR_AVALONIA_FORK
-        if (args.IsTouchpad)
+        if (args.IsInertial || touchpadSwipe.IsScrolling)
             return;
-#endif
         if (args.KeyModifiers != KeyModifiers.None || IsInteracting || model is null)
             return;
         double delta = args.Delta.Y != 0 ? args.Delta.Y : args.Delta.X;

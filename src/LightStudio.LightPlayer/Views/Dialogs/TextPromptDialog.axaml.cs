@@ -39,7 +39,7 @@ public partial class TextPromptDialog : Window
         InitializeComponent();
         ConfirmButton.Click += OnConfirm;
         CancelButton.Click += OnCancel;
-        InputBox.KeyUp += OnInputKeyUp;
+        InputBox.AddHandler(KeyDownEvent, OnInputKeyDown, RoutingStrategies.Tunnel);
         InputBox.TextChanged += OnInputTextChanged;
     }
 
@@ -73,15 +73,14 @@ public partial class TextPromptDialog : Window
         InputBox.Focus();
     }
 
-    private void OnInputKeyUp(object? sender, KeyEventArgs e)
+    // Keys act when pressed: the release of the key that opened the dialog arrives here too.
+    // A single-line box leaves Enter to the default button, and Escape goes to the cancel button.
+    private void OnInputKeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && (!AcceptsReturn || e.KeyModifiers.HasFlag(KeyModifiers.Control)))
+        if (e.Key == Key.Enter && AcceptsReturn && e.KeyModifiers.HasFlag(KeyModifiers.Control))
         {
+            e.Handled = true;
             Confirm();
-        }
-        else if (e.Key == Key.Escape)
-        {
-            Close(null);
         }
     }
 

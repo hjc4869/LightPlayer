@@ -6,7 +6,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.FfmpegShim;
 using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
 using LightStudio.FfmpegShim.Core;
 
 namespace LightStudio.LightPlayer.Web;
@@ -37,6 +36,11 @@ internal sealed class WebAudioOutputDevice : IAudioOutputDevice
     // The page's thread also lays out and renders the interface, and the queued sound has to outlast its stalls.
     private static readonly TimeSpan MinimumBufferTarget = TimeSpan.FromMilliseconds(750);
 
+    // A turn pulls at least eight blocks, and more while they add up to less than this: some decoders
+    // deliver very short blocks, such as TrueHD's 40 frames.
+    private static readonly TimeSpan TurnFillTarget = TimeSpan.FromMilliseconds(200);
+    private const int MaximumBlocksPerTurn = 256;
+
     private readonly CancellationTokenSource disposeCts = new();
     private readonly TimeSpan bufferTarget;
     private readonly AudioTimelineMap timeline = new();
@@ -48,6 +52,7 @@ internal sealed class WebAudioOutputDevice : IAudioOutputDevice
     private bool pumpStopped;
     private AudioPlayoutSnapshot snapshot = AudioPlayoutSnapshot.Empty;
     private AudioOutputPullCallback? pullAudio;
+    private byte[] turnPcm = [];
     private Task? pumpTask;
     private int deviceId;
     private int deviceSampleRate;
@@ -300,9 +305,14 @@ internal sealed class WebAudioOutputDevice : IAudioOutputDevice
         var targetFrames = Math.Max(
             128L,
             (long)Math.Ceiling(bufferTarget.TotalSeconds * Format.SampleRate));
+        var turnFrames = (long)Math.Ceiling(TurnFillTarget.TotalSeconds * Format.SampleRate);
 
+        // The blocks of a turn are queued together, so short blocks do not each cost a worklet message.
         int blocks = 0;
-        while (!sourceExhausted && GetBufferedFrames() < targetFrames && blocks++ < 8 && !disposed)
+        int turnBytes = 0;
+        long turnFilled = 0;
+        while (!sourceExhausted && GetBufferedFrames() < targetFrames && !disposed &&
+            (blocks < 8 || turnFilled < turnFrames) && blocks++ < MaximumBlocksPerTurn)
         {
             var pull = pullAudio;
             if (pull is null)
@@ -330,18 +340,21 @@ internal sealed class WebAudioOutputDevice : IAudioOutputDevice
                 break;
             }
 
-            // Web Audio processes float samples, so packed 24-bit PCM is expanded to Float32 in the
-            // browser (queuePcm24) rather than narrowed to 16-bit, preserving the extra precision.
-            Span<byte> pcm = MemoryMarshal.AsMemory(result.Buffer).Span;
-            var queuedFrames = pcm.IsEmpty ? 0 : Format.BitsPerSample == 24
-                ? WebAudioInterop.QueuePcm24(deviceId, pcm)
-                : WebAudioInterop.QueuePcm16(deviceId, pcm);
+            var frames = result.Buffer.Length / Format.BlockAlign;
+            var length = frames * Format.BlockAlign;
+            if (turnPcm.Length < turnBytes + length)
+                Array.Resize(ref turnPcm, Math.Max(turnBytes + length, turnPcm.Length * 2));
+            result.Buffer.Span[..length].CopyTo(turnPcm.AsSpan(turnBytes));
+            turnBytes += length;
+            turnFilled += frames;
 
-            timeline.Append(Interlocked.Read(ref writtenFrames), queuedFrames, result);
-            Interlocked.Add(ref writtenFrames, queuedFrames);
-            Interlocked.Add(ref bufferedFrames, queuedFrames);
+            timeline.Append(Interlocked.Read(ref writtenFrames), frames, result);
+            Interlocked.Add(ref writtenFrames, frames);
+            Interlocked.Add(ref bufferedFrames, frames);
             if (result.EndOfStream)
             {
+                QueueTurnPcm(turnBytes);
+                turnBytes = 0;
                 sourceExhausted = true;
                 pullAudio = null;
                 sourceEndedPublished = !result.NextSourceExpected;
@@ -349,6 +362,22 @@ internal sealed class WebAudioOutputDevice : IAudioOutputDevice
                 break;
             }
         }
+
+        QueueTurnPcm(turnBytes);
+    }
+
+    private void QueueTurnPcm(int length)
+    {
+        if (length == 0)
+            return;
+
+        // Web Audio processes float samples, so packed 24-bit PCM is expanded to Float32 in the
+        // browser (queuePcm24) rather than narrowed to 16-bit, preserving the extra precision.
+        Span<byte> pcm = turnPcm.AsSpan(0, length);
+        if (Format.BitsPerSample == 24)
+            WebAudioInterop.QueuePcm24(deviceId, pcm);
+        else
+            WebAudioInterop.QueuePcm16(deviceId, pcm);
     }
 
     private void RefreshPlaybackState()

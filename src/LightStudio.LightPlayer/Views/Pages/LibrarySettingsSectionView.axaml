@@ -297,11 +297,10 @@
                                              IsVisible="{Binding ShowAutoScanInterval}"
                                              Header="{Binding LibrarySettings_AutoScanIntervalHeader, Source={x:Static strings:LocalizedStrings.Instance}}">
                             <controls:SettingRow.ActionContent>
-                                <NumericUpDown x:Name="AutoScanIntervalInput"
-                                               Minimum="1" Maximum="1440" Increment="1" FormatString="0"
-                                               ClipValueToMinMax="True"
-                                               IsEnabled="{Binding AutoScanLibrary}"
-                                               Value="{Binding AutoScanIntervalMinutes, Mode=TwoWay}" />
+                                <controls:NumberEntry x:Name="AutoScanIntervalInput"
+                                                      Minimum="1" Maximum="1440" Increment="1" FormatString="0"
+                                                      IsEnabled="{Binding AutoScanLibrary}"
+                                                      Number="{Binding AutoScanIntervalMinutes, Mode=TwoWay}" />
                             </controls:SettingRow.ActionContent>
                         </controls:SettingRow>
                         <controls:SettingRow IsGrouped="True"

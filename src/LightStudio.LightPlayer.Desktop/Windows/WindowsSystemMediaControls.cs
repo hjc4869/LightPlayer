@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Services.Playback;
@@ -22,6 +23,11 @@ namespace LightStudio.LightPlayer.Desktop.Windows;
 /// </remarks>
 internal sealed class WindowsSystemMediaControls : ISystemMediaControls, IDisposable
 {
+    // The timeline is republished on a jump, a new duration or a state change, and every few
+    // seconds while playing, as the SMTC guidance recommends, instead of on every progress tick.
+    private static readonly TimeSpan TimelineDrift = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan TimelineRefreshInterval = TimeSpan.FromSeconds(5);
+
     private readonly MediaPlayer mediaPlayer;
     private readonly SystemMediaTransportControls controls;
     private readonly object gate = new();
@@ -29,6 +35,10 @@ internal sealed class WindowsSystemMediaControls : ISystemMediaControls, IDispos
     private bool hasItem;
     private bool isPlaying;
     private TimeSpan duration;
+    private TimeSpan position;
+    private TimeSpan publishedPosition;
+    private long publishedAt;
+    private bool publishedPlaying;
     private int artworkVersion;
     private InMemoryRandomAccessStream? artworkStream;
     private volatile bool disposed;
@@ -90,13 +100,25 @@ internal sealed class WindowsSystemMediaControls : ISystemMediaControls, IDispos
             return;
         }
 
+        bool publish;
+        TimeSpan currentPosition;
+        TimeSpan currentDuration;
         lock (gate)
         {
+            publish = !hasItem || this.isPlaying != isPlaying;
             this.hasItem = hasItem;
             this.isPlaying = isPlaying && hasItem;
             if (!hasItem)
             {
                 duration = TimeSpan.Zero;
+                position = TimeSpan.Zero;
+            }
+
+            currentPosition = position;
+            currentDuration = duration;
+            if (publish)
+            {
+                MarkTimelinePublishedLocked();
             }
         }
 
@@ -109,9 +131,9 @@ internal sealed class WindowsSystemMediaControls : ISystemMediaControls, IDispos
             : isPlaying ? MediaPlaybackStatus.Playing : MediaPlaybackStatus.Paused;
         controls.IsEnabled = hasItem;
 
-        if (!hasItem)
+        if (publish)
         {
-            UpdateTimeline(TimeSpan.Zero, TimeSpan.Zero);
+            UpdateTimeline(currentPosition, currentDuration);
         }
     }
 
@@ -149,12 +171,33 @@ internal sealed class WindowsSystemMediaControls : ISystemMediaControls, IDispos
             position = duration;
         }
 
+        bool publish;
         lock (gate)
         {
+            var sincePublished = Stopwatch.GetElapsedTime(publishedAt);
+            var expected = publishedPosition + (publishedPlaying ? sincePublished : TimeSpan.Zero);
+            publish = duration != this.duration ||
+                (position - expected).Duration() > TimelineDrift ||
+                (publishedPlaying && sincePublished >= TimelineRefreshInterval);
             this.duration = duration;
+            this.position = position;
+            if (publish)
+            {
+                MarkTimelinePublishedLocked();
+            }
         }
 
-        UpdateTimeline(position, duration);
+        if (publish)
+        {
+            UpdateTimeline(position, duration);
+        }
+    }
+
+    private void MarkTimelinePublishedLocked()
+    {
+        publishedPosition = position;
+        publishedAt = Stopwatch.GetTimestamp();
+        publishedPlaying = isPlaying;
     }
 
     private async Task SetArtworkAsync(byte[] artworkContent, int version)

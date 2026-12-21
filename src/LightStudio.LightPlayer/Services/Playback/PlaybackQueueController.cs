@@ -665,7 +665,7 @@ public sealed class PlaybackQueueController : IDisposable
                         failureStreakStart = currentIndex;
                     }
 
-                    if (!MoveNextCore())
+                    if (!MoveNextCore(trackEnded: outcome == PlaybackTrackOutcome.TrackEnded))
                     {
                         OnStatusChanged("End of queue.");
                         SetPlaybackState(PlaybackQueuePlaybackState.Stopped, "Queue playback stopped.");
@@ -696,6 +696,7 @@ public sealed class PlaybackQueueController : IDisposable
     {
         var cancellationToken = initialization.Token;
         var requestedTrackPosition = ConsumePendingStartPosition();
+        UpdateRuntimeStatus(requestedTrackPosition, TimeSpan.Zero, TimeSpan.Zero);
 
         // For a CUE track the file is decoded from the track's start offset; the requested
         // position (seek/restore) is relative to the track, so it is added on top. Plain files
@@ -1003,7 +1004,8 @@ public sealed class PlaybackQueueController : IDisposable
             ? state.DecodedDuration
             : output.PlayedDuration;
         var underrunCount = output.UnderrunCount;
-        UpdateRuntimeStatus(TimeSpan.Zero, played, TimeSpan.Zero);
+        // A restart reports the position it reopens at, so a restart issued before it opens keeps it.
+        UpdateRuntimeStatus(pendingStartPosition, played, TimeSpan.Zero);
         AddTrackSummary(summary, state, played, elapsed, underrunCount, outcome);
         Console.WriteLine(
             $"[Playback] Track end: '{item.DisplayName}' outcome={outcome} started={state.Started} " +
@@ -1327,7 +1329,8 @@ public sealed class PlaybackQueueController : IDisposable
         return true;
     }
 
-    private bool MoveNextCore()
+    /// <summary>Advances the queue; only a track that ended by itself repeats in single-track loop mode.</summary>
+    private bool MoveNextCore(bool trackEnded = false)
     {
         pendingStartPosition = TimeSpan.Zero;
         if (items.Count == 0)
@@ -1343,8 +1346,9 @@ public sealed class PlaybackQueueController : IDisposable
 
         switch (mode)
         {
-            case PlaybackMode.SingleTrackLoop:
+            case PlaybackMode.SingleTrackLoop when trackEnded:
                 return true;
+            case PlaybackMode.SingleTrackLoop:
             case PlaybackMode.ListLoop:
             case PlaybackMode.Random:
                 currentIndex = currentIndex == items.Count - 1 ? 0 : currentIndex + 1;
@@ -1379,7 +1383,6 @@ public sealed class PlaybackQueueController : IDisposable
         switch (mode)
         {
             case PlaybackMode.SingleTrackLoop:
-                return true;
             case PlaybackMode.ListLoop:
             case PlaybackMode.Random:
                 currentIndex = currentIndex == 0 ? items.Count - 1 : currentIndex - 1;

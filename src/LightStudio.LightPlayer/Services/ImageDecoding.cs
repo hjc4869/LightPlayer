@@ -241,10 +241,9 @@ internal sealed class InProcessImageDecoder : IImageDecoder
 
     private static async ValueTask<double> MeasurePhotoPeakAsync(VideoFrame frame, CancellationToken cancellationToken)
     {
-        if (frame.PhotoSurface is not null)
+        if (IsInGraphicsMemory(frame))
         {
-            VideoFrame downloaded = await frame.DownloadPhotoAsync(cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidDataException("Could not download photo luminance samples.");
+            VideoFrame downloaded = await DownloadSamplesAsync(frame, cancellationToken).ConfigureAwait(false);
             try { return await MeasurePhotoPeakAsync(downloaded, cancellationToken).ConfigureAwait(false); }
             finally { downloaded.Release(); }
         }
@@ -261,7 +260,16 @@ internal sealed class InProcessImageDecoder : IImageDecoder
                 PhotoTileBounds bounds = tiles.GetBounds(index);
                 var region = SkiaSharp.SKRectI.Create(-bounds.X, -bounds.Y, frame.Width, frame.Height);
                 foreach (VideoFrame tile in decoded)
-                    peak = Math.Max(peak, LightMediaRenderer.Shaders.VideoFramePipeline.MeasurePhotoPeak(tile, cancellationToken, region));
+                {
+                    if (!IsInGraphicsMemory(tile))
+                    {
+                        peak = Math.Max(peak, LightMediaRenderer.Shaders.VideoFramePipeline.MeasurePhotoPeak(tile, cancellationToken, region));
+                        continue;
+                    }
+                    VideoFrame samples = await DownloadSamplesAsync(tile, cancellationToken).ConfigureAwait(false);
+                    try { peak = Math.Max(peak, LightMediaRenderer.Shaders.VideoFramePipeline.MeasurePhotoPeak(samples, cancellationToken, region)); }
+                    finally { samples.Release(); }
+                }
             }
             finally
             {
@@ -271,6 +279,13 @@ internal sealed class InProcessImageDecoder : IImageDecoder
         }
         return peak;
     }
+
+    private static bool IsInGraphicsMemory(VideoFrame frame) =>
+        frame.PhotoSurface is not null || frame.HasSurface || frame.Format == VideoPixelFormat.ExternalTexture;
+
+    private static async ValueTask<VideoFrame> DownloadSamplesAsync(VideoFrame frame, CancellationToken cancellationToken) =>
+        await frame.DownloadPhotoAsync(cancellationToken).ConfigureAwait(false)
+            ?? throw new InvalidDataException("Could not download photo luminance samples.");
 
     public Task<StillImageThumbnail?> DecodePhotoThumbnailAsync(
         PhotoDecodeRequest request, int maxDimension, CancellationToken cancellationToken) => Task.Run(

@@ -140,7 +140,6 @@ public static unsafe partial class JxrDecoder
             image.oOrientation = 0;
             image.cThumbnailWidth = image.cROIWidth = (nuint)((width + reduction - 1) / reduction);
             image.cThumbnailHeight = image.cROIHeight = (nuint)((height + reduction - 1) / reduction);
-            parameters.bBlackWhite = 1;
             if (alphaOnly)
             {
                 int componentBytes = format.SampleType is JxrSampleType.Unsigned8 ? 1 :
@@ -157,13 +156,25 @@ public static unsafe partial class JxrDecoder
                     cbStride = (nuint)stride,
                     cLine = image.cThumbnailHeight,
                 };
-                for (uint row = 0; row <= ((uint)height + 15) / 16; row++)
+                // Init reports the coded height, which for an inscribed image includes the rows outside its window.
+                uint lastRow = (uint)((image.cHeight + 15) / 16);
+                nuint lines = 0;
+                for (uint row = 0; row <= lastRow && lines < image.cThumbnailHeight; row++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     output.uiFirstMBRow = row;
                     output.uiLastMBRow = row;
                     nuint decodedLines = 0;
                     Check(JxrNative.ImageStrDecDecode(decoder, &output, &decodedLines));
+                    lines += decodedLines;
+                }
+
+                // jxrlib keeps a WhiteIsZero codestream's convention; bit 1 means white everywhere else.
+                if (parameters.bBlackWhite != 0 && format.SampleType == JxrSampleType.Bit1)
+                {
+                    var bits = new Span<byte>(pixels, checked(stride * (int)image.cThumbnailHeight));
+                    for (int i = 0; i < bits.Length; i++)
+                        bits[i] = (byte)~bits[i];
                 }
             }
             finally

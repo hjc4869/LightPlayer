@@ -13,24 +13,26 @@ namespace LightStudio.FfmpegShim
         private const int IoBufferSize = 16384;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static private FfmpegMediaInfo InternalGetMediaInfo(AVIOContext* io)
+        static private FfmpegMediaInfo InternalGetMediaInfo(FfmpegStreamIO io)
         {
             int ret = 0;
-            if (io == null)
+            if (io.Context == null)
             {
                 throw new Exception("Failed to allocate IO context");
             }
             var pFormatContext = avformat_alloc_context();
             if (pFormatContext == null)
                 throw new Interop.FfmpegException("avformat_alloc_context returned null", 0);
-            pFormatContext->pb = io;
+            pFormatContext->pb = io.Context;
             ret = avformat_open_input(&pFormatContext, "", null, null);
             AVDictionary* metadata = null;
             try
             {
+                io.ThrowIfReadFailed();
                 if (ret < 0)
                     throw new Exception($"avformat_open_input failed with {ret:X}");
                 ret = avformat_find_stream_info(pFormatContext, null);
+                io.ThrowIfReadFailed();
                 if (ret < 0)
                     throw new Exception($"avformat_find_stream_info failed with {ret:X}");
                 var nAudioStream = -1;
@@ -142,7 +144,7 @@ namespace LightStudio.FfmpegShim
             var io = new FfmpegStreamIO(stream, IoBufferSize);
             try
             {
-                return InternalGetMediaInfo(io.Context);
+                return InternalGetMediaInfo(io);
             }
             finally
             {

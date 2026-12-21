@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Remote;
+using LightStudio.Logging;
 
 namespace LightStudio.RemoteApi;
 
@@ -58,9 +59,20 @@ public static class HttpListenerHosting
 
         var problem = new RemoteProblem(code, status.ToString(), (int)status, detail);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(problem, RemoteApiJsonContext.Default.RemoteProblem);
+        try
+        {
+            context.Response.ContentLength64 = bytes.LongLength;
+        }
+        catch (InvalidOperationException)
+        {
+            // The body has started, so closing it normally would pass a truncated body off as
+            // complete. Cutting the connection is what tells the client it is not.
+            context.Response.Abort();
+            return;
+        }
+
         context.Response.StatusCode = (int)status;
         context.Response.ContentType = "application/problem+json; charset=utf-8";
-        context.Response.ContentLength64 = bytes.LongLength;
         if (context.Request.HttpMethod != "HEAD")
         {
             await context.Response.OutputStream.WriteAsync(bytes).ConfigureAwait(false);
@@ -170,6 +182,8 @@ public static class HttpListenerHosting
 /// <summary>Accepts an <see cref="HttpListener"/>'s requests and keeps track of the handlers still running.</summary>
 public sealed class HttpListenerRequestLoop
 {
+    private static readonly TimeSpan AcceptRetryDelay = TimeSpan.FromMilliseconds(100);
+
     private readonly object handlersLock = new();
     private readonly HashSet<Task> handlers = [];
 
@@ -183,7 +197,19 @@ public sealed class HttpListenerRequestLoop
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                var context = await listener.GetContextAsync().ConfigureAwait(false);
+                HttpListenerContext context;
+                try
+                {
+                    context = await listener.GetContextAsync().ConfigureAwait(false);
+                }
+                catch (HttpListenerException exception) when (!cancellationToken.IsCancellationRequested && listener.IsListening)
+                {
+                    // One connection failing to be received, such as a client that went away,
+                    // must not stop the listener accepting the next.
+                    AppLog.Warning("RemoteApi.Listener", "Receiving a request failed.", exception);
+                    await Task.Delay(AcceptRetryDelay, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
 
                 // Handlers must not start inline: their synchronous prologue (library lookup, file
                 // open) would stall accepting, so a burst of media range reads would serialize and

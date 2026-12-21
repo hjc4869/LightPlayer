@@ -140,7 +140,7 @@ public partial class HomePageView : UserControl
         // otherwise never let these through.
         SpotlightViewport.AddHandler(PointerPressedEvent, OnCardPointerPressed, RoutingStrategies.Tunnel);
         SpotlightViewport.AddHandler(PointerMovedEvent, OnCardPointerMoved, RoutingStrategies.Tunnel);
-        SpotlightViewport.AddHandler(PointerReleasedEvent, OnCardPointerReleased, RoutingStrategies.Tunnel);
+        SpotlightViewport.AddHandler(PointerReleasedEvent, OnCardPointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
 
         // A swipe holds the pointer on the viewport, so the loss of that hold is reported there
         // rather than here: capture-lost does not travel up the tree the way the pointer events do.

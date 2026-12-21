@@ -59,6 +59,25 @@ export function currentContext() {
     return `${current.state.id}:${current.state.generation}`;
 }
 
+function rendererOf(identity) {
+    const id = Number.parseInt(identity);
+    for (const current of renderers) if (current.state.id === id) return current;
+    throw new Error("The renderer context of these planes is unknown.");
+}
+
+// Skia deletes GPU objects through the current context, and the renderer leaves none current between frames.
+// Returns the context to restore afterwards.
+export function enterContext(identity) {
+    const { registry, owner } = rendererOf(identity);
+    const previous = registry.currentContext?.handle ?? 0;
+    if (!registry.makeContextCurrent(owner.handle)) throw new Error("The renderer context of these planes is gone.");
+    return previous;
+}
+
+export function restoreContext(identity, previous) {
+    rendererOf(identity).registry.makeContextCurrent(previous);
+}
+
 function noteConsumer(consumer, current) {
     if (!consumer || consumers.get(consumer) === current) return;
     consumers.delete(consumer);

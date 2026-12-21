@@ -44,7 +44,8 @@ internal sealed class RemoteApiMediaResponses
         CancellationToken cancellationToken)
     {
         var (file, _) = libraryPaths.RequireVideoLibraryPath(requestedPath);
-        if (!MediaContainerFormats.ExternalSubtitle.Contains(Path.GetExtension(file)) || !File.Exists(file))
+        if (!MediaContainerFormats.ExternalSubtitle.Contains(Path.GetExtension(file)) || !File.Exists(file) ||
+            !RemoteApiLibraryPaths.LinkKeepsExtension(file))
         {
             throw new RemoteApiException(
                 HttpStatusCode.NotFound,
@@ -113,10 +114,16 @@ internal sealed class RemoteApiMediaResponses
             return;
         }
 
+        // A range asked for against another revision gets the whole file (RFC 9110 13.1.5); with no
+        // Last-Modified sent, an If-Range date never matches.
+        var ifRange = context.Request.Headers["If-Range"];
+        var rangeHeader = ifRange is null || string.Equals(ifRange.Trim(), etag, StringComparison.Ordinal)
+            ? context.Request.Headers["Range"]
+            : null;
         List<ByteRange>? ranges;
         try
         {
-            ranges = ParseRanges(context.Request.Headers["Range"], length);
+            ranges = ParseRanges(rangeHeader, length);
         }
         catch (RemoteApiException ex) when (ex.Status == HttpStatusCode.RequestedRangeNotSatisfiable)
         {

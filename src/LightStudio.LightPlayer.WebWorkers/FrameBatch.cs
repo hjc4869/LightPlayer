@@ -223,7 +223,7 @@ internal sealed class FrameBatch
 
         writer.WriteEndArray();
         writer.WriteBoolean("key", frame.IsKeyFrame);
-        writer.WriteNumber("matrix", MatrixCode(frame.ColorSpace));
+        writer.WriteNumber("matrix", MatrixCode(frame));
         writer.WriteNumber("primaries", PrimariesCode(frame.ColorPrimaries));
         writer.WriteNumber("transfer", TransferCode(frame.ColorTransfer));
         writer.WriteNumber("range", (int)(frame.ColorRange == VideoColorRange.Full
@@ -283,10 +283,10 @@ internal sealed class FrameBatch
         _ => throw new NotSupportedException($"The page cannot import {format} frames."),
     };
 
-    private static int MatrixCode(VideoColorSpace space) => (int)(space switch
+    private static int MatrixCode(VideoFrame frame) => (int)(frame.ColorSpace switch
     {
         VideoColorSpace.Bt709 => AVColorSpace.AVCOL_SPC_BT709,
-        VideoColorSpace.Bt2020 => AVColorSpace.AVCOL_SPC_BT2020_NCL,
+        VideoColorSpace.Bt2020 => frame.ConstantLuminance ? AVColorSpace.AVCOL_SPC_BT2020_CL : AVColorSpace.AVCOL_SPC_BT2020_NCL,
         _ => AVColorSpace.AVCOL_SPC_SMPTE170M,
     });
 

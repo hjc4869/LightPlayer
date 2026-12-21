@@ -2061,9 +2061,21 @@ internal sealed class RemoteLibrarySource : ILibrarySource
             lastError = error;
         }
 
-        oldCancellation?.Cancel();
+        CancelAttempt(oldCancellation);
         oldConnection?.Dispose();
         StatusChanged?.Invoke(this, EventArgs.Empty);
+    }
+
+    /// <summary>An ending connection attempt disposes its own source, which can happen just before this cancels it.</summary>
+    private static void CancelAttempt(CancellationTokenSource? cancellation)
+    {
+        try
+        {
+            cancellation?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
     }
 
     private static bool SameEndpointAndCredentials(
@@ -2096,7 +2108,7 @@ internal sealed class RemoteLibrarySource : ILibrarySource
             connectionCancellation = null;
         }
 
-        oldCancellation?.Cancel();
+        CancelAttempt(oldCancellation);
         oldConnection?.Dispose();
     }
 }

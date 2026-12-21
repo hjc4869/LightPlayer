@@ -36,9 +36,9 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     private const int MaxDecodeSubmissions = 64;
 
     // Surfaces held outside the decoded-frame queue: one waiting in the decoder pump to enter a
-    // full queue, one presented on screen, one in-flight draw operation, up to eight pending GPU
-    // read fences, and a spare for transient capture or handoff.
-    private const int DownstreamSurfaceReserve = 12;
+    // full queue, two queued for presentation, one presented on screen, one in-flight draw
+    // operation, up to eight pending GPU read fences, and a spare for transient capture or handoff.
+    private const int DownstreamSurfaceReserve = 14;
 
     // Surfaces held on top of the floor of the byte budget: one frame the queue may overshoot its
     // byte ceiling by, plus every surface held downstream of the queue.
@@ -52,6 +52,8 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     // every entry is another whole frame of video memory reserved for the life of the stream.
     private const int MinimumSharedSurfaces = 6;
     private const int MaximumSharedSurfaces = 64;
+    private const int D3D11PoolCapacity = 64;
+    private const int D3D11WorkSurfaces = 4;
 
     // A display cannot be larger than this, so a size beyond it is a layout that has gone wrong
     // rather than a request, and reserving surfaces for it would exhaust video memory.
@@ -752,12 +754,23 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
 
         surfaceDevice = handle;
 
-        // FFmpeg reserves its decoder-reference and frame-threading surfaces separately, but the
-        // pool it then allocates is static: it is sized once, here, and a frame that finds it empty
-        // fails to decode outright rather than waiting for one to come back. So this has to cover
-        // every surface the pipeline can be holding at once -- and the pipeline must never hold more
-        // than it, which is what the same number enforces on the way out.
         sharedSurfaceBudget = ReserveSurfaces();
+        if (surfaceKind == VideoSurfaceKind.Direct3D11)
+        {
+            int referenceSurfaces = context->codec_id switch
+            {
+                AVCodecID.AV_CODEC_ID_H264 or AVCodecID.AV_CODEC_ID_HEVC => 16,
+                AVCodecID.AV_CODEC_ID_VP9 or AVCodecID.AV_CODEC_ID_AV1 => 8,
+                _ => 2,
+            };
+            int remaining = D3D11PoolCapacity - D3D11WorkSurfaces - referenceSurfaces;
+            if (context->thread_count > 1 && (context->codec->capabilities & AV_CODEC_CAP_FRAME_THREADS) != 0)
+            {
+                context->thread_count = Math.Min(context->thread_count, remaining - DownstreamSurfaceReserve - 1);
+                remaining -= context->thread_count;
+            }
+            sharedSurfaceBudget = Math.Min(sharedSurfaceBudget, remaining);
+        }
         context->extra_hw_frames = sharedSurfaceBudget;
         AppLog.Information(
             "FFmpeg.Decode",
@@ -1976,6 +1989,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
             : input->chroma_location;
 
         target.ColorSpace = VideoFrameMetadata.MapColorSpace(colorSpace, decodedHeight > 0 ? decodedHeight : input->height);
+        target.ConstantLuminance = colorSpace == AVColorSpace.AVCOL_SPC_BT2020_CL;
         target.ColorPrimaries = VideoFrameMetadata.MapColorPrimaries(primaries, target.ColorSpace);
         target.ColorTransfer = VideoFrameMetadata.MapColorTransfer(transfer);
         if (logTransferFunction is not null)
@@ -2247,6 +2261,7 @@ public sealed unsafe partial class FfmpegVideoDecoder : IVideoDecoder
     private static void CopyDescription(VideoFrame source, VideoFrame target)
     {
         target.ColorSpace = source.ColorSpace;
+        target.ConstantLuminance = source.ConstantLuminance;
         target.ColorPrimaries = source.ColorPrimaries;
         target.ColorTransfer = source.ColorTransfer;
         target.ColorRange = source.ColorRange;

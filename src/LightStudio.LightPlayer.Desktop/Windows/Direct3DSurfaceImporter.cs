@@ -179,6 +179,10 @@ internal sealed class Direct3DSurfaceImporter : IVideoSurfaceImporter
 
         public (int Width, int Height)[] Sizes { get; } = sizes;
 
+        // The decoder writes through the device Skia reads with, which orders a later decode into
+        // this surface after the submitted reads.
+        public bool RequiresReadFence => false;
+
         public (int Width, int Height) PlaneSize(int index) => Sizes[index];
 
         public SKImage? CreateImage(GRContext context, VideoFrame frame, int index, SKImageInfo info) =>

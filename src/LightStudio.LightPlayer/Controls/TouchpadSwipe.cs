@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace LightStudio.LightPlayer.Controls;
 
@@ -22,12 +23,10 @@ internal sealed class TouchpadSwipe
     private readonly Action<Vector>? movedDown;
     private readonly DispatcherTimer idleTimer = new() { Interval = IdleTimeout };
     private readonly Stopwatch clock = new();
-#if LMR_AVALONIA_FORK
     private Vector travel;
-#endif
+    private Visual? scrollSource;
     private TimeSpan lastMovement;
     private State state;
-    private bool nativeLifecycle;
 
     /// <param name="movedDown">
     /// When set, a gesture that starts downwards is followed too, reported as its travel in both
@@ -43,29 +42,49 @@ internal sealed class TouchpadSwipe
         this.started = started;
         this.movedDown = movedDown;
         idleTimer.Tick += OnIdle;
+        owner.AddHandler(InputElement.PointerTouchPadWheelGestureStartedEvent, OnScrollStarted,
+            RoutingStrategies.Bubble, handledEventsToo: true);
         owner.AddHandler(InputElement.PointerWheelChangedEvent, OnWheel, RoutingStrategies.Tunnel);
+        owner.AddHandler(InputElement.PointerTouchPadWheelGestureEndedEvent, OnScrollEnded,
+            RoutingStrategies.Bubble, handledEventsToo: true);
+        owner.AddHandler(InputElement.PointerTouchPadGestureMagnifyStartedEvent, (_, _) => Cancel(),
+            RoutingStrategies.Bubble, handledEventsToo: true);
         owner.AddHandler(InputElement.PointerTouchPadGestureMagnifyEvent, (_, _) => Cancel(),
             RoutingStrategies.Bubble, handledEventsToo: true);
-        owner.AddHandler(InputElement.PointerPressedEvent, (_, _) => Cancel(), RoutingStrategies.Tunnel);
-        owner.DetachedFromVisualTree += (_, _) => Reset();
+        owner.AddHandler(InputElement.PointerPressedEvent, (_, _) =>
+        {
+            // A click between gestures must not hold off the next swipe.
+            if (state != State.None)
+                Cancel();
+        }, RoutingStrategies.Tunnel);
+        owner.DetachedFromVisualTree += (_, _) =>
+        {
+            scrollSource = null;
+            idleTimer.Stop();
+            Reset();
+        };
     }
 
     public bool IsTracking => state is State.Pending or State.Horizontal or State.Downward;
 
     public bool IsActive => state is State.Horizontal or State.Downward;
 
+    /// <summary>
+    /// Whether a touchpad scroll over the owner is in progress, whether or not it is followed.
+    /// </summary>
+    public bool IsScrolling => scrollSource is not null;
+
     private bool HasInteraction => IsActive || (state == State.Pending && started is not null);
 
+    /// <summary>
+    /// Stops following the current gesture; the rest of its scroll is ignored.
+    /// </summary>
     public void Reset()
     {
-        idleTimer.Stop();
         clock.Reset();
-    #if LMR_AVALONIA_FORK
         travel = default;
-    #endif
         lastMovement = default;
         state = State.None;
-        nativeLifecycle = false;
     }
 
     public void Cancel()
@@ -73,85 +92,73 @@ internal sealed class TouchpadSwipe
         bool engaged = HasInteraction;
         TimeSpan elapsed = Elapsed;
         state = State.Ignored;
-        RestartIdleTimer();
         if (engaged)
             ended(false, elapsed);
     }
 
-    private TimeSpan Elapsed => TimeSpan.FromMilliseconds(Math.Max(16,
-        (nativeLifecycle ? clock.Elapsed : lastMovement).TotalMilliseconds));
+    private TimeSpan Elapsed => Duration(clock.Elapsed);
+
+    private static TimeSpan Duration(TimeSpan time) =>
+        TimeSpan.FromMilliseconds(Math.Max(16, time.TotalMilliseconds));
+
+    private void OnScrollStarted(object? sender, PointerTouchPadWheelGestureStartedEventArgs e)
+    {
+        if (e.IsInertial)
+        {
+            // Inertia starts once the fingers lift, which also ends a scroll whose end was not raised.
+            if (scrollSource is not null)
+                Finish(true, Elapsed);
+            return;
+        }
+
+        bool engaged = HasInteraction;
+        TimeSpan elapsed = Elapsed;
+        Reset();
+        if (engaged)
+            ended(false, elapsed);
+        scrollSource = e.Source as Visual;
+        idleTimer.Stop();
+        idleTimer.Start();
+        clock.Restart();
+        state = canStart() ? State.Pending : State.Ignored;
+        if (state == State.Pending)
+            started?.Invoke();
+    }
+
+    private void OnScrollEnded(object? sender, PointerTouchPadWheelGestureEndedEventArgs e)
+    {
+        if (e.IsInertial || scrollSource is null)
+            return;
+
+        if (IsActive)
+            e.Handled = true;
+        Finish(!e.IsCanceled, Elapsed);
+    }
 
     private void OnWheel(object? sender, PointerWheelEventArgs e)
     {
-#if LMR_AVALONIA_FORK
-        if (!e.IsTouchpad ||
+        if (e.IsInertial)
+        {
+            if (state == State.Completed)
+                e.Handled = true;
+            return;
+        }
+
+        if (scrollSource is null || e.Delta == default ||
             !double.IsFinite(e.Delta.X) || !double.IsFinite(e.Delta.Y))
             return;
 
-        if (e.GesturePhase == TouchpadGesturePhase.Began)
-        {
-            bool engaged = HasInteraction;
-            TimeSpan elapsed = Elapsed;
-            Reset();
-            if (engaged)
-                ended(false, elapsed);
-            clock.Restart();
-            state = canStart() ? State.Pending : State.Ignored;
-            if (state == State.Pending)
-                started?.Invoke();
-        }
-        else if (e.GesturePhase == TouchpadGesturePhase.None && state == State.Completed)
-            Reset();
-
-        if (e.GesturePhase != TouchpadGesturePhase.None)
-        {
-            nativeLifecycle = true;
-            idleTimer.Stop();
-            if (e.GesturePhase is TouchpadGesturePhase.Ended or TouchpadGesturePhase.Cancelled)
-            {
-                e.Handled = IsActive || state == State.Completed;
-                FinishNative(e.GesturePhase == TouchpadGesturePhase.Ended);
-                return;
-            }
-            if (e.GesturePhase == TouchpadGesturePhase.Inertia)
-            {
-                FinishNative(true);
-                e.Handled = state == State.Completed;
-                return;
-            }
-        }
-
-        if (e.Delta == default)
-            return;
-
-        if (state == State.Completed)
-        {
-            e.Handled = true;
-            return;
-        }
-
-        if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
-        {
-            Cancel();
-            return;
-        }
-
-        if (state == State.None)
-        {
-            clock.Restart();
-            state = canStart() ? State.Pending : State.Ignored;
-            if (state == State.Pending)
-                started?.Invoke();
-        }
-        else if (IsTracking && !canStart())
-        {
-            Cancel();
-        }
-
         lastMovement = clock.Elapsed;
-        RestartIdleTimer();
-        if (state == State.Ignored)
+        idleTimer.Stop();
+        idleTimer.Start();
+        if (!IsTracking)
             return;
+
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Control) || !canStart())
+        {
+            Cancel();
+            return;
+        }
 
         travel += e.Delta * DipsPerWheelDelta;
         if (state == State.Pending)
@@ -180,39 +187,28 @@ internal sealed class TouchpadSwipe
             movedDown!(travel);
         else
             moved(travel.X);
-#endif
     }
 
-    private void RestartIdleTimer()
+    private void Finish(bool commit, TimeSpan elapsed)
     {
+        scrollSource = null;
         idleTimer.Stop();
-        if (!nativeLifecycle && owner.IsEffectivelyVisible && TopLevel.GetTopLevel(owner) is not null)
-            idleTimer.Start();
-    }
-
-    private void FinishNative(bool commit)
-    {
         if (state == State.Completed)
             return;
 
         bool active = IsActive;
         bool engaged = HasInteraction;
-        TimeSpan elapsed = Elapsed;
         Reset();
         if (active)
         {
-            nativeLifecycle = true;
             state = State.Completed;
-#if LMR_AVALONIA_FORK
             if (TopLevel.GetTopLevel(owner) is { } topLevel)
                 SwallowInertia(topLevel);
-#endif
         }
         if (engaged)
             ended(commit && owner.IsEffectivelyVisible && canStart(), elapsed);
     }
 
-#if LMR_AVALONIA_FORK
     /// <summary>
     /// Keeps the momentum of a finished gesture from reaching anything else in the window, such as the
     /// page left showing when the gesture closed the one it was on, until another scroll begins.
@@ -222,22 +218,22 @@ internal sealed class TouchpadSwipe
         EventHandler<PointerWheelEventArgs>? swallow = null;
         swallow = (_, e) =>
         {
-            if (e.IsTouchpad && e.GesturePhase == TouchpadGesturePhase.Inertia)
+            if (e.IsInertial)
                 e.Handled = true;
             else
                 topLevel.RemoveHandler(InputElement.PointerWheelChangedEvent, swallow!);
         };
         topLevel.AddHandler(InputElement.PointerWheelChangedEvent, swallow, RoutingStrategies.Tunnel);
     }
-#endif
 
     private void OnIdle(object? sender, EventArgs e)
     {
-        bool engaged = HasInteraction;
-        TimeSpan elapsed = Elapsed;
-        Reset();
-        if (engaged)
-            ended(owner.IsEffectivelyVisible && canStart(), elapsed);
+        // Avalonia raises no end for a scroll whose element left the visual tree, so the scroll
+        // then ends once its movement pauses.
+        if (scrollSource?.IsAttachedToVisualTree() == true)
+            return;
+
+        Finish(true, Duration(lastMovement));
     }
 
     private enum State

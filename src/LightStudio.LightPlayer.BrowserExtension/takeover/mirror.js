@@ -1,8 +1,8 @@
 // Mirror of one SourceBuffer for the takeover shim: the bytes the page appended that the buffer
 // still holds, split at the box or element boundaries of the byte stream, whatever the sizes of the
-// appends, into initialization segments and media units (an MP4 `moof` with its `mdat`, a WebM
-// `Cluster`). Each unit has its time range and whether it starts with a sync sample, so another sink
-// can be given the same media from the sync point before a position.
+// appends, into initialization segments and media units (an MP4 `moof` with the `mdat` boxes of its
+// samples, a WebM `Cluster`). Each unit has its time range and whether it starts with a sync sample,
+// so another sink can be given the same media from the sync point before a position.
 'use strict';
 (function () {
   if (globalThis.LightPlayerMirror) return;
@@ -161,11 +161,11 @@
     return out;
   }
 
-  // Track timescales, kinds and fragment defaults of a `moov`.
+  // Track timescales, kinds, edit shifts and fragment defaults of a `moov`.
   function parseMoov(b) {
     const tracks = new Map();
     const track = (id) => {
-      if (!tracks.has(id)) tracks.set(id, { timescale: 0, video: false, duration: 0, flags: 0 });
+      if (!tracks.has(id)) tracks.set(id, { timescale: 0, video: false, shift: 0, duration: 0, size: null, flags: 0 });
       return tracks.get(id);
     };
     const [moov] = boxes(b, 0, b.length);
@@ -174,6 +174,7 @@
         let id = 0;
         let timescale = 0;
         let handler = '';
+        let shift = 0;
         for (const [t2, s2, e2] of boxes(b, start, end)) {
           if (t2 === 'tkhd') {
             id = b[s2] === 1 ? u32(b, s2 + 20) : u32(b, s2 + 12);
@@ -182,24 +183,34 @@
               if (t3 === 'mdhd') timescale = b[s3] === 1 ? u32(b, s3 + 20) : u32(b, s3 + 12);
               else if (t3 === 'hdlr') handler = fourcc(b, s3 + 8);
             }
+          } else if (t2 === 'edts') {
+            // Browsers present a track earlier by the media time of its first edit, unless it is empty.
+            for (const [t3, s3, e3] of boxes(b, s2, e2)) {
+              const wide = b[s3] === 1;
+              if (t3 !== 'elst' || e3 - s3 < (wide ? 28 : 20) || !u32(b, s3 + 4)) continue;
+              const at = s3 + (wide ? 16 : 12);
+              if (b[at] < 0x80) shift = wide ? u64(b, at) : u32(b, at);
+            }
           }
         }
-        if (id) Object.assign(track(id), { timescale, video: handler === 'vide' });
+        if (id) Object.assign(track(id), { timescale, video: handler === 'vide', shift });
       } else if (type === 'mvex') {
         for (const [t2, s2] of boxes(b, start, end)) {
           if (t2 !== 'trex') continue;
-          Object.assign(track(u32(b, s2 + 4)), { duration: u32(b, s2 + 12), flags: u32(b, s2 + 20) });
+          Object.assign(track(u32(b, s2 + 4)), { duration: u32(b, s2 + 12), size: u32(b, s2 + 16), flags: u32(b, s2 + 20) });
         }
       }
     }
     return { tracks, video: [...tracks.values()].some((t) => t.video) };
   }
 
-  // Decode time range in seconds of a `moof`, and whether its video starts with a sync sample.
+  // Presentation time range in seconds of a `moof`, whether its video starts with a sync sample, and
+  // when that sample is presented.
   function parseMoof(b, info) {
     let start = Infinity;
     let end = -Infinity;
     let key = true;
+    let sync = null;
     const [moof] = boxes(b, 0, b.length);
     for (const [type, ps, pe] of boxes(b, moof[1], moof[2])) {
       if (type !== 'traf') continue;
@@ -231,9 +242,19 @@
       if (!track || !track.timescale || base === null) continue;
       const sampleDuration = defaultDuration !== null ? defaultDuration : track.duration;
       const sampleFlags = defaultFlags !== null ? defaultFlags : track.flags;
-      let total = 0;
+      // In the track's timescale: the next sample's decode time, and the samples' presentation range.
+      let dts = base;
+      let earliest = Infinity;
+      let latest = -Infinity;
+      let firstTime = null;
       let firstFlags = null;
+      const present = (time, duration) => {
+        if (firstTime === null) firstTime = time;
+        earliest = Math.min(earliest, time);
+        latest = Math.max(latest, time + duration);
+      };
       for (const [s, e] of runs) {
+        const signed = b[s] === 1;
         const flags = u32(b, s) & 0xffffff;
         const count = u32(b, s + 4);
         let o = s + 8;
@@ -245,7 +266,8 @@
         }
         const step = (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0) + (flags & 0x400 ? 4 : 0) + (flags & 0x800 ? 4 : 0);
         if (!step) {
-          total += count * sampleDuration;
+          if (count) present(dts - track.shift, count * sampleDuration);
+          dts += count * sampleDuration;
           if (firstFlags === null && count) firstFlags = first !== null ? first : sampleFlags;
           continue;
         }
@@ -257,19 +279,90 @@
             p += 4;
           }
           if (flags & 0x200) p += 4;
-          let sample = flags & 0x400 ? u32(b, p) : sampleFlags;
+          let sample = sampleFlags;
+          if (flags & 0x400) {
+            sample = u32(b, p);
+            p += 4;
+          }
+          let offset = 0;
+          if (flags & 0x800) {
+            offset = u32(b, p);
+            if (signed && offset >= 0x80000000) offset -= 0x100000000;
+          }
           if (i === 0 && first !== null) sample = first;
           if (firstFlags === null) firstFlags = sample;
-          total += duration;
+          present(dts + offset - track.shift, duration);
+          dts += duration;
         }
       }
-      const t0 = base / track.timescale;
-      start = Math.min(start, t0);
-      end = Math.max(end, t0 + total / track.timescale);
+      if (firstTime === null) present(base - track.shift, 0);
+      start = Math.min(start, earliest / track.timescale);
+      end = Math.max(end, latest / track.timescale);
+      if (track.video && sync === null) sync = firstTime / track.timescale;
       // sample_is_non_sync_sample
       if (track.video && firstFlags !== null && (firstFlags & 0x10000)) key = false;
     }
-    return start === Infinity ? null : { start, end, key };
+    return start === Infinity ? null : { start, end, key, sync: sync === null ? start : sync };
+  }
+
+  // Offset from the start of a `moof` to the end of the last sample its track runs describe, or 0
+  // when that cannot be told, in which case the first `mdat` completes the fragment.
+  function dataEndOf(b, info) {
+    let dataEnd = 0;
+    let previousEnd = 0;
+    let first = true;
+    const [moof] = boxes(b, 0, b.length);
+    for (const [type, ps, pe] of boxes(b, moof[1], moof[2])) {
+      if (type !== 'traf') continue;
+      let base = first ? 0 : previousEnd;
+      first = false;
+      let defaultSize = null;
+      let runEnd = -1;
+      for (const [t, s, e] of boxes(b, ps, pe)) {
+        if (t === 'tfhd') {
+          if (e - s < 8) return 0;
+          const flags = u32(b, s) & 0xffffff;
+          // An absolute base data offset points into the original file, not into what was appended.
+          if (flags & 0x1) return 0;
+          if (flags & 0x20000) base = 0;
+          const o = s + 8 + (flags & 0x2 ? 4 : 0) + (flags & 0x8 ? 4 : 0);
+          const track = info.tracks.get(u32(b, s + 4));
+          if (flags & 0x10) {
+            if (o + 4 > e) return 0;
+            defaultSize = u32(b, o);
+          } else {
+            defaultSize = track ? track.size : null;
+          }
+        } else if (t === 'trun') {
+          if (e - s < 8) return 0;
+          const flags = u32(b, s) & 0xffffff;
+          const count = u32(b, s + 4);
+          let o = s + 8;
+          let start = runEnd >= 0 ? runEnd : base;
+          if (flags & 0x1) {
+            if (o + 4 > e) return 0;
+            start = base + (u32(b, o) | 0);
+            o += 4;
+          }
+          if (flags & 0x4) o += 4;
+          const step = (flags & 0x100 ? 4 : 0) + (flags & 0x200 ? 4 : 0) + (flags & 0x400 ? 4 : 0) + (flags & 0x800 ? 4 : 0);
+          let total = 0;
+          if (flags & 0x200) {
+            if (o + count * step > e) return 0;
+            const at = flags & 0x100 ? 4 : 0;
+            for (let i = 0; i < count; i++, o += step) total += u32(b, o + at);
+          } else if (defaultSize !== null) {
+            total = count * defaultSize;
+          } else {
+            return 0;
+          }
+          runEnd = start + total;
+          dataEnd = Math.max(dataEnd, runEnd);
+        }
+      }
+      if (runEnd >= 0) previousEnd = runEnd;
+    }
+    return dataEnd;
   }
 
   // ---- WebM ----
@@ -347,7 +440,8 @@
 
   class Mirror {
     constructor(type) {
-      // Closed units in append order: { bytes, size, init, type, config, start, end, key }.
+      // Closed units in append order: { bytes, size, init, type, config, start, end, key, sync }, where
+      // `sync` is the presentation time of the first sample.
       this.units = [];
       this.size = 0;
       // Bytes not parsed into an element yet, and the elements since the last unit or init.
@@ -418,7 +512,7 @@
     closeUnit(time) {
       const offset = this.config.offset;
       const unit = { bytes: this.open, size: this.openSize, init: this.init, type: this.type, config: this.config,
-        start: time.start + offset, end: time.end + offset, key: time.key };
+        start: time.start + offset, end: time.end + offset, key: time.key, sync: (time.sync ?? time.start) + offset };
       this.units.push(unit);
       this.size += unit.size;
       this.open = [];
@@ -453,11 +547,17 @@
         }
         this.keep(views, size);
         if (type === 'moof') {
-          this.moof = this.init ? parseMoof(join(views), this.init.info) : null;
+          const moof = join(views);
+          const time = this.init ? parseMoof(moof, this.init.info) : null;
+          this.moof = time && Object.assign(time, { dataEnd: dataEndOf(moof, this.init.info), length: size });
           if (!this.moof) this.fail('time');
-        } else if (type === 'mdat' && this.moof) {
-          this.closeUnit(this.moof);
-          this.moof = null;
+        } else if (this.moof) {
+          // A fragment's samples may lie in several mdat boxes; it ends with the one holding the last.
+          this.moof.length += size;
+          if (type === 'mdat' && this.moof.dataEnd <= this.moof.length) {
+            this.closeUnit(this.moof);
+            this.moof = null;
+          }
         }
       }
     }
@@ -635,7 +735,7 @@
     replayFrom(time) {
       let from = -Infinity;
       for (const unit of this.units) {
-        if (unit.key && unit.start <= time + SYNC_SLACK && unit.start > from) from = unit.start;
+        if (unit.key && unit.sync <= time + SYNC_SLACK && unit.sync > from) from = unit.sync;
       }
       return {
         units: this.units.filter((unit) => unit.start >= from || unit.end > from),

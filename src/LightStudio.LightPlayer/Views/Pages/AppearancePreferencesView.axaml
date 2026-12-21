@@ -32,6 +32,18 @@
 
             <controls:SettingRow IsGrouped="True"
                                  HasTopDivider="True"
+                                 IsVisible="{x:Static services:PlatformServices.SupportsKeepRunningInBackground}"
+                                 Header="{Binding BackgroundSettings_KeepRunningHeader, Source={x:Static strings:LocalizedStrings.Instance}}"
+                                 Description="{Binding KeepRunningInBackgroundDescription}">
+                <controls:SettingRow.ActionContent>
+                    <ToggleSwitch OnContent=""
+                                  OffContent=""
+                                  IsChecked="{Binding KeepRunningInBackground, Mode=TwoWay}" />
+                </controls:SettingRow.ActionContent>
+            </controls:SettingRow>
+
+            <controls:SettingRow IsGrouped="True"
+                                 HasTopDivider="True"
                                  Header="{Binding LanguageSettings_InterfaceLanguageHeader, Source={x:Static strings:LocalizedStrings.Instance}}"
                                  ActionWidth="110">
                 <controls:SettingRow.ActionContent>

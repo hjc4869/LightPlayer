@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using AVFoundation;
 using Avalonia.Threading;
 using Foundation;
@@ -19,6 +20,10 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
     private bool resumeAfterInterruption;
     private bool hasItem;
     private bool disposed;
+    // The elapsed time last handed to the system, which it extrapolates from while playing.
+    private double publishedElapsed;
+    private long publishedAt;
+    private bool publishedPlaying;
 
     public IosSystemMediaControls()
     {
@@ -105,10 +110,14 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
 
     public void SetPlaybackProgress(TimeSpan position, TimeSpan duration) => Dispatch(() =>
     {
+        var durationChanged = info.PlaybackDuration != duration.TotalSeconds;
         info.ElapsedPlaybackTime = position.TotalSeconds;
         info.PlaybackDuration = duration.TotalSeconds;
         MPRemoteCommandCenter.Shared.ChangePlaybackPositionCommand.Enabled = hasItem && duration > TimeSpan.Zero;
-        Update();
+        // The system advances the elapsed time itself, so only a new duration or a jump is published.
+        var expected = publishedElapsed + (publishedPlaying ? Stopwatch.GetElapsedTime(publishedAt).TotalSeconds : 0);
+        if (durationChanged || Math.Abs(position.TotalSeconds - expected) > 1)
+            Update();
     });
 
     public void Dispose()
@@ -141,5 +150,11 @@ internal sealed class IosSystemMediaControls : ISystemMediaControls, IDisposable
         if (!disposed) action();
     });
 
-    private void Update() => MPNowPlayingInfoCenter.DefaultCenter.NowPlaying = hasItem ? info : null!;
+    private void Update()
+    {
+        MPNowPlayingInfoCenter.DefaultCenter.NowPlaying = hasItem ? info : null!;
+        publishedElapsed = info.ElapsedPlaybackTime ?? 0;
+        publishedAt = Stopwatch.GetTimestamp();
+        publishedPlaying = hasItem && playing;
+    }
 }

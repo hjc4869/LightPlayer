@@ -1531,6 +1531,12 @@
   <data name="VideoPlayer_SubtitleTrack" xml:space="preserve">
     <value>字幕トラック</value>
   </data>
+  <data name="VideoPlayer_SubtitleLoading" xml:space="preserve">
+    <value>字幕を読み込んでいます...</value>
+  </data>
+  <data name="VideoPlayer_SkipSubtitleWait" xml:space="preserve">
+    <value>スキップ</value>
+  </data>
   <data name="VideoPlayer_SubtitleFontSize" xml:space="preserve">
     <value>フォントサイズ</value>
   </data>
@@ -1798,6 +1804,7 @@
   <data name="RemoteLibraries_StatusIncompatible" xml:space="preserve"><value>非対応のサーバー</value></data>
   <data name="RemoteLibraries_StatusDisabled" xml:space="preserve"><value>無効</value></data>
   <data name="RemoteLibraries_StatusRefreshing" xml:space="preserve"><value>更新中</value></data>
+  <data name="RemoteLibraries_StatusSaving" xml:space="preserve"><value>保存中</value></data>
   <data name="RemoteLibraries_RemoveTitle" xml:space="preserve"><value>リモートライブラリを削除</value></data>
   <data name="RemoteLibraries_RemoveMessageFormat" xml:space="preserve"><value>「{0}」を削除しますか？プレイリストとキューの参照は利用できないままになり、キャッシュされたデータは削除されます。</value></data>
   <data name="RemoteLibraries_AddHeader" xml:space="preserve"><value>リモートライブラリを追加</value></data>
@@ -2252,4 +2259,19 @@
   <data name="BrowserLinkSettings_PairedEmpty" xml:space="preserve"><value>ペアリング済みのブラウザーはまだありません。</value></data>
   <data name="BrowserLinkSettings_PairedOnFormat" xml:space="preserve"><value>{0} にペアリング</value></data>
   <data name="BrowserLinkSettings_Remove" xml:space="preserve"><value>削除</value></data>
+  <data name="BackgroundSettings_KeepRunningHeader" xml:space="preserve">
+    <value>バックグラウンドで実行を続ける</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningMenuBarDescription" xml:space="preserve">
+    <value>ウィンドウを閉じても音楽の再生は続き、アプリはメニューバーに残ります。</value>
+  </data>
+  <data name="BackgroundSettings_KeepRunningTrayDescription" xml:space="preserve">
+    <value>ウィンドウを閉じても音楽の再生は続き、アプリは通知領域に残ります。</value>
+  </data>
+  <data name="TrayIcon_Open" xml:space="preserve">
+    <value>Light Media Center を開く</value>
+  </data>
+  <data name="TrayIcon_Quit" xml:space="preserve">
+    <value>Light Media Center を終了</value>
+  </data>
 </root>

@@ -288,11 +288,12 @@ internal static class VideoColorStages
     /// The SkSL that reads 16-bit RGBA taken apart into 8-bit RGBA twice as wide, red and green byte pairs
     /// in the even texel and blue and alpha in the odd one. The image is scaled into the picture's
     /// coordinates, so the two texels of a pixel sit a quarter of a pixel either side of its center. A
-    /// sampler would blend the two, so pixels are always read texel by texel.
+    /// sampler would blend the two, so pixels are always read texel by texel, clamped to the picture so
+    /// that a read past its edge does not pair texels of different pixels.
     /// </summary>
     public static string SampleWidePacked(bool linear) => WideRoundedHelpers + """
         float4 widePixel(float2 coord) {
-            float2 center = floor(coord) + 0.5;
+            float2 center = clamp(floor(coord) + 0.5, imageBounds.xy, imageBounds.zw);
             float4 even = float4(image.eval(center - float2(0.25, 0.0)));
             float4 odd = float4(image.eval(center + float2(0.25, 0.0)));
             return float4(widePairs(even), widePairs(odd));
@@ -394,11 +395,22 @@ internal static class VideoColorStages
             float4 sample = float4(previousSamples.eval(coord));
             return sample.rgb;
         }
+
+        float fieldMotion(float2 coord, float2 aboveCoord, float2 belowCoord, float3 here, float3 above, float3 below) {
+            float3 motion = max(abs(here - samplePrevious(coord)),
+                max(abs(above - samplePrevious(aboveCoord)), abs(below - samplePrevious(belowCoord))));
+            motion *= deinterlaceSize.z;
+            return smoothstep(
+                deinterlaceParams.y,
+                deinterlaceParams.z,
+                max(motion.x, max(motion.y, motion.z)));
+        }
         """;
 
+    /// <summary>Without a previous frame nothing shows a region is static, so every missing line is interpolated.</summary>
     public const string SampleCurrentFrame = """
-        float3 samplePrevious(float2 coord) {
-            return sampleSource(coord);
+        float fieldMotion(float2 coord, float2 aboveCoord, float2 belowCoord, float3 here, float3 above, float3 below) {
+            return 1.0;
         }
         """;
 
@@ -416,13 +428,7 @@ internal static class VideoColorStages
             float2 belowCoord = float2(coord.x, clamp(coord.y + 1.0, first, last));
             float3 above = sampleSource(aboveCoord);
             float3 below = sampleSource(belowCoord);
-            float3 motion = max(abs(here - samplePrevious(coord)),
-                max(abs(above - samplePrevious(aboveCoord)), abs(below - samplePrevious(belowCoord))));
-            motion *= deinterlaceSize.z;
-            float weight = smoothstep(
-                deinterlaceParams.y,
-                deinterlaceParams.z,
-                max(motion.x, max(motion.y, motion.z)));
+            float weight = fieldMotion(coord, aboveCoord, belowCoord, here, above, below);
             if (weight == 0.0) {
                 return here;
             }
@@ -458,6 +464,29 @@ internal static class VideoColorStages
                 float3(dot(matrixR, sample), dot(matrixG, sample), dot(matrixB, sample)),
                 0.0,
                 1.0);
+        }
+        """;
+
+    /// <summary>
+    /// BT.2020 constant luminance, with the matrix rows giving Y', Cb and Cr: red and blue follow from
+    /// their sign-dependent scales, green from the luminance left once they are taken out in linear light.
+    /// </summary>
+    public const string DecodeConstantLuminance = """
+        float bt2020ToLinear(float signal) {
+            return signal < 0.081 ? signal / 4.5 : pow((signal + 0.099) / 1.099, 1.0 / 0.45);
+        }
+
+        float3 decodeSignal(float2 coord) {
+            float4 sample = float4(sampleFrame(coord), 1.0);
+            float luma = clamp(dot(matrixR, sample), 0.0, 1.0);
+            float cb = dot(matrixG, sample);
+            float cr = dot(matrixB, sample);
+            float blue = clamp(luma + cb * (cb > 0.0 ? 1.5816 : 1.9404), 0.0, 1.0);
+            float red = clamp(luma + cr * (cr > 0.0 ? 0.9936 : 1.7184), 0.0, 1.0);
+            float green = max((bt2020ToLinear(luma) - 0.2627 * bt2020ToLinear(red) -
+                0.0593 * bt2020ToLinear(blue)) / 0.6780, 0.0);
+            green = green < 0.018 ? 4.5 * green : 1.099 * pow(green, 0.45) - 0.099;
+            return float3(red, clamp(green, 0.0, 1.0), blue);
         }
         """;
 

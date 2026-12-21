@@ -225,7 +225,7 @@ internal sealed class PacketSocketConnection : IDisposable
             "RemoteApi.Socket",
             $"#{requestId} starting run={runId}; startSeconds={startSeconds:F3}; " +
             $"tracks=[{string.Join(",", trackIds)}]; initialCredit={grantedCredit}.");
-        await StopRunAsync().ConfigureAwait(false);
+        await EndRunAsync(abort: false).ConfigureAwait(false);
 
         credit.Reset(grantedCredit);
         await writer.WriteRunStartedAsync(runId).ConfigureAwait(false);
@@ -268,7 +268,7 @@ internal sealed class PacketSocketConnection : IDisposable
     }
 
     /// <summary>
-    /// Ends the run for good. A send stalled on an unresponsive peer does not observe cancellation,
+    /// Ends the current run. A send stalled on an unresponsive peer does not observe cancellation,
     /// so the socket is aborted to release it rather than leaving the run, and its slot, held.
     /// </summary>
     private async Task EndRunAsync(bool abort)

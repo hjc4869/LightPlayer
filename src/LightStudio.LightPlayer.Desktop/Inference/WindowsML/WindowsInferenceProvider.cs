@@ -79,6 +79,9 @@ public sealed class WindowsInferenceProvider : OnnxInferenceProviderBase
         return result;
     }
 
+    private static OrtEpDevice? FindDevice(string deviceId) =>
+        Devices().FirstOrDefault(device => device.Device.Id == deviceId).Native;
+
     protected override SessionOptions CreateOptions(string deviceId, int width, int height, int sequenceLength)
     {
         var options = new SessionOptions { IntraOpNumThreads = Math.Clamp(Environment.ProcessorCount / 2, 1, 8) };
@@ -93,8 +96,15 @@ public sealed class WindowsInferenceProvider : OnnxInferenceProviderBase
                 options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_BASIC;
                 return options;
             }
-            var selected = Devices().FirstOrDefault(device => device.Device.Id == deviceId).Native
-                ?? throw new InvalidOperationException("The selected Windows ML device is unavailable.");
+            var selected = FindDevice(deviceId);
+            if (selected is null)
+            {
+                // Catalog providers list their devices only once registration finishes; sessions are created off the UI thread.
+                registration.Value.GetAwaiter().GetResult();
+                selected = FindDevice(deviceId);
+            }
+            if (selected is null)
+                throw new InvalidOperationException("The selected Windows ML device is unavailable.");
             if (selected.EpName == "DmlExecutionProvider")
             {
                 options.EnableMemoryPattern = false;

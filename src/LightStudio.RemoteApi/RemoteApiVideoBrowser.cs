@@ -225,7 +225,8 @@ internal sealed class RemoteApiVideoBrowser
             }
 
             var files = children.Where(child => child.File is not null).Select(child => child.File!).ToArray();
-            var paths = Array.ConvertAll(files, file => file.FullName);
+            var audioSidecars = SidecarCandidates(files, MediaContainerFormats.ExternalAudio);
+            var subtitleSidecars = SidecarCandidates(files, MediaContainerFormats.ExternalSubtitle);
             entries.AddRange(files
                 .Where(file => media
                     ? (MediaContainerFormats.IsVideo(file.FullName) &&
@@ -237,10 +238,10 @@ internal sealed class RemoteApiVideoBrowser
                     file.FullName,
                     false,
                     media && MediaContainerFormats.IsVideo(file.FullName)
-                        ? [.. MediaContainerFormats.FindSidecars(file.FullName, paths, MediaContainerFormats.ExternalAudio)]
+                        ? [.. MediaContainerFormats.FindSidecars(file.Name, audioSidecars, MediaContainerFormats.ExternalAudio)]
                         : null,
                     media && MediaContainerFormats.IsVideo(file.FullName)
-                        ? [.. MediaContainerFormats.FindSidecars(file.FullName, paths, MediaContainerFormats.ExternalSubtitle)]
+                        ? [.. MediaContainerFormats.FindSidecars(file.Name, subtitleSidecars, MediaContainerFormats.ExternalSubtitle)]
                         : null,
                     file.Length,
                     LastModifiedUtc: file.LastWriteTimeUtc,
@@ -262,6 +263,12 @@ internal sealed class RemoteApiVideoBrowser
                 .ThenBy(entry => entry.Name, StringComparer.CurrentCultureIgnoreCase)
                 .ToArray());
     }
+
+    private static (string Name, string Path)[] SidecarCandidates(FileInfo[] files, IReadOnlySet<string> extensions) =>
+        files
+            .Where(file => extensions.Contains(file.Extension))
+            .Select(file => (file.Name, file.FullName))
+            .ToArray();
 
     /// <summary>The chain from <paramref name="root"/> down to <paramref name="folder"/> inclusive.</summary>
     private static RemoteFileEntry[] BuildAncestors(string folder, string root)

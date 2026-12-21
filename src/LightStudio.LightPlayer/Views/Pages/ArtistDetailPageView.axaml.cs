@@ -18,7 +18,7 @@ public partial class ArtistDetailPageView : UserControl
         if (change.Property == BoundsProperty)
         {
             HeaderActions.IsVisible = Bounds.Width >= HeaderBreakpoint;
-            var wide = Bounds.Width > HeaderBreakpoint;
+            var wide = Bounds.Width >= HeaderBreakpoint;
             HeaderBackdrop.IsVisible = wide;
             HeaderContent.MinHeight = wide ? Math.Max(200, Math.Min(1200, Bounds.Width) / 4) : 0;
             HeaderText.Margin = new Thickness(0, 32, 6, wide ? 22 : 0);

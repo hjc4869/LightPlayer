@@ -147,6 +147,20 @@
   </PropertyGroup>
 
   <!--
+    The MSIX packaging project walks the references of this project with the publish RuntimeIdentifier.
+    Walk them as the SDK resolved them, which undefines it for RID-agnostic libraries.
+  -->
+  <PropertyGroup Condition="'$(IsWindowsTarget)' == 'true'">
+    <DesktopBridgeFrameworkSDKRegistrationOutputGroupDependsOn>$(DesktopBridgeFrameworkSDKRegistrationOutputGroupDependsOn);UseResolvedProjectReferencesForPackaging</DesktopBridgeFrameworkSDKRegistrationOutputGroupDependsOn>
+  </PropertyGroup>
+  <Target Name="UseResolvedProjectReferencesForPackaging">
+    <ItemGroup>
+      <ProjectReferenceWithConfiguration Remove="@(ProjectReferenceWithConfiguration)" />
+      <ProjectReferenceWithConfiguration Include="@(_MSBuildProjectReferenceExistent)" />
+    </ItemGroup>
+  </Target>
+
+  <!--
     AppKit draws an executable linked against an older SDK in its compatibility design, which the prebuilt
     apphost is. Recording the installed SDK in it gives builds that run on the apphost the design of
     NativeAOT executables, which link against that SDK, including the system glass of sidebars.

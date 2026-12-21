@@ -125,6 +125,9 @@ internal sealed class VideoColorPlan
 
     public bool DolbyVisionEnhancementLayer { get; private init; }
 
+    /// <summary>Whether the samples are BT.2020 constant-luminance Y'CbCr, which no single matrix decodes.</summary>
+    public bool ConstantLuminance { get; private init; }
+
     public bool Hdr10Plus { get; private init; }
 
     public bool Hdr10PlusToneMap { get; private init; }
@@ -438,6 +441,7 @@ internal sealed class VideoColorPlan
             ToneMap = toneMap,
             DolbyVision = dolbyVision,
             DolbyVisionEnhancementLayer = dolbyVisionEnhancementLayer,
+            ConstantLuminance = !dolbyVision && frame.ConstantLuminance && frame.ColorSpace == VideoColorSpace.Bt2020,
             DolbyVisionStage = dolbyVision
                 ? VideoColorStages.CreateDolbyVision(
                     frame.DolbyVision,
@@ -709,7 +713,7 @@ internal sealed class VideoColorPlan
                 .AddUniform(VideoShaderUniforms.MatrixR)
                 .AddUniform(VideoShaderUniforms.MatrixG)
                 .AddUniform(VideoShaderUniforms.MatrixB)
-                .AddStage(VideoColorStages.DecodeMatrix);
+                .AddStage(ConstantLuminance ? VideoColorStages.DecodeConstantLuminance : VideoColorStages.DecodeMatrix);
         }
         else
         {
@@ -914,6 +918,17 @@ internal sealed class VideoColorPlan
 
         // The Cr,Cb layouts differ only in which sampled component each coefficient meets.
         bool swap = layout.SwappedChroma;
+        if (ConstantLuminance)
+        {
+            // The rows only normalize Y', Cb and Cr; DecodeConstantLuminance forms the RGB signal.
+            Uniforms[VideoShaderUniforms.MatrixR] = Row(lumaGain, 0.0, 0.0, lumaOffset, chromaOffset, sample);
+            Uniforms[VideoShaderUniforms.MatrixG] =
+                Row(0.0, swap ? 0.0 : chromaGain, swap ? chromaGain : 0.0, lumaOffset, chromaOffset, sample);
+            Uniforms[VideoShaderUniforms.MatrixB] =
+                Row(0.0, swap ? chromaGain : 0.0, swap ? 0.0 : chromaGain, lumaOffset, chromaOffset, sample);
+            return;
+        }
+
         Uniforms[VideoShaderUniforms.MatrixR] =
             Row(lumaGain, swap ? toCr : 0.0, swap ? 0.0 : toCr, lumaOffset, chromaOffset, sample);
         Uniforms[VideoShaderUniforms.MatrixG] =

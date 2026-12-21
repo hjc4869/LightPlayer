@@ -63,6 +63,7 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
     private Task? opening;
     private Task? disposal;
     private int serial;
+    private int audioBlockedSerial = -1;
     private double lastKnownPosition;
     private double requestedSpeed = 1.0;
     private int videoFrameCapacity = 3;
@@ -74,6 +75,11 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
 
     // Bumped by every selection, so a read that finishes after the user moved on is dropped.
     private int subtitleGeneration;
+
+    // The read behind the current selection, canceled by the next one. Never disposed, because a
+    // caller's token may still cancel it late.
+    private CancellationTokenSource subtitleReadCancellation = new();
+    private Task<bool> subtitleRead = Task.FromResult(true);
     private bool disposed;
 
     /// <param name="audioOnly">Decodes sound only, as music playback does.</param>
@@ -171,6 +177,22 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         audioDemuxer is null && audioFrames?.IsFull == true &&
         demuxer?.Status is { AudioPacketQueueFull: true, VideoPacketCount: 0 };
 
+    public bool AudioBlockedByVideo
+    {
+        get
+        {
+            // Held for the rest of the run: the queues leave full for a moment whenever the picture advances.
+            int current = Serial;
+            if (Volatile.Read(ref audioBlockedSerial) == current)
+                return true;
+            if (audioDemuxer is not null || audioFrames?.Count != 0 || videoFrames?.IsFull != true ||
+                demuxer?.Status is not { AudioPacketCount: 0, PacketOccupancy: >= 1 })
+                return false;
+            Volatile.Write(ref audioBlockedSerial, current);
+            return true;
+        }
+    }
+
     private string DefaultTrackName => options.DefaultTrackNameProvider?.Invoke() ?? "Default";
 
     private double Position => Volatile.Read(ref lastKnownPosition);
@@ -218,8 +240,18 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         EnsureAudioOutput();
         if (opened.AudioStreamIndex >= 0)
         {
-            await AttachAudioDecoderAsync(opened, opened.AudioStreamIndex, token).ConfigureAwait(false);
-            activeAudioTrack = FindAudioTrack(opened.AudioStreamIndex, null);
+            try
+            {
+                await AttachAudioDecoderAsync(opened, opened.AudioStreamIndex, token).ConfigureAwait(false);
+                activeAudioTrack = FindAudioTrack(opened.AudioStreamIndex, null);
+            }
+            catch (Exception exception) when (HasVideo && !token.IsCancellationRequested)
+            {
+                // The picture still plays when the sound cannot be decoded.
+                string message = $"Cannot play the audio: {exception.Message}";
+                AppLog.Warning("Video.Audio", message, exception);
+                ErrorOccurred?.Invoke(this, message);
+            }
         }
 
         token.ThrowIfCancellationRequested();
@@ -357,10 +389,20 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         }
     }
 
-    private async Task PerformSeekAsync(double target, bool sourceAlreadyPositioned = false)
+    /// <summary>
+    /// A decoder linked after a reset is fed only once another reset moves its packets onto the
+    /// current run, so a source that cannot seek back is reset where it is.
+    /// </summary>
+    private async Task ResumeAfterDecoderChangeAsync(double resume)
+    {
+        if (!await PerformSeekAsync(resume).ConfigureAwait(false) && Serial != 0)
+            await PerformSeekAsync(resume, sourceAlreadyPositioned: true).ConfigureAwait(false);
+    }
+
+    private async Task<bool> PerformSeekAsync(double target, bool sourceAlreadyPositioned = false)
     {
         if (!CanSeek && !sourceAlreadyPositioned)
-            return;
+            return false;
 
         int current = Serial;
         double previousPosition = Position;
@@ -396,7 +438,7 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         if (!succeeded)
         {
             await AbandonResetAsync(current, previousPosition).ConfigureAwait(false);
-            return;
+            return false;
         }
 
         // Frames of the previous run still in flight are dropped by the queues from here on.
@@ -406,6 +448,7 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         Volatile.Write(ref lastKnownPosition, target);
         if (AfterResetAsync is { } after)
             await after(new MediaDecodeReset(next, target)).ConfigureAwait(false);
+        return true;
     }
 
     private Task AbandonResetAsync(int current, double previousPosition) =>
@@ -463,7 +506,7 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         }
 
         AudioTrackChanged?.Invoke(this, activeAudioTrack);
-        await PerformSeekAsync(resume).ConfigureAwait(false);
+        await ResumeAfterDecoderChangeAsync(resume).ConfigureAwait(false);
     }
 
     private async Task ApplyVideoRenditionAsync(VideoRendition rendition)
@@ -488,6 +531,7 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         try
         {
             await source.SelectRenditionAsync(rendition.StreamIndex, desiredAudioStreamIndex, lifetime.Token).ConfigureAwait(false);
+            videoFrameCapacity = GetVideoFrameCapacity();
             await AttachVideoDecoderAsync(GetVideoDecoderOptions(), lifetime.Token).ConfigureAwait(false);
         }
         catch (Exception exception) when (!lifetime.IsCancellationRequested)
@@ -496,8 +540,9 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
             AppLog.Warning("Video.Rendition", message, exception);
             ErrorOccurred?.Invoke(this, message);
             await source.SelectRenditionAsync(previousStreamIndex, previousAudioStreamIndex, lifetime.Token).ConfigureAwait(false);
+            videoFrameCapacity = GetVideoFrameCapacity();
             await AttachVideoDecoderAsync(GetVideoDecoderOptions(), lifetime.Token).ConfigureAwait(false);
-            await PerformSeekAsync(resume).ConfigureAwait(false);
+            await ResumeAfterDecoderChangeAsync(resume).ConfigureAwait(false);
             return;
         }
 
@@ -506,7 +551,7 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         if (switchAssociatedAudio)
             await ApplyAudioTrackAsync(associatedAudioTrack!).ConfigureAwait(false);
         else
-            await PerformSeekAsync(resume).ConfigureAwait(false);
+            await ResumeAfterDecoderChangeAsync(resume).ConfigureAwait(false);
         VideoRenditionChanged?.Invoke(this, rendition);
     }
 
@@ -531,8 +576,13 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
     /// <summary>Rebuilds the decoders for a source whose streams changed, then resumes where it now is.</summary>
     private async Task ReconfigureAsync(DemuxerNotification notification)
     {
+        VideoDecoderDiagnostics? previous = videoDecoder?.Diagnostics;
+        await DetachVideoDecoderAsync().ConfigureAwait(false);
+        await DetachAudioDecoderAsync().ConfigureAwait(false);
+        Info = notification.Info ?? demuxer!.Info;
+        videoFrameCapacity = GetVideoFrameCapacity();
         VideoDecoderOptions decoderOptions = GetVideoDecoderOptions();
-        if (videoDecoder?.Diagnostics is { SoftwareFallbackOccurred: true } diagnostics)
+        if (previous is { SoftwareFallbackOccurred: true } diagnostics)
         {
             decoderOptions = decoderOptions with
             {
@@ -541,9 +591,6 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
             };
         }
 
-        await DetachVideoDecoderAsync().ConfigureAwait(false);
-        await DetachAudioDecoderAsync().ConfigureAwait(false);
-        Info = notification.Info ?? demuxer!.Info;
         if (HasVideo)
             await AttachVideoDecoderAsync(decoderOptions, lifetime.Token).ConfigureAwait(false);
         if (activeAudioTrack is { } audio)
@@ -677,7 +724,8 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
     private int GetVideoFrameCapacity()
     {
         TimeSpan buffer = options.VideoBufferDurationProvider?.Invoke() ?? options.VideoBufferDuration;
-        double frameRate = Info?.Streams.FirstOrDefault(stream => stream.Kind == MediaStreamKind.Video)?.FrameRate ?? 0;
+        int streamIndex = demuxer?.VideoStreamIndex ?? -1;
+        double frameRate = Info?.Streams.FirstOrDefault(stream => stream.Index == streamIndex)?.FrameRate ?? 0;
         if (!(frameRate > 0) || !(buffer.TotalSeconds > 0))
             return options.MinimumVideoFrameCapacity;
         int frames = (int)Math.Ceiling(buffer.TotalSeconds * frameRate);
@@ -838,9 +886,9 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         }
     }
 
-    private static void Observe(Task operation) => _ = ObserveAsync(operation);
+    private void Observe(Task operation) => _ = ObserveAsync(operation);
 
-    private static async Task ObserveAsync(Task operation)
+    private async Task ObserveAsync(Task operation)
     {
         try
         {
@@ -854,7 +902,11 @@ public sealed partial class MediaDecodeSession : IMediaDecodeSession
         }
         catch (Exception exception)
         {
-            AppLog.Error("Video.Decoding", "A playback state change failed.", exception);
+            // A stream change or decoder recovery that fails part way leaves nothing to play.
+            if (lifetime.IsCancellationRequested)
+                AppLog.Error("Video.Decoding", "A playback state change failed.", exception);
+            else
+                ReportError($"Playback could not continue: {exception.Message}", exception);
         }
     }
 }

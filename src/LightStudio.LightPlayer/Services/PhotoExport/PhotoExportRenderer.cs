@@ -141,12 +141,14 @@ internal static unsafe class PhotoExportRenderer
         PhotoExportRenderSettings settings, int gainScale, CancellationToken cancellationToken)
     {
         bool usesGain = settings.Source == PhotoExportSourceKind.GainMap && gain is not null && gainParameters is not null;
-        float measuredPeak = settings.Source == PhotoExportSourceKind.Absolute ? MeasurePeak(canvas, cancellationToken) : 0;
         bool pq = settings.Hdr == PhotoExportHdrEncoding.Pq;
+        bool absolute = settings.Source == PhotoExportSourceKind.Absolute;
+        // Only the tone curves read the source peak, and a declared peak takes precedence over the measured one.
+        float measuredPeak = absolute && (!pq || settings.ToneMapHdr) && settings.DeclaredPeakNits <= 0
+            ? MeasurePeak(canvas, cancellationToken) : 0;
 
         float sourcePeak = (float)VideoOutputColorSpaceExtensions.EffectiveHdrSourcePeak(
             settings.DeclaredPeakNits > 0 ? settings.DeclaredPeakNits : measuredPeak);
-        bool absolute = settings.Source == PhotoExportSourceKind.Absolute;
         PhotoExportToneCurve? sdrCurve = absolute && !pq ? new PhotoExportToneCurve(settings.ToneMapping, sourcePeak, null) : null;
         PhotoExportToneCurve? hdrCurve = absolute && pq && settings.ToneMapHdr
             ? new PhotoExportToneCurve(settings.ToneMapping, sourcePeak, settings.TargetPeakNits)

@@ -664,7 +664,10 @@ internal static class PhotoExportMetadata
                 if (candidate is XAttribute attribute)
                 {
                     attribute.Remove();
-                    moved.Add(new XAttribute(attribute.Name, attribute.Value));
+                    // Another description may hold the same property; RDF reads the element form alike.
+                    moved.Add(moved.Attribute(attribute.Name) is null
+                        ? new XAttribute(attribute.Name, attribute.Value)
+                        : new XElement(attribute.Name, attribute.Value));
                 }
                 else if (candidate is XElement element)
                 {

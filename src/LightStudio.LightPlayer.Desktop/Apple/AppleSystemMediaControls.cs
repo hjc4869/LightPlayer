@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using LightStudio.LightPlayer.Services.Playback;
@@ -137,6 +138,12 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
     private bool isPlaying;
     private bool disposed;
     private (string Title, string Artist, string Album)? nowPlaying;
+    private double elapsedSeconds;
+    private double durationSeconds;
+    // The elapsed time last handed to the system, which it extrapolates from at the published rate.
+    private double publishedElapsed;
+    private long publishedAt;
+    private bool publishedPlaying;
 
     public AppleSystemMediaControls()
     {
@@ -197,7 +204,9 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
                 // The timeline of the previous track must not show until progress for this one arrives.
                 nowPlaying = (title, artist, album);
                 ObjC.Send(nowPlayingInfo, SelRemoveObjectForKey, keyDuration);
+                durationSeconds = 0;
                 SetDoubleValue(keyElapsed, 0.0);
+                elapsedSeconds = 0;
             }
 
             SetStringValue(keyTitle, title);
@@ -243,6 +252,8 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
                 // Nothing queued: clear the now-playing panel entirely.
                 nowPlaying = null;
                 ObjC.Send(nowPlayingInfo, SelRemoveAllObjects);
+                durationSeconds = 0;
+                elapsedSeconds = 0;
                 SetArtworkImage(IntPtr.Zero);
                 ObjC.Send(infoCenter, SelSetNowPlayingInfo, IntPtr.Zero);
                 ObjC.Send(infoCenter, SelSetPlaybackState, (IntPtr)PlaybackStateStopped);
@@ -332,9 +343,18 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
                 ObjC.Send(nowPlayingInfo, SelRemoveObjectForKey, keyDuration);
             }
 
+            var durationChanged = total != durationSeconds;
+            durationSeconds = total;
             SetDoubleValue(keyElapsed, seconds);
+            elapsedSeconds = seconds;
             SetDoubleValue(keyRate, playing ? 1.0 : 0.0);
-            PushNowPlaying();
+
+            // The system advances the elapsed time itself, so only a new duration or a jump is published.
+            var expected = publishedElapsed + (publishedPlaying ? Stopwatch.GetElapsedTime(publishedAt).TotalSeconds : 0);
+            if (durationChanged || Math.Abs(seconds - expected) > 1)
+            {
+                PushNowPlaying();
+            }
         }
         catch
         {
@@ -413,7 +433,16 @@ internal sealed unsafe class AppleSystemMediaControls : ISystemMediaControls, ID
         ObjC.Send(nowPlayingInfo, SelSetObjectForKey, number, key);
     }
 
-    private void PushNowPlaying() => ObjC.Send(infoCenter, SelSetNowPlayingInfo, nowPlayingInfo);
+    private void PushNowPlaying()
+    {
+        ObjC.Send(infoCenter, SelSetNowPlayingInfo, nowPlayingInfo);
+        publishedElapsed = elapsedSeconds;
+        publishedAt = Stopwatch.GetTimestamp();
+        lock (gate)
+        {
+            publishedPlaying = hasItem && isPlaying;
+        }
+    }
 
     private IntPtr LoadImage(byte[]? artworkContent)
     {

@@ -32,6 +32,8 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
     private double startTime;
     private double timelineOffset;
     private double firstPacketTimelinePosition = double.NaN;
+    private bool readsForwardOnly;
+    private double readSeconds = double.NegativeInfinity;
     private Dictionary<int, string> logTransferFunctions = new();
     private readonly long id;
     private bool disposed;
@@ -375,8 +377,8 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
             ? Utils.SecondsToTimeSpan(format->duration / (double)AV_TIME_BASE)
             : TimeSpan.Zero;
 
-        CanSeek = (format->ctx_flags & AVFMTCTX_UNSEEKABLE) == 0 &&
-            (format->pb == null || format->pb->seekable != 0);
+        readsForwardOnly = format->pb != null && format->pb->seekable == 0;
+        CanSeek = (format->ctx_flags & AVFMTCTX_UNSEEKABLE) == 0 && !readsForwardOnly;
         if (source is not null && nestedIo is null)
             logTransferFunctions = QuickTimeLogTransfer.Read(source, format);
 
@@ -759,12 +761,29 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
         if (disposed)
             return PacketReadStatus.Fatal;
 
+        // avio keeps a read error after a seek moves past it, so only a failure since then counts.
+        if (format->pb != null && format->pb->eof_reached == 0)
+            format->pb->error = 0;
+
         int ret = av_read_frame(format, packet.Handle);
         if (ret >= 0)
         {
             AlignTimeline(packet.Handle);
             packet.CaptureFromRead();
+            if (readsForwardOnly)
+            {
+                double seconds = ToSeconds(packet.StreamIndex, packet.Pts != AV_NOPTS_VALUE ? packet.Pts : packet.Dts);
+                readSeconds = Math.Max(readSeconds, MediaTime.IsValid(seconds) ? seconds : 0);
+            }
+
             return PacketReadStatus.Ok;
+        }
+
+        // A failed source read also raises eof_reached; the failure itself is kept in error.
+        if (format->pb != null && format->pb->error < 0)
+        {
+            AppLog.Error("FFmpeg.Demux", $"#{id} source read failed: {FfmpegError.Describe(format->pb->error)}.");
+            return PacketReadStatus.Fatal;
         }
 
         if (FfmpegError.IsEndOfFile(ret) || (format->pb != null && format->pb->eof_reached != 0))
@@ -803,6 +822,16 @@ public sealed unsafe partial class FfmpegDemuxer : IPacketSource, IAdaptiveVideo
     {
         if (disposed)
             return false;
+
+        // A forward-only source cannot return to data it has read, though libavformat may report such
+        // a seek as done and fail at the next read.
+        if (readsForwardOnly && positionSeconds <= readSeconds)
+        {
+            AppLog.Warning(
+                "FFmpeg.Demux",
+                $"#{id} cannot seek back to {positionSeconds:F3} seconds on a source read up to {readSeconds:F3} seconds.");
+            return false;
+        }
 
         long target = (long)((positionSeconds - timelineOffset + startTime) * AV_TIME_BASE);
 

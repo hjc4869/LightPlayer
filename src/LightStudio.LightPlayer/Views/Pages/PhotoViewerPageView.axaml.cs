@@ -974,6 +974,7 @@ public partial class PhotoViewerPageView : UserControl
             (traveled.Y >= height * DismissFraction ||
              (speed >= DismissFlickPxPerSecond && traveled.Y >= DragSlopPx * 2)))
         {
+            BackPreview.IsVisible = false;
             model.Close();
             return;
         }

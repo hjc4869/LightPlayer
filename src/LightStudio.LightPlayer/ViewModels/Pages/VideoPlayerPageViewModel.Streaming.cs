@@ -70,6 +70,7 @@ public sealed partial class VideoPlayerPageViewModel
         ArgumentNullException.ThrowIfNull(streamLink);
         stoppedByUser = false;
         ReleaseBrowserSession();
+        subtitleWait?.TrySetResult(false);
         await OpenStreamCoreAsync(streamLink, browser: null).ConfigureAwait(true);
     }
 
@@ -202,7 +203,8 @@ public sealed partial class VideoPlayerPageViewModel
                 if (ReferenceEquals(browserSession, browser))
                     StartBrowserPlayback(streamLink.StartSeconds);
             }
-            else if (PlatformServices.CanStartPlayback?.Invoke() ?? true)
+            else if (await WaitForSubtitlesAsync().ConfigureAwait(true) && !disposed &&
+                (PlatformServices.CanStartPlayback?.Invoke() ?? true))
             {
                 Player.Play();
             }
@@ -233,6 +235,7 @@ public sealed partial class VideoPlayerPageViewModel
         SubtitleStyle.ApplySubtitleBrightness(saved: null);
         ShaderPackages.RebuildShaderPackageOptions(video: null, selectedOverride: null);
         externalTracks.ClearSubtitleSourceKinds();
+        DropSubtitleLoad();
         SubtitleBrowser.IsSubtitleBrowserOpen = false;
         Transcode.ResetTranscodeMenu();
         Transcode.IsTranscodeOffered = false;

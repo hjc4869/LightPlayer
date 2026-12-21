@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using LightStudio.LightPlayer.Models;
+using LightStudio.LocalServices;
 using LightStudio.Logging;
 using LightStudio.MediaLibraryCore.CueIndex;
 using LightStudio.MediaLibraryCore.IO;
@@ -14,11 +16,13 @@ namespace LightStudio.LightPlayer.Services;
 /// Expands externally opened files (file picker, command-line activation, drag-and-drop) into
 /// the concrete queue items to play. A <c>.cue</c> sheet, or an audio file that embeds one, is
 /// split into one item per track carrying the track's start offset, length, and tags so the
-/// playback engine decodes only that segment. Plain audio files pass through as a single item.
+/// playback engine decodes only that segment. A <c>.wpl</c>, <c>.m3u</c> or <c>.m3u8</c> playlist
+/// is replaced by its entries in order. Plain audio files pass through as a single item.
 /// </summary>
 public sealed class CueFileExpander : IFileQueueExpander
 {
     private const string CueExtension = ".cue";
+    private const string WplExtension = ".wpl";
     private const string CueSheetProperty = "cuesheet";
 
     /// <summary>
@@ -51,12 +55,8 @@ public sealed class CueFileExpander : IFileQueueExpander
         {
             try
             {
-                var (cueItems, failure) = await ExpandCueFileAsync(cuePath, mediaPaths).ConfigureAwait(false);
-                if (failure is not null)
-                {
-                    failures.Add(failure);
-                }
-
+                var (cueItems, cueFailures) = await ExpandCueFileAsync(cuePath, mediaPaths).ConfigureAwait(false);
+                failures.AddRange(cueFailures);
                 items.AddRange(cueItems);
             }
             catch (Exception exception)
@@ -71,13 +71,15 @@ public sealed class CueFileExpander : IFileQueueExpander
         {
             try
             {
-                items.AddRange(await ExpandMediaFileAsync(mediaPath).ConfigureAwait(false));
+                items.AddRange(IsPlaylist(mediaPath)
+                    ? await ExpandPlaylistFileAsync(mediaPath).ConfigureAwait(false)
+                    : await ExpandMediaFileAsync(mediaPath).ConfigureAwait(false));
             }
             catch (Exception exception)
             {
                 // Corrupt file or decoder failure: keep the selection usable by queuing the file
                 // under its name rather than dropping it silently.
-                AppLog.Warning("Audio.Cue", $"Could not inspect embedded CUE data in {mediaPath}.", exception);
+                AppLog.Warning("Audio.Cue", $"Could not expand {mediaPath} into queue items.", exception);
                 items.Add(Placeholder(mediaPath));
             }
         }
@@ -87,6 +89,29 @@ public sealed class CueFileExpander : IFileQueueExpander
 
     private static bool IsCueSheet(string path) =>
         string.Equals(Path.GetExtension(path), CueExtension, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsPlaylist(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is WplExtension or ".m3u" or ".m3u8";
+
+    /// <summary>
+    /// Reads a playlist with the same parsers as playlist import, resolving relative entries
+    /// against the playlist's folder when it is a filesystem path.
+    /// </summary>
+    private static async Task<IReadOnlyList<MusicPlaybackItemModel>> ExpandPlaylistFileAsync(string playlistPath)
+    {
+        string content;
+        await using (var stream = await IMultiMediaPlatformIO.Instance.OpenMediaFileAsync(playlistPath).ConfigureAwait(false))
+        using (var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+        {
+            content = await reader.ReadToEndAsync().ConfigureAwait(false);
+        }
+
+        var baseDirectory = Path.IsPathFullyQualified(playlistPath) ? Path.GetDirectoryName(playlistPath) : null;
+        var entries = string.Equals(Path.GetExtension(playlistPath), WplExtension, StringComparison.OrdinalIgnoreCase)
+            ? WplPlaylistFormat.Parse(content, baseDirectory)
+            : M3uPlaylistFormat.Parse(content, baseDirectory);
+        return entries.Select(entry => entry.ToPlaybackItem()).ToList();
+    }
 
     private static MusicPlaybackItemModel Placeholder(string path) =>
         new(Path.GetFileNameWithoutExtension(path), string.Empty, string.Empty, TimeSpan.Zero, path);
@@ -107,7 +132,7 @@ public sealed class CueFileExpander : IFileQueueExpander
             var embeddedCue = CueFile.CreateFromString(embedded);
             if (embeddedCue.Indices.Count > 0)
             {
-                return BuildCueItems(audioPath, embeddedCue, info.Duration);
+                return BuildCueItems(embeddedCue, _ => (audioPath, info.Duration));
             }
         }
 
@@ -121,12 +146,13 @@ public sealed class CueFileExpander : IFileQueueExpander
     }
 
     /// <summary>
-    /// Resolves a standalone <c>.cue</c> sheet to its tracks. The referenced audio file is looked up
-    /// in <paramref name="batchMediaPaths"/> first and removed from it when found so it is not also
-    /// queued on its own, before falling back to the file system. Returns a
-    /// <see cref="CueResolutionFailure"/> (and no items) when the audio file cannot be found or opened.
+    /// Resolves a standalone <c>.cue</c> sheet to its tracks. Each audio file the sheet references
+    /// is looked up in <paramref name="batchMediaPaths"/> first and removed from it when found so it
+    /// is not also queued on its own, before falling back to the file system. Every referenced file
+    /// that cannot be found or opened is returned as a <see cref="CueResolutionFailure"/>, and its
+    /// tracks are left out.
     /// </summary>
-    private static async Task<(IReadOnlyList<MusicPlaybackItemModel> Items, CueResolutionFailure? Failure)> ExpandCueFileAsync(
+    private static async Task<(IReadOnlyList<MusicPlaybackItemModel> Items, IReadOnlyList<CueResolutionFailure> Failures)> ExpandCueFileAsync(
         string cueFilePath,
         List<string> batchMediaPaths)
     {
@@ -136,37 +162,54 @@ public sealed class CueFileExpander : IFileQueueExpander
             cue = await CueFile.CreateFromStreamAsync(stream).ConfigureAwait(false);
         }
 
-        if (cue.Indices.Count == 0 || string.IsNullOrWhiteSpace(cue.FileName))
+        var fileNames = cue.Indices
+            .Select(track => track.FileName)
+            .Where(name => !string.IsNullOrWhiteSpace(name))
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (fileNames.Count == 0)
         {
-            return (Array.Empty<MusicPlaybackItemModel>(), new CueResolutionFailure(cueFilePath, cue.FileName ?? string.Empty));
+            return (Array.Empty<MusicPlaybackItemModel>(), new[] { new CueResolutionFailure(cueFilePath, cue.FileName ?? string.Empty) });
         }
 
-        // Prefer a companion audio file the user opened alongside the sheet. On sandboxed platforms
-        // (UWP/Flatpak) the referenced file is frequently unreachable through the file system
-        // (only files opened explicitly are granted access), so opening the sheet and its audio
-        // file together is the supported way around that limitation.
-        var audioPath = TakeMatchingBatchFile(batchMediaPaths, cue.FileName)
-            ?? await IMultiMediaPlatformIO.Instance
-                .ResolveFileRelativeToAsync(cueFilePath, cue.FileName)
-                .ConfigureAwait(false);
-        if (audioPath is null)
+        var files = new Dictionary<string, (string Path, TimeSpan Duration)>(StringComparer.Ordinal);
+        var failures = new List<CueResolutionFailure>();
+        foreach (var fileName in fileNames)
         {
-            // The audio file the sheet points at is missing or outside the sandbox.
-            return (Array.Empty<MusicPlaybackItemModel>(), new CueResolutionFailure(cueFilePath, cue.FileName));
+            // Prefer a companion audio file the user opened alongside the sheet. On sandboxed
+            // platforms (UWP/Flatpak) the referenced file is frequently unreachable through the file
+            // system (only files opened explicitly are granted access), so opening the sheet and its
+            // audio files together is the supported way around that limitation.
+            var audioPath = TakeMatchingBatchFile(batchMediaPaths, fileName)
+                ?? await IMultiMediaPlatformIO.Instance
+                    .ResolveFileRelativeToAsync(cueFilePath, fileName)
+                    .ConfigureAwait(false);
+            if (audioPath is null)
+            {
+                // The audio file the sheet points at is missing or outside the sandbox.
+                failures.Add(new CueResolutionFailure(cueFilePath, fileName));
+                continue;
+            }
+
+            var info = await IMultiMediaPlatformIO.Instance.GetMediaInfoAsync(audioPath).ConfigureAwait(false);
+            files[fileName] = (audioPath, info?.Duration ?? TimeSpan.Zero);
         }
 
-        var info = await IMultiMediaPlatformIO.Instance.GetMediaInfoAsync(audioPath).ConfigureAwait(false);
-        return (BuildCueItems(audioPath, cue, info?.Duration ?? TimeSpan.Zero), null);
+        var items = BuildCueItems(cue, track =>
+            track.FileName is not null && files.TryGetValue(track.FileName, out var file) ? file : null);
+        return (items, failures);
     }
 
     /// <summary>
-    /// Removes and returns the batch file whose name matches the sheet's referenced audio file, if
-    /// the user opened it in the same selection. Matching by file name (case-insensitive) and lets
-    /// a sandboxed app use a companion file it could not otherwise reach through the file system.
+    /// Removes and returns the batch file whose name matches a referenced audio file, if the user
+    /// opened it in the same selection. Matching by file name (case-insensitive) lets a sandboxed app
+    /// use a companion file it could not otherwise reach through the file system.
     /// </summary>
     private static string? TakeMatchingBatchFile(List<string> batchMediaPaths, string referencedName)
     {
-        var name = Path.GetFileName(referencedName);
+        // Sheets keep the separators of the system they were written on.
+        var separator = Math.Max(referencedName.LastIndexOf('/'), referencedName.LastIndexOf('\\'));
+        var name = referencedName[(separator + 1)..];
         if (string.IsNullOrEmpty(name))
         {
             return null;
@@ -185,11 +228,21 @@ public sealed class CueFileExpander : IFileQueueExpander
         return null;
     }
 
-    private static IReadOnlyList<MusicPlaybackItemModel> BuildCueItems(string audioPath, CueFile cue, TimeSpan totalDuration)
+    /// <summary>Builds the queue items of the tracks whose audio file <paramref name="audioFor"/> resolves.</summary>
+    private static IReadOnlyList<MusicPlaybackItemModel> BuildCueItems(
+        CueFile cue,
+        Func<ManagedAudioIndexCue, (string Path, TimeSpan Duration)?> audioFor)
     {
         var items = new List<MusicPlaybackItemModel>(cue.Indices.Count);
         foreach (var track in cue.Indices.OrderBy(t => ParseTrackNumber(t.TrackInfo?.TrackNumber)))
         {
+            if (audioFor(track) is not { } audio)
+            {
+                continue;
+            }
+
+            var (audioPath, totalDuration) = audio;
+
             // Skip tracks whose start lands past the end of the backing file (misaligned sheet).
             if (totalDuration > TimeSpan.Zero && track.StartTime >= totalDuration)
             {
@@ -197,9 +250,10 @@ public sealed class CueFileExpander : IFileQueueExpander
             }
 
             var duration = track.Duration;
-            if (duration <= TimeSpan.Zero && totalDuration > track.StartTime)
+            if (totalDuration > track.StartTime &&
+                (duration <= TimeSpan.Zero || track.StartTime + duration > totalDuration))
             {
-                // The final track's length is left open in most sheets: run it to the file end.
+                // The final track's length is left open in most sheets, and a misaligned one can overrun: end it at the file end.
                 duration = totalDuration - track.StartTime;
             }
 

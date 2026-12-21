@@ -44,6 +44,7 @@ public sealed class AppBootstrapper
     private readonly IUnifiedVideoLibraryQueryService unifiedVideoLibraryQueryService;
     private readonly VideoShaderPackageCatalog shaderPackages;
     private ShellViewModel? shell;
+    private BackgroundModeController? backgroundMode;
 
     public AppBootstrapper()
     {
@@ -114,6 +115,12 @@ public sealed class AppBootstrapper
         // A window of its own is how the desktop detaches the picture. Wayland compositors place
         // windows themselves and keep none on top, so there it lands wherever they decide.
         PlatformServices.PictureInPicture ??= new DesktopPictureInPictureHost(stateStore);
+        if (PlatformServices.SupportsKeepRunningInBackground)
+        {
+            backgroundMode?.Dispose();
+            backgroundMode = new BackgroundModeController(window, settingsStore, shell);
+        }
+
         return window;
     }
 
@@ -290,6 +297,8 @@ public sealed class AppBootstrapper
     public void Shutdown()
     {
         (libraryScanService as IDisposable)?.Dispose();
+        backgroundMode?.Dispose();
+        backgroundMode = null;
         shell?.Shutdown();
         PlatformServices.AudioSeparation?.Dispose();
         PlatformServices.AudioSeparation = null;

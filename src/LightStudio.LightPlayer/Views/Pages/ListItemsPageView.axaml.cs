@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.VisualTree;
@@ -33,19 +34,18 @@ public partial class ListItemsPageView : UserControl
         GroupedView.ItemsControl.AddHandler(PointerCaptureLostEvent, OnRowPointerCaptureLost, handledEventsToo: true);
         BrowseScrollMemory.Track(this, GroupedView.ScrollViewer);
 
-        // The list virtualizes, so its scroll viewer only exists once the template is realized;
-        // wire scroll-offset memory after the first load.
-        Loaded += OnLoaded;
+        // The list's scroll viewer comes with its template, which is only applied once the list is shown.
+        MasterList.TemplateApplied += OnMasterListTemplateApplied;
     }
 
-    private void OnLoaded(object? sender, RoutedEventArgs e)
+    private void OnMasterListTemplateApplied(object? sender, TemplateAppliedEventArgs e)
     {
         if (scrollTracked)
         {
             return;
         }
 
-        if (MasterList.FindDescendantOfType<ScrollViewer>() is { } scrollViewer)
+        if (e.NameScope.Find<ScrollViewer>("PART_ScrollViewer") is { } scrollViewer)
         {
             scrollTracked = true;
             BrowseScrollMemory.Track(this, scrollViewer);

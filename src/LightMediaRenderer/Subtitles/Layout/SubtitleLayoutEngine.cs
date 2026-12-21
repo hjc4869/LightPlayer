@@ -15,8 +15,8 @@ namespace LightMediaRenderer.Subtitles.Layout;
 /// <remarks>
 /// Text is cut into wrap candidates before shaping -- whitespace runs, words, and single CJK
 /// characters -- and each candidate is shaped on its own. Losing cross-word kerning is invisible in
-/// practice and it buys a greedy line breaker that never has to re-shape, plus a shaping cache whose
-/// keys are words rather than whole sentences.
+/// practice and it buys a line breaker that never has to re-shape, plus a shaping cache whose keys
+/// are words rather than whole sentences.
 /// </remarks>
 internal sealed class SubtitleLayoutEngine : IDisposable
 {
@@ -24,11 +24,25 @@ internal sealed class SubtitleLayoutEngine : IDisposable
     private readonly TextShaper shaper = new();
     private readonly List<Piece> pieces = [];
     private readonly List<(Piece Piece, float Offset)> joined = [];
+    private readonly List<int> lineStarts = [];
+    private readonly List<Unit> units = [];
+    private readonly List<int> unitStarts = [];
+    private ushort[] glyphIds = [];
+    private float[] glyphWidths = [];
+    private SKRect[] glyphBounds = [];
     private bool quantizeGlyphs;
+    private float glyphScaleX = 1f;
+    private bool kerning;
 
-    public EventLayout Layout(SegmentedEvent segmented, AssScriptInfo info)
+    /// <param name="glyphScaleX">
+    /// Horizontal scale of glyph shapes and advances against the script's x axis; spacing, drawings and
+    /// positions keep that axis.
+    /// </param>
+    public EventLayout Layout(SegmentedEvent segmented, AssScriptInfo info, float glyphScaleX)
     {
         quantizeGlyphs = segmented.IsAnimated;
+        this.glyphScaleX = glyphScaleX;
+        kerning = info.Kerning;
         var layout = new EventLayout
         {
             Alignment = segmented.Alignment,
@@ -64,8 +78,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         BuildPieces(segmented);
 
         float maxWidth = Math.Max(1f, info.PlayResX - segmented.MarginL - segmented.MarginR);
-        bool wrap = segmented.WrapStyle != 2;
-        Pack(layout, maxWidth, wrap);
+        Pack(layout, maxWidth, segmented.WrapStyle);
         Arrange(layout);
         MeasureKaraoke(layout);
         return layout;
@@ -137,7 +150,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             {
                 // \n only breaks where wrapping is switched off; elsewhere it behaves as a space.
                 if (span.IsHardBreak || segmented.WrapStyle == 2)
-                    pieces.Add(Piece.Break());
+                    pieces.Add(MeasureBreak(span.Style!));
                 else if (lastStyle is not null)
                     pieces.Add(Measure(lastStyle, " "));
                 continue;
@@ -254,29 +267,40 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             return Piece.Empty(style);
 
         bool vertical = SubtitleFontCache.IsVertical(style.FontName);
-        ShapedGlyph[] glyphs = shaper.Shape(font, token, vertical);
+        ShapedGlyph[] glyphs = shaper.Shape(font, token, vertical, kerning);
 
         // ASS font sizes measure the OS/2 window height, not the em square.
         double emSize = style.FontSize / font.DesignHeight;
-        SKFont sized = fonts.GetSizedFont(font, emSize, style.ScaleX, style.ScaleY, style.Italic, quantizeGlyphs);
+        SKFont sized = fonts.GetSizedFont(font, emSize, style.ScaleX * glyphScaleX, style.ScaleY, style.Italic, quantizeGlyphs);
 
-        float advanceScale = (float)(emSize * style.ScaleX);
+        float advanceScale = (float)(emSize * style.ScaleX * glyphScaleX);
         float spacing = (float)(style.Spacing * style.ScaleX);
         float width = 0;
         foreach (ShapedGlyph glyph in glyphs)
             width += (glyph.Advance * advanceScale) + spacing;
 
-        // The line box is exactly the font size tall, split by the font's window metrics.
-        float ascent = (float)(style.FontSize * font.AscentRatio * style.ScaleY);
-        float descent = (float)(style.FontSize * (1 - font.AscentRatio) * style.ScaleY);
+        (float ascent, float descent) = LineBox(style, font);
 
         // Turned glyphs cannot go in a text blob, which positions but never rotates.
         SKPath? path = !isSpace && HasRotated(glyphs)
-            ? BuildTurnedPath(fonts.GetSizedFont(font, emSize, 1, 1, style.Italic), font, glyphs, style, emSize)
+            ? BuildTurnedPath(fonts.GetSizedFont(font, emSize, 1, 1, style.Italic), font, glyphs, style, emSize, glyphScaleX)
             : null;
 
         return new Piece(style, token, isSpace, false, sized, path, glyphs, width, ascent, descent, emSize, continues);
     }
+
+    /// <summary>A break, carrying the line box of its style for a line that holds nothing else.</summary>
+    private Piece MeasureBreak(SpanStyle style)
+    {
+        SubtitleFont? font = fonts.Resolve(style.FontName, style.Bold, style.Italic, style.Script, ' ');
+        (float ascent, float descent) = font is null ? (0f, 0f) : LineBox(style, font);
+        return Piece.Break(ascent, descent);
+    }
+
+    /// <summary>The line box is exactly the font size tall, split by the font's window metrics.</summary>
+    private static (float Ascent, float Descent) LineBox(SpanStyle style, SubtitleFont font)
+        => ((float)(style.FontSize * font.AscentRatio * style.ScaleY),
+            (float)(style.FontSize * (1 - font.AscentRatio) * style.ScaleY));
 
     private static bool HasRotated(ShapedGlyph[] glyphs)
     {
@@ -302,7 +326,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
     /// to the finished run, so the scale acts on the turned shape rather than the upright one, which
     /// is the order VSFilter used.
     /// </remarks>
-    private static SKPath BuildTurnedPath(SKFont plain, SubtitleFont font, ShapedGlyph[] glyphs, SpanStyle style, double emSize)
+    private static SKPath BuildTurnedPath(SKFont plain, SubtitleFont font, ShapedGlyph[] glyphs, SpanStyle style, double emSize, float glyphScaleX)
     {
         using var builder = new SKPathBuilder();
         float scale = (float)emSize;
@@ -315,7 +339,8 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             using SKPath? outline = plain.GetGlyphPath(glyph.Glyph);
             if (outline is not null && !outline.IsEmpty)
             {
-                SKMatrix place = SKMatrix.CreateTranslation(pen + (glyph.OffsetX * scale), glyph.OffsetY * scale);
+                SKMatrix place = SKMatrix.CreateTranslation(pen + (glyph.OffsetX * scale * glyphScaleX), glyph.OffsetY * scale);
+                place = SKMatrix.Concat(place, SKMatrix.CreateScale(glyphScaleX, 1));
                 if (glyph.Rotated)
                 {
                     // Anticlockwise on screen, so the glyph's top ends up at the near end of the
@@ -328,7 +353,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
                 builder.AddPath(outline);
             }
 
-            pen += (glyph.Advance * scale) + spacing;
+            pen += (glyph.Advance * scale * glyphScaleX) + spacing;
         }
 
         SKPath result = builder.Detach();
@@ -336,41 +361,41 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         return result;
     }
 
-    /// <summary>Greedy line breaking over the measured pieces.</summary>
-    private void Pack(EventLayout layout, float maxWidth, bool wrap)
+    /// <summary>Arranges the measured pieces into lines, wrapping them where <see cref="Wrap"/> chose.</summary>
+    private void Pack(EventLayout layout, float maxWidth, int wrapStyle)
     {
+        lineStarts.Clear();
+        if (wrapStyle != 2)
+            Wrap(maxWidth, balance: wrapStyle != 1);
+
+        int nextStart = 0;
         var current = new LayoutLine();
         var pending = new List<Piece>();
-        float pendingWidth = 0;
         float lineWidth = 0;
-        float defaultAscent = 0;
-        float defaultDescent = 0;
+        bool spaced = false;
+        float spaceAscent = 0;
+        float spaceDescent = 0;
 
-        // Empty lines still take up space, so they borrow the metrics of the event's first font.
-        foreach (Piece piece in pieces)
-        {
-            if (piece.IsBreak || piece.Font is null)
-                continue;
-            defaultAscent = piece.Ascent;
-            defaultDescent = piece.Descent;
-            break;
-        }
-
-        void Commit()
+        // As in VSFilter, a line of nothing but its break is half as tall as the break's font, while
+        // one of nothing but spaces keeps the full height of the spaces and the break.
+        void Commit(Piece terminator = default)
         {
             FlushJoined();
             if (current.Runs.Count == 0)
             {
-                current.Ascent = defaultAscent;
-                current.Descent = defaultDescent;
+                float scale = spaced ? 1f : 0.5f;
+                current.Ascent = Math.Max(spaceAscent, terminator.Ascent) * scale;
+                current.Descent = Math.Max(spaceDescent, terminator.Descent) * scale;
             }
 
             current.Width = lineWidth;
             layout.Lines.Add(current);
             current = new LayoutLine();
             pending.Clear();
-            pendingWidth = 0;
             lineWidth = 0;
+            spaced = false;
+            spaceAscent = 0;
+            spaceDescent = 0;
         }
 
         void FlushJoined()
@@ -378,7 +403,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             if (joined.Count == 0)
                 return;
 
-            current.Runs.Add(BuildRun(joined));
+            current.Runs.Add(BuildRun(joined, glyphScaleX));
             joined.Clear();
         }
 
@@ -409,20 +434,22 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             if (piece.IsBreak)
             {
                 // Trailing spaces before an explicit break never widen the line.
-                Commit();
+                Commit(piece);
                 continue;
             }
 
             if (piece.IsSpace)
             {
                 pending.Add(piece);
-                pendingWidth += piece.Width;
+                spaced = true;
+                spaceAscent = Math.Max(spaceAscent, piece.Ascent);
+                spaceDescent = Math.Max(spaceDescent, piece.Descent);
                 continue;
             }
 
-            if (wrap && !piece.Continues && (current.Runs.Count > 0 || joined.Count > 0) &&
-                lineWidth + pendingWidth + WordWidth(index) > maxWidth)
+            if (nextStart < lineStarts.Count && lineStarts[nextStart] == index)
             {
+                nextStart++;
                 Commit();
                 Append(piece);
                 continue;
@@ -431,12 +458,209 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             foreach (Piece space in pending)
                 Append(space);
             pending.Clear();
-            pendingWidth = 0;
             Append(piece);
         }
 
-        Commit();
+        // A break at the very end opens no further line.
+        if (pieces.Count == 0 || !pieces[^1].IsBreak)
+            Commit();
     }
+
+    /// <summary>
+    /// Fills <see cref="lineStarts"/> with the pieces that start a wrapped line: greedily, then
+    /// rebalanced when <paramref name="balance"/> is set.
+    /// </summary>
+    private void Wrap(float maxWidth, bool balance)
+    {
+        int paragraph = 0;
+        int first = 0;
+        float lineWidth = 0;
+        float pendingWidth = 0;
+        bool drawn = false;
+        bool pendingDrawn = false;
+
+        for (int index = 0; index < pieces.Count; index++)
+        {
+            Piece piece = pieces[index];
+            if (piece.IsBreak)
+            {
+                if (balance)
+                    Rebalance(paragraph, index, first);
+
+                paragraph = index + 1;
+                first = lineStarts.Count;
+                lineWidth = 0;
+                pendingWidth = 0;
+                drawn = false;
+                pendingDrawn = false;
+                continue;
+            }
+
+            if (piece.IsSpace)
+            {
+                pendingWidth += piece.Width;
+                pendingDrawn |= Draws(piece);
+                continue;
+            }
+
+            if (!piece.Continues && drawn && lineWidth + pendingWidth + WordWidth(index) > maxWidth)
+            {
+                lineStarts.Add(index);
+                lineWidth = 0;
+                pendingWidth = 0;
+                drawn = false;
+                pendingDrawn = false;
+            }
+
+            lineWidth += pendingWidth + piece.Width;
+            drawn |= pendingDrawn || Draws(piece);
+            pendingWidth = 0;
+            pendingDrawn = false;
+        }
+
+        if (balance)
+            Rebalance(paragraph, pieces.Count, first);
+    }
+
+    /// <summary>
+    /// libass's rebalancing of the wrapped lines from <paramref name="first"/> on, which share the
+    /// pieces from <paramref name="start"/> up to <paramref name="end"/>: the last word of a line moves
+    /// down to the next for as long as that narrows the difference between their widths.
+    /// </summary>
+    /// <remarks>
+    /// It runs glyph by glyph on ink extents as libass does, including its quirk next to CJK text: with
+    /// no space before the break, the moved glyph still counts in the width of the line it leaves. A
+    /// word that would be left cut stays whole on the upper line.
+    /// </remarks>
+    private void Rebalance(int start, int end, int first)
+    {
+        if (lineStarts.Count == first)
+            return;
+
+        BuildUnits(start, end, first);
+
+        bool moved = true;
+        while (moved)
+        {
+            moved = false;
+            for (int line = 0; line < unitStarts.Count; line++)
+            {
+                int upper = line == 0 ? 0 : unitStarts[line - 1];
+                int lower = unitStarts[line];
+                int next = line + 1 < unitStarts.Count ? unitStarts[line + 1] : units.Count;
+
+                int upperEnd = LastNonSpace(upper, lower);
+                int cut = upperEnd;
+                while (cut > upper && !units[cut].BreaksAfter)
+                    cut--;
+
+                int keptEnd = cut;
+                while (keptEnd > upper && units[keptEnd].IsSpace)
+                    keptEnd--;
+
+                if (units[cut].IsSpace)
+                    cut++;
+
+                if (cut == upper || cut >= lower)
+                    continue;
+
+                int lowerEnd = LastNonSpace(lower, next);
+                float before = Math.Abs(Extent(upper, upperEnd) - Extent(lower, lowerEnd));
+                float after = Math.Abs(Extent(upper, keptEnd) - Extent(cut, lowerEnd));
+                if (after < before)
+                {
+                    unitStarts[line] = cut;
+                    moved = true;
+                }
+            }
+        }
+
+        lineStarts.RemoveRange(first, lineStarts.Count - first);
+        int previous = start;
+        for (int line = 0; line < unitStarts.Count; line++)
+        {
+            int unit = unitStarts[line];
+            int index = units[unit].Piece;
+            if (units[unit - 1].Piece == index || pieces[index].Continues)
+            {
+                do
+                    index++;
+                while (index < end && (pieces[index].IsSpace || pieces[index].Continues));
+            }
+
+            if (index > previous && index < end)
+            {
+                lineStarts.Add(index);
+                previous = index;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Cuts the pieces from <paramref name="start"/> up to <paramref name="end"/> into glyphs with
+    /// their ink extents along one pen line, and maps the line starts from <paramref name="first"/> on
+    /// onto them.
+    /// </summary>
+    private void BuildUnits(int start, int end, int first)
+    {
+        units.Clear();
+        unitStarts.Clear();
+        float pen = 0;
+        for (int index = start; index < end; index++)
+        {
+            if (first + unitStarts.Count < lineStarts.Count && lineStarts[first + unitStarts.Count] == index)
+                unitStarts.Add(units.Count);
+
+            Piece piece = pieces[index];
+            bool breaks = BreaksAfter(index);
+            if (piece.Path is not null || piece.Font is null || piece.Glyphs.Length == 0)
+            {
+                SKRect ink = piece.Path?.Bounds ?? SKRect.Empty;
+                units.Add(new Unit(index, pen + ink.Left, pen + ink.Right, piece.IsSpace, breaks));
+                pen += piece.Width;
+                continue;
+            }
+
+            ShapedGlyph[] glyphs = piece.Glyphs;
+            if (glyphIds.Length < glyphs.Length)
+            {
+                glyphIds = new ushort[glyphs.Length];
+                glyphWidths = new float[glyphs.Length];
+                glyphBounds = new SKRect[glyphs.Length];
+            }
+
+            for (int glyph = 0; glyph < glyphs.Length; glyph++)
+                glyphIds[glyph] = glyphs[glyph].Glyph;
+            piece.Font.GetGlyphWidths(glyphIds.AsSpan(0, glyphs.Length), glyphWidths.AsSpan(0, glyphs.Length), glyphBounds.AsSpan(0, glyphs.Length), null);
+
+            float advanceScale = (float)(piece.EmSize * piece.Style.ScaleX * glyphScaleX);
+            float spacing = (float)(piece.Style.Spacing * piece.Style.ScaleX);
+            for (int glyph = 0; glyph < glyphs.Length; glyph++)
+            {
+                bool last = glyph == glyphs.Length - 1;
+                units.Add(new Unit(index, pen + glyphBounds[glyph].Left, pen + glyphBounds[glyph].Right, piece.IsSpace, last && breaks));
+                pen += (glyphs[glyph].Advance * advanceScale) + spacing;
+            }
+        }
+    }
+
+    /// <summary>The last unit before <paramref name="end"/> that is not a space, or <paramref name="start"/>.</summary>
+    private int LastNonSpace(int start, int end)
+    {
+        int index = end - 1;
+        while (index > start && units[index].IsSpace)
+            index--;
+        return index;
+    }
+
+    /// <summary>Whether a line may break right after the piece at <paramref name="index"/>.</summary>
+    private bool BreaksAfter(int index)
+        => index + 1 < pieces.Count && pieces[index + 1] is { IsSpace: false, IsBreak: false, Continues: false };
+
+    /// <summary>Ink extent of the units from <paramref name="first"/> through <paramref name="last"/>.</summary>
+    private float Extent(int first, int last) => units[last].Right - units[first].Left;
+
+    private static bool Draws(Piece piece) => piece.Path is not null || (piece.Font is not null && piece.Glyphs.Length > 0);
 
     /// <summary>Width of the piece at <paramref name="index"/> and the pieces that continue its word.</summary>
     private float WordWidth(int index)
@@ -457,10 +681,11 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         Font = piece.Font,
         OffsetX = offsetX,
         Width = piece.Width,
+        Ascent = piece.Ascent,
     };
 
     /// <summary>Concatenates consecutive pieces of one style and font into a single glyph run.</summary>
-    private static LayoutRun BuildRun(List<(Piece Piece, float Offset)> parts)
+    private static LayoutRun BuildRun(List<(Piece Piece, float Offset)> parts, float glyphScaleX)
     {
         Piece first = parts[0].Piece;
         float start = parts[0].Offset;
@@ -470,7 +695,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
 
         var positions = new SKPoint[count];
         var ids = new ushort[count];
-        float advanceScale = (float)(first.EmSize * first.Style.ScaleX);
+        float advanceScale = (float)(first.EmSize * first.Style.ScaleX * glyphScaleX);
         float verticalScale = (float)(first.EmSize * first.Style.ScaleY);
         float spacing = (float)(first.Style.Spacing * first.Style.ScaleX);
         float width = 0;
@@ -498,6 +723,7 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             GlyphPositions = positions,
             OffsetX = start,
             Width = width,
+            Ascent = first.Ascent,
         };
     }
 
@@ -572,7 +798,8 @@ internal sealed class SubtitleLayoutEngine : IDisposable
     }
 
     /// <summary>
-    /// Splits text into wrap candidates: whitespace runs, single CJK characters, and words.
+    /// Splits text into wrap candidates: whitespace runs, single CJK characters with the marks and
+    /// variation selectors attached to them, and words.
     /// </summary>
     private static IEnumerable<Range> EnumerateTokens(string text)
     {
@@ -588,6 +815,13 @@ internal sealed class SubtitleLayoutEngine : IDisposable
             else if (IsIdeographic(text[i]))
             {
                 i++;
+                while (i < text.Length)
+                {
+                    Rune.DecodeFromUtf16(text.AsSpan(i), out Rune rune, out int length);
+                    if (!IsAttached(rune))
+                        break;
+                    i += length;
+                }
             }
             else
             {
@@ -624,8 +858,11 @@ internal sealed class SubtitleLayoutEngine : IDisposable
         double EmSize,
         bool Continues = false)
     {
-        public static Piece Break() => new(null!, string.Empty, false, true, null, null, [], 0, 0, 0, 0);
+        public static Piece Break(float ascent, float descent) => new(null!, string.Empty, false, true, null, null, [], 0, ascent, descent, 0);
 
         public static Piece Empty(SpanStyle style) => new(style, string.Empty, false, false, null, null, [], 0, 0, 0, 0);
     }
+
+    /// <summary>A glyph as libass's rebalancing sees it: its ink extent on the pen line, and whether a line may break after it.</summary>
+    private readonly record struct Unit(int Piece, float Left, float Right, bool IsSpace, bool BreaksAfter);
 }

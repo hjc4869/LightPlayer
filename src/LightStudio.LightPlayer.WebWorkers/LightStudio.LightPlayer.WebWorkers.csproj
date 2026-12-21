@@ -54,7 +54,6 @@
   </ItemGroup>
 
   <Import Project="../../build/WasmWorkerRuntime.targets" />
-  <Import Project="../../build/WasmThreadIdentity.targets" />
   <Import Project="../../build/WasmThreadStart.targets" />
   <PropertyGroup>
     <NativeBindingsEnabled>true</NativeBindingsEnabled>

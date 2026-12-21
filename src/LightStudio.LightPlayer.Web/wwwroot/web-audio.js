@@ -136,9 +136,10 @@ export async function start(deviceId) {
     const device = getDevice(deviceId);
     device.paused = false;
     device.frozenFrames = null;
-    if (!isUnlocked() && device.context.state === "suspended")
-        throw new DOMException("Audio playback requires a user gesture.", "NotAllowedError");
-    await device.context.resume();
+    // Before the page has been interacted with, resume() stays pending until it is, so the
+    // gesture listener wakes the context instead.
+    if (isUnlocked() || device.context.state !== "suspended")
+        await device.context.resume();
     await command(device, { type: "active", value: true });
 }
 

@@ -68,6 +68,8 @@ internal sealed class VideoDrawOperation : ICustomDrawOperation
 
     private readonly VideoFrame frame;
     private readonly Rect destination;
+    // The picture's own area, without the letterbox bars a padded frame carries.
+    private readonly Rect captureArea;
     private readonly IVideoScaler scaler;
     private readonly IVideoScaler directScaler;
     private readonly VideoScalingQuality quality;
@@ -128,13 +130,15 @@ internal sealed class VideoDrawOperation : ICustomDrawOperation
         VideoSdrToneMappingOptions? toneMapping = null,
         Action<VideoHdrOutputMapping, VideoDisplayToneTarget, VideoSdrToneMappingOptions>? toneMappingOutputChanged = null,
         bool inMotion = false,
-        bool prepareOnly = false)
+        bool prepareOnly = false,
+        Rect? captureArea = null)
     {
         this.frame = frame;
         this.inMotion = inMotion;
         this.prepareOnly = prepareOnly;
         fencePollTarget = frame.HasSurface ? VideoSurfaceReadFence.GetPollTarget(compositor) : null;
         this.destination = destination;
+        this.captureArea = captureArea ?? destination;
         this.debanding = debanding;
         this.quality = quality;
         this.upscalingQuality = upscalingQuality;
@@ -316,7 +320,7 @@ internal sealed class VideoDrawOperation : ICustomDrawOperation
         try
         {
             // A picture cropped by the control is read only as far as it shows.
-            Rect visible = destination.Intersect(Bounds);
+            Rect visible = captureArea.Intersect(Bounds);
             SKRect logical = new(
                 (float)visible.X,
                 (float)visible.Y,

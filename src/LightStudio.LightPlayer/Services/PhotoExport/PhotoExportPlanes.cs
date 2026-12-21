@@ -129,7 +129,9 @@ internal static unsafe class PhotoExportPlanes
         int matrix, bool fullRange, bool dither, CancellationToken cancellationToken)
     {
         AVPixelFormat format = picture.Format;
-        (float kr, float kb) = matrix switch
+        bool gray = picture.PlaneCount == 1;
+        // Gray is the luminance of the output primaries, whatever matrix the file declares.
+        (float kr, float kb) = gray ? (PhotoExportColor.Luma(primaries).R, PhotoExportColor.Luma(primaries).B) : matrix switch
         {
             PhotoExportColor.CicpMatrixBt601 => (0.299f, 0.114f),
             PhotoExportColor.CicpMatrixBt2020 => (0.2627f, 0.0593f),
@@ -151,7 +153,6 @@ internal static unsafe class PhotoExportPlanes
         (float lumaScale, float lumaOffset, float chromaScale, float chromaOffset) = fullRange
             ? (maximum, 0f, maximum, 1 << (depth - 1))
             : (219 * unit, 16 * unit, 224 * unit, 128 * unit);
-        bool gray = picture.PlaneCount == 1;
         bool interleaved = format is AVPixelFormat.AV_PIX_FMT_NV12 or AVPixelFormat.AV_PIX_FMT_P010LE;
         int shift = format == AVPixelFormat.AV_PIX_FMT_P010LE ? 6 : 0;
         bool wide = depth > 8;

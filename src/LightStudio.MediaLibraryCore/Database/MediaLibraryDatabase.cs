@@ -39,7 +39,7 @@ public sealed class MediaLibraryDatabase : IAsyncDisposable
         "Id, Duration, TotalDiscs, DiscNumber, TotalTracks, Description, Copyright, " +
         "Comments, Grouping, Genre, TrackNumber, AlbumArtist, Performer, Composer, " +
         "Date, Album, Artist, Title, Path, DatabaseItemAddedDate, FileLastModifiedDate, StartTime, " +
-        AlbumGroupExpression + " AS AlbumGroupingKey";
+        TrackAlbumGroupExpression + " AS AlbumGroupingKey";
 
     private const string TrackOrder =
         "lightplayer_leading_int(DiscNumber), lightplayer_leading_int(TrackNumber), DiscNumber, TrackNumber, Id";
@@ -156,6 +156,7 @@ CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_BrowseDateAdded"" ON ""MediaFiles"" (
 CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_BrowseDuration"" ON ""MediaFiles"" (lightplayer_duration_ticks(""Duration""), lightplayer_track_title(""Title"", ""Path"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_Shuffle"" ON ""MediaFiles"" (lightplayer_shuffle_key(""Id""), ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_ArtworkArtist"" ON ""MediaFiles"" (COALESCE(""AlbumArtist"", ""Artist"") COLLATE LIGHTPLAYER_NOCASE);
+CREATE INDEX IF NOT EXISTS ""IX_MediaFiles_AlbumGroupArtist"" ON ""MediaFiles"" (""Album"", COALESCE(""Artist"", '')) WHERE NULLIF(""AlbumArtist"", '') IS NULL;
 CREATE TABLE IF NOT EXISTS ""VideoFiles"" (
     ""Id"" INTEGER NOT NULL CONSTRAINT ""PK_VideoFiles"" PRIMARY KEY AUTOINCREMENT,
     ""Path"" TEXT NOT NULL,
@@ -182,7 +183,8 @@ CREATE TABLE IF NOT EXISTS ""VideoFiles"" (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ""IX_VideoFiles_Path"" ON ""VideoFiles"" (""Path"");
 CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_FolderPath"" ON ""VideoFiles"" (""FolderPath"", ""FileName"");
-CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_BrowseName"" ON ""VideoFiles"" (lightplayer_video_title(""Title"", ""FileName"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
+DROP INDEX IF EXISTS ""IX_VideoFiles_BrowseName"";
+CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_BrowseNameExact"" ON ""VideoFiles"" (lightplayer_video_title(""Title"", ""FileName"") COLLATE LIGHTPLAYER_NOCASE, lightplayer_video_title(""Title"", ""FileName"") COLLATE BINARY, ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_FolderBrowseName"" ON ""VideoFiles"" (""FolderPath"", lightplayer_video_title(""Title"", ""FileName"") COLLATE LIGHTPLAYER_NOCASE, ""Id"");
 CREATE INDEX IF NOT EXISTS ""IX_VideoFiles_DateAdded"" ON ""VideoFiles"" (lightplayer_utc_ticks(""DatabaseItemAddedDate""), ""Id"");
 CREATE TABLE IF NOT EXISTS ""ImageFiles"" (
@@ -309,7 +311,9 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
 
         if (cursor is not null)
         {
-            sql.Append(request.FolderPath is null ? " WHERE (" : " AND (");
+            sql.Append(request.FolderPath is null ? " WHERE " : " AND ")
+                .Append(order[0].Expression)
+                .Append(order[0].Ascending ? " >= $cursor0 AND (" : " <= $cursor0 AND (");
             for (var keyIndex = 0; keyIndex < order.Count; keyIndex++)
             {
                 if (keyIndex > 0)
@@ -507,7 +511,7 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         await using var cmd = CreateCommand(
                     $"SELECT {MediaFileColumns} FROM MediaFiles " +
                     "WHERE Album IS $album AND AlbumArtist IS $artist " +
-                    (albumGroupingKey is null ? string.Empty : $" AND ({AlbumGroupExpression}) IS $albumGroup ") +
+                    (albumGroupingKey is null ? string.Empty : $" AND ({TrackAlbumGroupExpression}) IS $albumGroup ") +
                     "ORDER BY " + TrackOrder + ";");
         cmd.Parameters.AddWithValue("$album", string.IsNullOrEmpty(albumName) ? DBNull.Value : albumName);
         cmd.Parameters.AddWithValue("$artist", string.IsNullOrEmpty(artistName) ? DBNull.Value : artistName);
@@ -913,11 +917,12 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         if (cursor is not null)
         {
             sql.Append(" WHERE ")
+                .Append(name).Append(" COLLATE LIGHTPLAYER_NOCASE >= $name AND (")
                 .Append(name).Append(" COLLATE LIGHTPLAYER_NOCASE > $name ")
                 .Append("OR (").Append(name).Append(" COLLATE LIGHTPLAYER_NOCASE = $name AND ")
                 .Append(name).Append(" COLLATE BINARY > $exactName) ")
                 .Append("OR (").Append(name).Append(" COLLATE LIGHTPLAYER_NOCASE = $name AND ")
-                .Append(name).Append(" COLLATE BINARY = $exactName AND Id > $id)");
+                .Append(name).Append(" COLLATE BINARY = $exactName AND Id > $id))");
         }
 
         sql.Append(" ORDER BY ")
@@ -1124,22 +1129,18 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
         request.Validate();
         var cursor = string.IsNullOrEmpty(request.Cursor) ? null :
             DecodeCursor(request.Cursor, MediaFilePagingJsonContext.Default.MediaPageCursor);
+        const string videoName = "lightplayer_video_title(Title, FileName)";
         var sql = new StringBuilder(
-            $"SELECT * FROM (SELECT {VideoFileColumns}, NULL AS DateTaken, NULL AS FileCreatedDate, " +
-            "0 AS IsImage, lightplayer_video_title(Title, FileName) AS BrowseName, " +
-            "NULL AS Country, NULL AS State, NULL AS City FROM VideoFiles UNION ALL " +
+            $"SELECT * FROM (SELECT * FROM (SELECT {VideoFileColumns}, NULL AS DateTaken, NULL AS FileCreatedDate, " +
+            $"0 AS IsImage, {videoName} AS BrowseName, " +
+            "NULL AS Country, NULL AS State, NULL AS City FROM VideoFiles");
+        AppendMediaItemsBranchPage(sql, videoName, 0, cursor is not null);
+        sql.Append(") UNION ALL SELECT * FROM (" +
             "SELECT Id, Path, FolderPath, LibraryRoot, FileName, NULL, '00:00:00', Width, Height, 0, " +
             "NULL, FileSize, 0, -1, 0, 0, NULL, NULL, NULL, DatabaseItemAddedDate, FileLastModifiedDate, " +
-            "DateTaken, FileCreatedDate, 1, FileName, Country, State, City FROM ImageFiles)");
-        if (cursor is not null)
-        {
-            sql.Append(" WHERE BrowseName COLLATE LIGHTPLAYER_NOCASE > $name ")
-                .Append("OR (BrowseName COLLATE LIGHTPLAYER_NOCASE = $name AND BrowseName COLLATE BINARY > $name) ")
-                .Append("OR (BrowseName COLLATE LIGHTPLAYER_NOCASE = $name AND BrowseName COLLATE BINARY = $name ")
-                .Append("AND (IsImage > $image OR (IsImage = $image AND Id > $id)))");
-        }
-
-        sql.Append(" ORDER BY BrowseName COLLATE LIGHTPLAYER_NOCASE, BrowseName COLLATE BINARY, IsImage, Id LIMIT $limit;");
+            "DateTaken, FileCreatedDate, 1, FileName, Country, State, City FROM ImageFiles");
+        AppendMediaItemsBranchPage(sql, "FileName", 1, cursor is not null);
+        sql.Append(")) ORDER BY BrowseName COLLATE LIGHTPLAYER_NOCASE, BrowseName COLLATE BINARY, IsImage, Id LIMIT $limit;");
         await using var cmd = CreateCommand(sql.ToString());
         cmd.Parameters.AddWithValue("$name", cursor?.Name ?? string.Empty);
         cmd.Parameters.AddWithValue("$id", cursor?.Id ?? 0);
@@ -1186,6 +1187,20 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
 
         return new PagedResult<IndexedMediaFile>(items.ToArray(), nextCursor,
             string.IsNullOrEmpty(request.Cursor) ? await CountImageFilesAsync(cancellationToken: cancellationToken) + await CountVideoFilesAsync(cancellationToken: cancellationToken) : null);
+    }
+
+    /// <summary>Limits one table of a media page to the rows after the cursor, in browse-name index order.</summary>
+    private static void AppendMediaItemsBranchPage(StringBuilder sql, string name, int isImage, bool hasCursor)
+    {
+        if (hasCursor)
+        {
+            sql.Append($" WHERE {name} COLLATE LIGHTPLAYER_NOCASE >= $name AND ({name} COLLATE LIGHTPLAYER_NOCASE > $name ")
+                .Append($"OR ({name} COLLATE LIGHTPLAYER_NOCASE = $name AND {name} COLLATE BINARY > $name) ")
+                .Append($"OR ({name} COLLATE LIGHTPLAYER_NOCASE = $name AND {name} COLLATE BINARY = $name ")
+                .Append($"AND ({isImage} > $image OR ({isImage} = $image AND Id > $id))))");
+        }
+
+        sql.Append($" ORDER BY {name} COLLATE LIGHTPLAYER_NOCASE, {name} COLLATE BINARY, Id LIMIT $limit");
     }
 
     public async Task<List<DbImageFile>> GetImageFilesInFolderAsync(string folderPath, CancellationToken cancellationToken = default)
@@ -1462,6 +1477,20 @@ CREATE INDEX IF NOT EXISTS ""IX_ImageFiles_BrowseName"" ON ""ImageFiles"" (""Fil
             "CASE WHEN NULLIF(AlbumArtist, '') IS NULL THEN COALESCE(Artist, '') END",
         _ => "NULL",
     };
+
+    /// <summary>
+    /// Per-track form of <see cref="AlbumGroupExpression"/> that seeks the track's album for a different
+    /// artist instead of grouping the whole library.
+    /// </summary>
+    private string TrackAlbumGroupExpression => AlbumGrouping == AlbumGroupingMode.SameFolder
+        ? "CASE WHEN NULLIF(AlbumArtist, '') IS NULL AND (" + OtherAlbumArtistExists("<") + " OR " +
+          OtherAlbumArtistExists(">") + ") THEN lightplayer_parent_path(Path) END"
+        : AlbumGroupExpression;
+
+    private static string OtherAlbumArtistExists(string comparison) =>
+        "EXISTS (SELECT 1 FROM MediaFiles AS AlbumTrack WHERE AlbumTrack.Album = MediaFiles.Album " +
+        "AND NULLIF(AlbumTrack.AlbumArtist, '') IS NULL " +
+        $"AND COALESCE(AlbumTrack.Artist, '') {comparison} COALESCE(MediaFiles.Artist, ''))";
 
     private string AlbumGroupBySql => $" GROUP BY Album, AlbumArtist, {AlbumGroupExpression}";
 

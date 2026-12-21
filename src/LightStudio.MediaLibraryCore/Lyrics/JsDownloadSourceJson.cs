@@ -8,7 +8,7 @@ namespace LightStudio.MediaLibraryCore.Lyrics;
 
 /// <summary>
 /// Converts script results. A null result is a script function that returned <c>undefined</c> and
-/// reads as no items.
+/// reads as no items; null items in a lookup result are skipped.
 /// </summary>
 public static class JsDownloadSourceJson
 {
@@ -25,8 +25,9 @@ public static class JsDownloadSourceJson
             return ExternalLrcInfo.EmptyArray;
         }
 
-        var results = JsonSerializer.Deserialize(json, ExternalLrcInfoJsonContext.Default.ExternalLrcInfoArray)
-            ?? ExternalLrcInfo.EmptyArray;
+        var results = Array.FindAll(
+            JsonSerializer.Deserialize(json, ExternalLrcInfoJsonContext.Default.ExternalLrcInfoArray) ?? ExternalLrcInfo.EmptyArray,
+            result => result is not null);
         foreach (var result in results)
         {
             result.Source = sourceName;
